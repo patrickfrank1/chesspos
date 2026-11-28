@@ -79,6 +79,17 @@ Three things this changes:
 The 100k-step run (`run_ae_d512l8d4_100k`) is launched with 64 × 4, lr 2e-4,
 warmup 2000, DCA on, checkpointing off, at ~54 h / ~$30.
 
+### 0.2 DCA arm aborted at 12.6k (2026-11-29)
+
+The DCA arm was behind the 6:3 baseline on full-sequence val loss from the
+first eval (0.10 → 0.16 nats by 10k) while only ahead on masked-token accuracy,
+and its train loss was lower than its val loss — the opposite of the baseline.
+It was aborted and relaunched without DCA; full numbers, caveats and the
+reproduction command are in
+[`experiments/autoencoder_8x4_dca_2026-11-29.md`](experiments/autoencoder_8x4_dca_2026-11-29.md).
+That run also documented that `b256` OOMs on 48 GB and that effective 256 has
+to come from 64 × 4 accumulation.
+
 Open from §1.6 and now runnable with flags alone: the decoder-depth
 confirmation (3 vs 4), iso-FLOP arms, the masking-mixture re-check, the seed
 spread, and the batch-256 LR re-scan — the last is now moot at micro-batch 64,
