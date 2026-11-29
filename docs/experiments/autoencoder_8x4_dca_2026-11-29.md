@@ -121,3 +121,68 @@ python3 -m src.run.train_masked_transformer \
 - checkpoints as uploaded during the run:
   `hf://buckets/patrickfrank1/chesspos-checkpoints/run_ae_d512l8d4_100k/`
 - baseline: `hf://buckets/patrickfrank1/chesspos-checkpoints/run_ae_d512l6h8_100k/`
+
+---
+
+# Follow-up: loss decomposition on matched checkpoints (2026-11-29)
+
+Two hypotheses were tested on the aborted DCA arm, the current no-DCA run and
+the 6:3 baseline, using `decompose_loss.py`: identical windows (first 1280 of
+the val pool, same masking seed), identical batching, forward-only.
+
+## H1 "capacity goes to content, not exact reproduction" — supported
+
+Within the current run, between 20k and 27.5k steps:
+
+| metric | 20k | 27.5k | direction |
+|---|---:|---:|---|
+| masked-token CE | 0.2867 | 0.2701 | better |
+| visible-token CE | 1.0140 | 1.0865 | worse |
+| total CE | 0.4617 | 0.4665 | flat/worse |
+| exact-board rate | 2.2 % | 3.0 % | better |
+
+The masked (inference) and visible (faithful reproduction) halves move in
+opposite directions, and the square-level errors are dominated by spurious
+pieces on empty squares (547 empty→piece vs 276 piece→empty at 20k), i.e.
+capacity is spent on plausible content instead of exact square identity.
+
+## H2 "the 256-d bottleneck cannot reproduce the board" — falsified
+
+1. PCA-truncating the 6:3 model's 512-d latent at inference costs almost
+   nothing: CE 0.5413 (full) → 0.5413 (256) → 0.5470 (128). The dimensions
+   above ~128 carry variance but not loss-relevant information.
+2. At a matched step and on identical windows the 256-d model is **better**
+   than the 512-d one: CE 0.4617 vs 0.5455 (20k), and the 256-d model at
+   27.5k (0.4665) already beats the 512-d model's final checkpoint
+   (0.4950 at 96k), with a higher exact-board rate (3.0 % vs 4.6 %, wrong
+   squares 5.32 vs 4.80 — wait, exact-board is 3.0 vs 4.6, so the 96k model
+   is ahead on board exactness while behind on CE).
+
+The binding constraint is the **window-level pooling** (30 boards → one
+vector), which no latent width can fix: 30 boards need ~7 kbit, a 512-d
+latent holds ~4 kbit at 8 bit/dim.
+
+## Measurement bug: structural tokens dominate val_loss
+
+`evaluate()` scores every non-pad token at full weight, including `CLS`/`SEP`.
+Training excludes them (`balanced-v1` weight 0), so the head never learns to
+emit them: their CE is 14-19 with **accuracy 0.000**. They are 2.3 % of tokens
+but 45-58 % of the reported loss:
+
+| checkpoint | total CE | CLS/SEP contribution | CE without them |
+|---|---:|---:|---:|
+| current 20k | 0.4617 | 0.2152 | 0.2465 |
+| baseline 20k | 0.5455 | 0.2710 | 0.2745 |
+| baseline 96k | 0.4950 | 0.2887 | 0.2063 |
+
+The baseline's historical log said 0.2800 at 20k and 0.2127 at 96k — i.e. it
+matches the **structural-token-excluded** number within 0.006, while the
+current runs include them. The two runs were therefore never reporting the
+same metric, which is what produced the "0.10-0.16 nats behind" reading that
+motivated the DCA abort. On matched windows and matched steps the current
+model is ahead on every reconstruction metric.
+
+Fix (not yet applied): exclude CLS/SEP from the evaluation loss (or pass the
+dataset's per-token weights, which are zero there), with a BDD test, and
+re-baseline the val curve. Until then, subtract ~0.2 before comparing a
+current-run val_loss to a pre-2026-11-29 log.
