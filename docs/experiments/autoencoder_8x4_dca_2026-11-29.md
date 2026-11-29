@@ -152,11 +152,11 @@ capacity is spent on plausible content instead of exact square identity.
    nothing: CE 0.5413 (full) → 0.5413 (256) → 0.5470 (128). The dimensions
    above ~128 carry variance but not loss-relevant information.
 2. At a matched step and on identical windows the 256-d model is **better**
-   than the 512-d one: CE 0.4617 vs 0.5455 (20k), and the 256-d model at
-   27.5k (0.4665) already beats the 512-d model's final checkpoint
-   (0.4950 at 96k), with a higher exact-board rate (3.0 % vs 4.6 %, wrong
-   squares 5.32 vs 4.80 — wait, exact-board is 3.0 vs 4.6, so the 96k model
-   is ahead on board exactness while behind on CE).
+   than the 512-d one: CE 0.4617 vs 0.5455 (20k), exact-board 2.2 % vs 1.2 %,
+   wrong squares 5.64 vs 6.23. (Against the baseline's *final* 96k checkpoint
+   the picture reverses as expected after 3.5x more steps: 0.4665 vs 0.4950
+   raw CE is an artefact of the structural-token bug below — corrected, the
+   96k model is ahead, 0.206 vs 0.230, with exact-board 4.6 % vs 3.0 %.)
 
 The binding constraint is the **window-level pooling** (30 boards → one
 vector), which no latent width can fix: 30 boards need ~7 kbit, a 512-d
