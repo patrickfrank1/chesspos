@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from src.dataset.token_stream import PAD
+from src.dataset.token_stream import EMPTY, PAD
 from src.modeling.autoencoder.bottleneck import AttentionBottleneck
 from src.modeling.autoencoder.config import AttentionAutoencoderConfig
 from src.modeling.autoencoder.decoder import LatentDecoder
@@ -144,11 +144,16 @@ class AttentionAutoencoderModel(nn.Module):
         padding_mask: torch.Tensor | None = None,
         weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Weighted cross entropy over every non-padding position."""
+        """Weighted cross entropy over every content position.
+
+        Structural tokens (``CLS``/``SEP``) are excluded: they are determined
+        by the position alone, training weights them at zero, and the head has
+        no gradient signal that would ever predict them.
+        """
         if padding_mask is None:
             padding_mask = tokens.ne(PAD)
         gold = restoration_targets(tokens, targets)
-        valid = padding_mask.bool() & gold.ne(PAD)
+        valid = padding_mask.bool() & gold.ge(EMPTY)
         if not valid.any():
             return logits.new_zeros(())
         return self._weighted_cross_entropy(
@@ -177,8 +182,11 @@ class AttentionAutoencoderModel(nn.Module):
             output["logits"] = self.head(hidden)
             return output
         gold = restoration_targets(tokens, targets)
-        supervised = padding_mask.bool() & gold.ne(PAD)
-        # The vocabulary head runs only on real tokens, which keeps the
+        # Structural CLS/SEP carry no content, are weighted zero in training
+        # and are never predicted, so scoring them only inflates the metric
+        # (measured: 2.3 % of tokens, CE 14-19, 45-58 % of the reported loss).
+        supervised = padding_mask.bool() & gold.ge(EMPTY)
+        # The vocabulary head runs only on supervised tokens, which keeps the
         # [tokens, vocab] tensor small; chunking keeps it bounded in memory.
         flat_hidden = flatten_valid(hidden, supervised)
         flat_gold = torch.masked_select(gold, supervised)

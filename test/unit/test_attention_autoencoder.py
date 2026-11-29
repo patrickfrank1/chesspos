@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from bdd import given, then, when
 from src.dataset.token_stream import (
+    EMPTY,
     PAD,
     SEP,
     VOCAB_SIZE,
@@ -196,10 +197,11 @@ class TestReconstructionLoss:
             assert restored.tolist() == [[3, 4, 5, 17, 2, 0]]
         return
 
-    def test_loss_supervises_every_non_pad_token(self):
+    def test_loss_supervises_every_content_token(self):
         with given("a masked window"):
             model = AttentionAutoencoderModel(tiny_config())
             batch, tokens_np = masked_batch(game_segments())
+            content = (tokens_np != PAD) & (tokens_np >= EMPTY)
 
         with when("the reconstruction loss is computed"):
             output = model(
@@ -210,9 +212,92 @@ class TestReconstructionLoss:
                 weights=torch.ones_like(batch["weights"]),
             )
 
-        with then("all non-pad positions are supervised"):
-            assert output["n_supervised"] == int((tokens_np != PAD).sum())
+        with then("every content position is supervised exactly once"):
+            assert output["n_supervised"] == int(content.sum())
             assert output["loss"].item() > 0
+        return
+
+    def test_loss_ignores_cls_and_sep_positions(self):
+        with given("a masked window and a model"):
+            model = AttentionAutoencoderModel(tiny_config()).eval()
+            batch, tokens_np = masked_batch(game_segments())
+            gold = restoration_targets(batch["tokens"], batch["targets"])
+            content = (gold != PAD) & (gold >= EMPTY)
+
+        with when("the model loss and a content-only CE are computed"):
+            with torch.no_grad():
+                output = model(
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    padding_mask=batch["padding_mask"],
+                    targets=batch["targets"],
+                    weights=torch.ones_like(batch["weights"]),
+                )
+                logits = model.head(output["hidden_states"])
+                expected = F.cross_entropy(logits[content], gold[content])
+
+        with then("the structural tokens do not contribute to the loss"):
+            assert output["loss"].item() == pytest.approx(expected.item(), rel=1e-6)
+        return
+
+    def test_weighted_training_loss_is_unchanged_by_the_exclusion(self):
+        with given("balanced-v1 style weights that zero the structural tokens"):
+            model = AttentionAutoencoderModel(tiny_config()).eval()
+            batch, _ = masked_batch(game_segments())
+            gold = restoration_targets(batch["tokens"], batch["targets"])
+            weights = torch.ones_like(gold, dtype=torch.float32)
+            weights[(gold < EMPTY)] = 0.0
+
+        with when("the weighted loss is computed with and without those tokens"):
+            with torch.no_grad():
+                output = model(
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    padding_mask=batch["padding_mask"],
+                    targets=batch["targets"],
+                    weights=weights,
+                )
+                logits = model.head(output["hidden_states"])
+                valid = (gold != PAD) & (gold >= EMPTY)
+                per_token = F.cross_entropy(
+                    logits[valid], gold[valid], reduction="none"
+                )
+                expected = (per_token * weights[valid]).sum() / weights[valid].sum()
+
+        with then("training is numerically unaffected"):
+            assert output["loss"].item() == pytest.approx(expected.item(), rel=1e-6)
+        return
+
+    def test_loss_from_logits_ignores_structural_tokens(self):
+        with given("logits for a masked window"):
+            model = AttentionAutoencoderModel(tiny_config()).eval()
+            batch, _ = masked_batch(game_segments())
+            gold = restoration_targets(batch["tokens"], batch["targets"])
+            content = (gold != PAD) & (gold >= EMPTY)
+
+        with when("the loss is computed from full logits"):
+            with torch.no_grad():
+                hidden = model.decode(
+                    model.encode_latent(
+                        batch["tokens"],
+                        batch["segment_ids"],
+                        batch["padding_mask"],
+                    ),
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    batch["padding_mask"],
+                )
+                logits = model.head(hidden)
+                loss = model.loss_from_logits(
+                    logits,
+                    batch["tokens"],
+                    batch["targets"],
+                    batch["padding_mask"],
+                )
+                expected = F.cross_entropy(logits[content], gold[content])
+
+        with then("only content positions are scored"):
+            assert loss.item() == pytest.approx(expected.item(), rel=1e-6)
         return
 
     def test_padding_does_not_change_the_loss(self):
@@ -561,7 +646,7 @@ class TestConfiguration:
             assert torch.allclose(expected, actual, atol=1e-6)
         return
 
-    def test_loss_is_the_weighted_cross_entropy_of_the_gold_sequence(self):
+    def test_loss_is_the_weighted_cross_entropy_of_the_content_sequence(self):
         with given("known logits, tokens, and targets"):
             model = AttentionAutoencoderModel(tiny_config()).eval()
             tokens = torch.tensor([[3, 4, 1, 17, 2]])
@@ -573,8 +658,9 @@ class TestConfiguration:
         with when("the model loss is evaluated on those logits"):
             loss = model.loss_from_logits(logits, tokens, targets, padding)
 
-        with then("it matches full-sequence cross entropy"):
-            expected = F.cross_entropy(logits[0], gold[0])
+        with then("it matches cross entropy over the content positions only"):
+            content = gold[0] >= EMPTY
+            expected = F.cross_entropy(logits[0][content], gold[0][content])
             assert loss.item() == pytest.approx(expected.item(), rel=1e-5)
         return
 
