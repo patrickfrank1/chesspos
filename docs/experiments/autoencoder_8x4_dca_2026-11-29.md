@@ -230,3 +230,25 @@ rank only because its latent is twice as wide.
 Caveat: single seed and a 1024-position probe pool (the no-DCA run's own R²
 moved 0.308 -> 0.271 between 10k and 12k), so the 12k gap is inside noise;
 the 10k gap and the piece/rank ordering are not.
+
+---
+
+# Fix applied (2026-11-29, `802f00a`)
+
+`AttentionAutoencoderModel.forward` and `loss_from_logits` now supervise only
+content/state positions (`gold >= EMPTY`), excluding `CLS`/`SEP`. Training is
+numerically unchanged under `balanced-v1` (the structural weights are already
+zero; covered by a test), and with weighting disabled the head simply stops
+being asked to emit position-determined tokens. Four BDD tests were added.
+
+Verified end to end through `evaluate()` on the 20k checkpoint of the running
+no-DCA arm: **val_loss 0.4618 → 0.2505**, val_acc 0.9041 unchanged.
+
+The running job was restarted from step 29 000 to pick the fix up. Its
+`best_val_loss` still carries the pre-fix value (0.4618), so the first
+post-resume evaluation replaces `best.pt` immediately; that is expected.
+
+When comparing to anything logged before 2026-11-29, subtract ~0.21 from the
+old val_loss, or better, re-score both checkpoints with the current code
+(see `data/models/decomposition_arms.json` on the box and the probe copies in
+`hf://buckets/patrickfrank1/chesspos-checkpoints/run_ae_d512l8d4_nodca_100k/probes/`).
