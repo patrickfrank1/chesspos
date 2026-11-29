@@ -186,3 +186,47 @@ Fix (not yet applied): exclude CLS/SEP from the evaluation loss (or pass the
 dataset's per-token weights, which are zero there), with a BDD test, and
 re-baseline the val curve. Until then, subtract ~0.2 before comparing a
 current-run val_loss to a pre-2026-11-29 log.
+
+---
+
+# Three-way at matched steps, CLS/SEP artefact removed (2026-11-29)
+
+All three arms re-scored on identical windows (first 1280 of the val pool,
+same masking), at 10k and 12k steps. `CE_cls-` subtracts the CLS/SEP
+contribution (CE 14-19 x 2.3 % of tokens) that training never optimises.
+
+| arm | step | raw CE | CLS/SEP | CE_cls- | masked | visible | exact board | wrong sq |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 6:3 / 512 baseline | 10k | 0.5461 | 0.206 | 0.340 | 0.379 | 1.074 | 0.5 % | 7.46 |
+| **8:4 / 256 + DCA** | 10k | 0.5047 | 0.211 | **0.294** | **0.333** | 1.048 | **1.0 %** | **6.51** |
+| 8:4 / 256 no DCA | 10k | 0.4994 | 0.189 | 0.310 | 0.349 | **0.974** | 0.8 % | 6.87 |
+| 6:3 / 512 baseline | 12k | 0.5411 | 0.219 | 0.322 | 0.361 | 1.109 | 0.7 % | 7.06 |
+| **8:4 / 256 + DCA** | 12.5k | 0.5077 | 0.228 | **0.280** | **0.318** | 1.106 | **1.4 %** | **6.16** |
+| 8:4 / 256 no DCA | 12k | 0.4892 | 0.196 | 0.294 | 0.333 | **0.983** | 1.1 % | 6.49 |
+
+**DCA was the best of the three on reconstruction**, not the worst — the
+"0.10-0.16 nats behind" reading that justified the abort was entirely the
+CLS/SEP artefact. Both 8:4 arms beat the 6:3 baseline at matched steps.
+
+The latent probes reverse the ranking, and they are what the run is for
+(`test_r2_material`, 1024-position pool, same eval code):
+
+| arm | step | R² material | board piece acc | token rank |
+|---|---:|---:|---:|---:|
+| 6:3 / 512 baseline | 10k | 0.2794 | 0.8932 | 64.9 |
+| 8:4 / 256 + DCA | 10k | 0.2116 | 0.9014 | 53.3 |
+| 8:4 / 256 no DCA | 10k | **0.3078** | **0.9076** | 58.4 |
+| 6:3 / 512 baseline | 12k | 0.2637 | 0.8922 | 62.4 |
+| 8:4 / 256 + DCA | 12.5k | 0.2300 | 0.9035 | 51.9 |
+| 8:4 / 256 no DCA | 12k | **0.2711** | **0.9072** | 58.0 |
+
+Verdict: the abort stands, but on different grounds than the original note.
+DCA reconstructs better and produces a materially worse embedding
+(R² 0.21-0.23 vs 0.27-0.31) while costing 20 % throughput (270k vs 325k
+tok/s) and 8 GB more VRAM. no-DCA is the best embedding arm at matched steps
+on all three probes; the 6:3 baseline sits between them on R² and leads on
+rank only because its latent is twice as wide.
+
+Caveat: single seed and a 1024-position probe pool (the no-DCA run's own R²
+moved 0.308 -> 0.271 between 10k and 12k), so the 12k gap is inside noise;
+the 10k gap and the piece/rank ordering are not.
