@@ -252,3 +252,33 @@ When comparing to anything logged before 2026-11-29, subtract ~0.21 from the
 old val_loss, or better, re-score both checkpoints with the current code
 (see `data/models/decomposition_arms.json` on the box and the probe copies in
 `hf://buckets/patrickfrank1/chesspos-checkpoints/run_ae_d512l8d4_nodca_100k/probes/`).
+
+---
+
+# Per-masking-mode accuracy (2026-11-29)
+
+The trainer logs whole-board / random / span eval modes, not the training
+mixture's own two modes, so this was measured with a probe that records which
+mode each val window actually drew (`masking_modes.py`, 640 windows: 224 rect,
+414 skip-gram, 2 random; identical windows for every checkpoint).
+
+Masked-token accuracy over content tokens (structural excluded):
+
+| checkpoint | rect acc | rect piece acc | rect CE | skip-gram acc | skip piece acc | skip CE |
+|---|---:|---:|---:|---:|---:|---:|
+| 8:4 no-DCA @42k | **0.8718** | **0.8226** | **0.3831** | **0.9222** | **0.9123** | **0.2294** |
+| 6:3 baseline @42k | 0.8633 | 0.8052 | 0.4193 | 0.9133 | 0.9014 | 0.2558 |
+| 8:4 + DCA @10k | **0.8444** | 0.7485 | **0.4820** | **0.8920** | 0.8748 | **0.3098** |
+| 8:4 no-DCA @10k | 0.8332 | **0.7531** | 0.5112 | 0.8876 | **0.8775** | 0.3244 |
+| 6:3 baseline @10k | 0.8325 | 0.7391 | 0.5268 | 0.8782 | 0.8699 | 0.3550 |
+
+At 42k the current run is ahead of the 6:3 baseline on both modes (+0.9 pt
+acc, +1.7 / +1.1 pt piece accuracy, CE -0.036 / -0.026). At 10k DCA led on raw
+accuracy and CE in both modes (the reconstruction advantage already measured),
+while no-DCA led on rectangle *piece* accuracy — consistent with the latent
+probe ranking no-DCA first.
+
+Rectangle accuracy is lower than skip-gram accuracy for every checkpoint: a
+masked rectangle must be filled from the same board's remaining context, while
+a fully masked board in a skip-gram window can be inferred from the surrounding
+visible boards along the game.
