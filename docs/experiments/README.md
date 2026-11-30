@@ -28,6 +28,7 @@ to step 81,600 and was **stopped on 2026-11-23**. A full re-evaluation on a
 
 | Date | Report | Topic | Outcome |
 |---|---|---|---|
+| 2026-11-30 | [Full fine-tune of the 8:4 autoencoder](autoencoder_8x4_finetune_2026-11-30.md) | Every parameter of the 8:4 / latent-256 attention autoencoder trained on sacrifice classification (full 6.16M corpus) and score regression (200k games) | Running; results pending. |
 | 2026-11-22 | [Attention autoencoder, one 512-d bottleneck per window](attention_autoencoder_6m_2026-11-22.md) | Single latent per packed window, latent-only decoder, full-sequence reconstruction, 6M params | Stopped at 42k/100k (val loss 1.57 → 0.7415, masked acc 0.33 → 0.650). Plateau = loss/metric mismatch: 88% of errors are empty squares, only 4.9% of loss weight; +3.5 EMPTY bias lifts accuracy to 0.861. 512-d latent caps 30-position reconstruction at 0.753. 20M/1024-d follow-up proposed. |
 | 2026-11-23 | [Attention autoencoder, 20M / 1024-d follow-up](attention_autoencoder_6m_2026-11-22.md#results-20m-run-stopped-at-81600) | 20.39M params, 1024-d latent, `balanced-v1` weights, 50/50 rect/skip-gram masking, batch 128 | Stopped at 81.6k/100k. `val_loss` 0.7443 → 0.5022, `val_acc` 0.8087 → 0.9093. Full re-eval on 4,096 positions: material R² **0.750 [0.736,0.765]** vs **0.463** for the 6M/512-d at the same protocol; plateau from ~56k. Capacity added linear material information (PC2 0.14 → 0.37), not tighter neighbourhoods. |
 | 2026-11-15 | [Downstream probes: sacrifice classification and position score regression](downstream_probes_2026-11-15.md) | Frozen, last-block, and full-model fine-tuning of `run_20m_lazy` and `run_6m_isolated` on two downstream tasks | Score: frozen AUC 0.587 vs 0.656 for a material baseline; full fine-tuning lifts them to 0.713 / 0.700. Sacrifice (1M subset): frozen PR-AUC ~0.20; full fine-tuning lifts 20m to 0.455 / 6m to 0.387 (AUROC 0.834 / 0.802). Pooling is irrelevant; adaptation is the lever. |
@@ -68,6 +69,15 @@ Attention autoencoder runs:
   4,096-position probes, metrics JSON, neighbour reports, PCA plot)
 - `run_ae_20m_100k_logs/evals/sweep/` — 6M-vs-20M checkpoint sweep on a fixed
   4,096-position pool
+
+Downstream fine-tunes of the 8:4 autoencoder:
+
+- `downstream/ae8x4_run/ae8x4/score/` — score probe (`best.pt`, `last.pt`,
+  `metrics.json`, `predictions.npz`)
+- `downstream/ae8x4_run/ae8x4/score_test/` — held-out 20k-game test eval
+- `downstream/ae8x4_run/ae8x4/sacrifice/` — sacrifice classifier checkpoints
+  and `metrics.json`
+- `downstream/ae8x4_run/run.log` — full fine-tune log
 
 ## Recurring failure modes
 
