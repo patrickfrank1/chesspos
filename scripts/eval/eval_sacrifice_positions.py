@@ -1,0 +1,109 @@
+"""Score a sacrifice classifier on one position per held-out puzzle.
+
+Saves per-sample probabilities so PR/ROC curves can be plotted without
+re-training. The default position is `packed[0]`, the critical position where
+the solver has to move.
+
+    PYTHONPATH=. python3 scripts/eval/eval_sacrifice_positions.py \
+        --checkpoint data/models/downstream_finetune/ae8x4/sacrifice_position/best.pt \
+        --output data/models/downstream_finetune/ae8x4/sacrifice_position/scores.npz
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from src.dataset.puzzle_variants import (
+    PuzzleVariantDataset,
+    build_single_position_plan,
+    load_puzzle_records,
+    split_for_puzzle,
+)
+from src.run.classify_position import load_classifier
+from src.run.train_puzzle_classifier import make_loader
+from src.training.autocast import autocast_context
+from src.training.puzzle_metrics import binary_metrics
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--data-dir", default="data/processed/puzzles")
+    parser.add_argument("--theme", default="sacrifice")
+    parser.add_argument("--position-index", type=int, default=0)
+    parser.add_argument("--val-ratio", type=float, default=0.1)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--amp", choices=("none", "bf16"), default="bf16")
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--device", default=None)
+    return parser.parse_args()
+
+
+@torch.no_grad()
+def predict(model, loader, device: torch.device, amp: str) -> tuple[np.ndarray, ...]:
+    scores: list[np.ndarray] = []
+    labels: list[np.ndarray] = []
+    puzzle_ids: list[str] = []
+    for batch in loader:
+        tokens = batch["tokens"].to(device, non_blocking=True)
+        segment_ids = batch["segment_ids"].to(device, non_blocking=True)
+        padding_mask = batch["padding_mask"].to(device, non_blocking=True)
+        with autocast_context(device, amp):
+            logits = model(tokens, segment_ids, padding_mask)
+        scores.append(torch.sigmoid(logits).float().cpu().numpy())
+        labels.append(batch["labels"].numpy())
+        puzzle_ids.extend(batch["puzzle_ids"])
+    return (
+        np.concatenate(scores).astype(np.float32),
+        np.concatenate(labels).astype(np.int8),
+        np.asarray(puzzle_ids),
+    )
+
+
+def main() -> int:
+    args = parse_args()
+    device = torch.device(
+        args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    records = load_puzzle_records(args.data_dir, args.theme)
+    val = [
+        record
+        for record in records
+        if split_for_puzzle(record.puzzle_id, args.val_ratio) == "val"
+    ]
+    del records
+    plan = build_single_position_plan(val, args.position_index)
+    loader = make_loader(
+        PuzzleVariantDataset(val, plan),
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        device=device,
+    )
+    model = load_classifier(args.checkpoint, device)
+    scores, labels, puzzle_ids = predict(model, loader, device, args.amp)
+    metrics = binary_metrics(scores, labels)
+
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(output, scores=scores, labels=labels, puzzle_ids=puzzle_ids)
+    print(
+        json.dumps(
+            {
+                "checkpoint": args.checkpoint,
+                "positions": int(scores.size),
+                "positives": int(labels.sum()),
+                "metrics": metrics,
+            }
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
