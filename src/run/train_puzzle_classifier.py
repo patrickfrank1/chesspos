@@ -15,6 +15,8 @@ from src.dataset.puzzle_variants import (
     PuzzleRecord,
     PuzzleVariantDataset,
     RollingVariantPlanner,
+    SinglePositionPlanner,
+    build_single_position_plan,
     collate_variants,
     load_puzzle_records,
     split_for_puzzle,
@@ -107,6 +109,17 @@ def parse_args() -> argparse.Namespace:
         help="Positive-class weight; calibrated from train labels when omitted",
     )
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--single-position",
+        action="store_true",
+        help="Train and validate on one position per puzzle instead of windows",
+    )
+    parser.add_argument(
+        "--position-index",
+        type=int,
+        default=0,
+        help="Position used by --single-position (0 is the critical position)",
+    )
     parser.add_argument(
         "--resume",
         default=None,
@@ -276,6 +289,8 @@ def save_checkpoint(
     metrics: dict[str, float],
     feature: str = "native",
     encoder_lr: float = 1e-5,
+    single_position: bool = False,
+    position_index: int = 0,
 ) -> None:
     torch.save(
         {
@@ -288,6 +303,8 @@ def save_checkpoint(
             "unfreeze_all": model.unfreeze_all,
             "encoder_lr": encoder_lr,
             "planner_state": planner.state_dict(),
+            "single_position": single_position,
+            "position_index": position_index,
             "epoch": epoch,
             "metrics": metrics,
         },
@@ -336,12 +353,25 @@ def main() -> int:
         unfreeze_all=args.unfreeze_all,
     ).to(device)
 
-    planner = RollingVariantPlanner(
-        train_records,
-        positive_fraction=args.positive_fraction,
-        seed=args.seed,
+    planner = (
+        SinglePositionPlanner(
+            train_records,
+            position_index=args.position_index,
+            positive_fraction=args.positive_fraction,
+            seed=args.seed,
+        )
+        if args.single_position
+        else RollingVariantPlanner(
+            train_records,
+            positive_fraction=args.positive_fraction,
+            seed=args.seed,
+        )
     )
-    val_plan = build_validation_plan(val_records)
+    val_plan = (
+        build_single_position_plan(val_records, args.position_index)
+        if args.single_position
+        else build_validation_plan(val_records)
+    )
     val_loader = make_loader(
         PuzzleVariantDataset(val_records, val_plan),
         batch_size=args.batch_size,
@@ -391,6 +421,13 @@ def main() -> int:
             raise ValueError(
                 "resume checkpoint was written with a different feature recipe"
             )
+        if (
+            bool(resume.get("single_position", False)) != args.single_position
+            or int(resume.get("position_index", 0)) != args.position_index
+        ):
+            raise ValueError(
+                "resume checkpoint was written with a different input mode"
+            )
         model.encoder.load_state_dict(resume["encoder_state"])
         model.head.load_state_dict(resume["head_state"])
         planner.load_state_dict(resume["planner_state"])
@@ -414,7 +451,8 @@ def main() -> int:
         f"theme={args.theme} device={device} loss={args.loss} "
         f"pooling={args.pooling} feature={args.feature} "
         f"unfreeze_last_block={args.unfreeze_last_block} "
-        f"unfreeze_all={args.unfreeze_all}"
+        f"unfreeze_all={args.unfreeze_all} "
+        f"input={'position#' + str(args.position_index) if args.single_position else 'window'}"
     )
     if focal is not None:
         print(f"focal_gamma={focal.gamma:.4f} focal_alpha={focal.alpha:.4f}")
@@ -468,6 +506,8 @@ def main() -> int:
             metrics,
             feature=args.feature,
             encoder_lr=args.encoder_lr,
+            single_position=args.single_position,
+            position_index=args.position_index,
         )
         if metrics["pr_auc"] > best_pr_auc:
             best_pr_auc = metrics["pr_auc"]
@@ -479,6 +519,8 @@ def main() -> int:
                 metrics,
                 feature=args.feature,
                 encoder_lr=args.encoder_lr,
+                single_position=args.single_position,
+                position_index=args.position_index,
             )
             print(f"saved best checkpoint to {output_dir / 'best.pt'}")
         if args.abort_if_chance and epoch < args.epochs:

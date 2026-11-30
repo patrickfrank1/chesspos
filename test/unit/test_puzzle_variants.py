@@ -8,7 +8,9 @@ from src.dataset.puzzle_variants import (
     PuzzleRecord,
     PuzzleVariantDataset,
     RollingVariantPlanner,
+    SinglePositionPlanner,
     build_epoch_plan,
+    build_single_position_plan,
     collate_variants,
     iter_variants,
     pack_segments,
@@ -387,4 +389,106 @@ class TestSplit:
         with then("roughly 20% land in validation"):
             ratio = splits.count("val") / len(splits)
             assert 0.18 < ratio < 0.22
+        return
+
+
+class TestSinglePositionPlan:
+    def test_validation_plan_uses_one_position_per_puzzle(self):
+        with given("records with different sequence lengths"):
+            records = make_records()
+
+        with when("the single-position validation plan is built"):
+            plan = build_single_position_plan(records, position_index=0)
+
+        with then("every usable puzzle contributes exactly one sample"):
+            assert len(plan) == len(records)
+            assert np.all(plan.start == 0)
+            assert np.all(plan.end == 0)
+            assert list(plan.puzzle_index) == list(range(len(records)))
+            assert list(plan.label) == [record.label for record in records]
+        return
+
+    def test_validation_plan_skips_puzzles_shorter_than_the_index(self):
+        with given("records whose first two puzzles have at most two positions"):
+            records = make_records()
+
+        with when("the plan asks for the third position"):
+            plan = build_single_position_plan(records, position_index=2)
+
+        with then("only puzzles with at least three positions are kept"):
+            kept = {records[int(index)].puzzle_id for index in plan.puzzle_index}
+            assert kept == {"p0", "p2", "n1"}
+            assert np.all(plan.start == 2)
+        return
+
+    def test_planner_balances_and_uses_each_negative_once(self):
+        with given("three positives and four negatives"):
+            records = make_records()
+            planner = SinglePositionPlanner(records, position_index=0, seed=17)
+
+        with when("one epoch plan is built"):
+            plan = planner.next_epoch()
+
+        with then("classes are balanced and no negative repeats"):
+            assert int(plan.label.sum()) == len(plan) - int(plan.label.sum())
+            negatives = plan.puzzle_index[plan.label == 0]
+            assert sorted(negatives.tolist()) == [3, 4, 5, 6]
+            positives = set(plan.puzzle_index[plan.label == 1].tolist())
+            assert positives <= {0, 1, 2}
+            assert np.all(plan.start == 0) and np.all(plan.end == 0)
+        return
+
+    def test_planner_is_deterministic_and_advances_its_state(self):
+        with given("two planners with the same seed"):
+            records = make_records()
+            first = SinglePositionPlanner(records, seed=17)
+            second = SinglePositionPlanner(records, seed=17)
+
+        with when("the first planner runs two epochs and the second resumes it"):
+            plan_a1 = first.next_epoch()
+            plan_a2 = first.next_epoch()
+            state = first.state_dict()
+            second.load_state_dict({"epoch": 1})
+            plan_b2 = second.next_epoch()
+
+        with then("epochs differ but a restored planner reproduces the next one"):
+            assert not np.array_equal(plan_a1.puzzle_index, plan_a2.puzzle_index)
+            assert np.array_equal(plan_a2.puzzle_index, plan_b2.puzzle_index)
+            assert state == {"epoch": 2}
+        return
+
+    def test_planner_rejects_a_missing_class_or_bad_index(self):
+        with given("records without positives"):
+            records = [make_record("n0", 2, 0), make_record("n1", 2, 0)]
+
+        with when("a planner is requested"):
+            errors = []
+            try:
+                SinglePositionPlanner(records, position_index=0)
+            except ValueError as error:
+                errors.append(error)
+            try:
+                SinglePositionPlanner(make_records(), position_index=-1)
+            except ValueError as error:
+                errors.append(error)
+
+        with then("both invalid configurations raise"):
+            assert len(errors) == 2
+        return
+
+    def test_dataset_item_packs_the_requested_single_position(self):
+        with given("a plan over the second position of a three-position puzzle"):
+            records = make_records()
+            plan = build_single_position_plan(records, position_index=1)
+            dataset = PuzzleVariantDataset(records, plan)
+
+        with when("one sample is built"):
+            sample = dataset[0]
+            expected = pack_segments([records[0].segments[1]])
+
+        with then("the row contains that position alone"):
+            assert np.array_equal(sample["tokens"], expected[0])
+            assert sample["label"] == records[0].label
+            assert sample["tokens"][0] == CLS
+            assert sample["tokens"][-1] == SEP
         return

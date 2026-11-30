@@ -1101,3 +1101,89 @@ class TestResume:
                 == 1
             )
         return
+
+
+class TestSinglePositionInput:
+    def test_training_records_the_single_position_input(self, tmp_path):
+        with given("a tiny encoder, a labeled shard and single-position input"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+                "--single-position",
+                "--position-index",
+                "0",
+            ]
+
+        with when("the training entry point runs"):
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                exit_code = cli.main()
+
+        with then("the checkpoint records the ablated input mode"):
+            assert exit_code == 0
+            checkpoint = torch.load(
+                tmp_path / "out" / "best.pt", map_location="cpu", weights_only=False
+            )
+            assert checkpoint["single_position"] is True
+            assert checkpoint["position_index"] == 0
+            assert checkpoint["planner_state"]["epoch"] == 1
+        return
+
+    def test_resume_rejects_a_different_input_mode(self, tmp_path):
+        with given("a checkpoint written from window inputs"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+            ]
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                assert cli.main() == 0
+
+        with when("a single-position run tries to resume it"):
+            resumed = argv + [
+                "--epochs",
+                "2",
+                "--single-position",
+                "--resume",
+                str(tmp_path / "out" / "last.pt"),
+            ]
+            with patch("sys.argv", resumed):
+                with pytest.raises(ValueError, match="different input mode"):
+                    cli.main()
+        return

@@ -306,6 +306,111 @@ class RollingVariantPlanner:
         return
 
 
+class SinglePositionPlanner:
+    """One position per puzzle per epoch, at a fixed index, balanced 50/50.
+
+    The windows planner draws subsequences of a puzzle; this one asks the
+    question "can the model classify the critical position alone?". Every
+    negative puzzle contributes exactly one sample per epoch, and positives are
+    drawn with replacement to match that count, so the class ratio is fixed
+    while the negative pool is still traversed exhaustively across epochs.
+    """
+
+    def __init__(
+        self,
+        records: Sequence[PuzzleRecord],
+        position_index: int = 0,
+        positive_fraction: float = 0.5,
+        seed: int = 0,
+    ):
+        if position_index < 0:
+            raise ValueError("position_index must be non-negative")
+        if not 0 < positive_fraction < 1:
+            raise ValueError("positive_fraction must be between 0 and 1")
+
+        self.records = list(records)
+        self.position_index = int(position_index)
+        self.positive_fraction = positive_fraction
+        self.seed = seed
+
+        usable = np.array(
+            [
+                index
+                for index, record in enumerate(self.records)
+                if len(record.segments) > self.position_index
+            ],
+            dtype=np.int32,
+        )
+        labels = np.array(
+            [self.records[int(index)].label for index in usable], dtype=np.int8
+        )
+        self.positive_indices = usable[labels == 1]
+        self.negative_indices = usable[labels == 0]
+        if self.positive_indices.size == 0 or self.negative_indices.size == 0:
+            raise ValueError(
+                "SinglePositionPlanner requires at least one positive and one "
+                "negative puzzle at the requested position"
+            )
+
+        self.n_neg = int(self.negative_indices.size)
+        self.n_pos = int(
+            round(self.n_neg * positive_fraction / (1.0 - positive_fraction))
+        )
+        self._epoch = 0
+        return
+
+    def next_epoch(self) -> EpochPlan:
+        rng = np.random.default_rng([self.seed, self._epoch])
+        positives = self.positive_indices[
+            rng.integers(0, self.positive_indices.size, size=self.n_pos)
+        ]
+        puzzle_index = np.concatenate([positives, self.negative_indices]).astype(
+            np.int32
+        )
+        start = np.full(puzzle_index.size, self.position_index, dtype=np.int16)
+        label = np.concatenate(
+            [
+                np.ones(positives.size, dtype=np.int8),
+                np.zeros(self.n_neg, dtype=np.int8),
+            ]
+        )
+        order = rng.permutation(puzzle_index.size)
+        self._epoch += 1
+        return EpochPlan(
+            puzzle_index=puzzle_index[order],
+            start=start[order],
+            end=start[order].copy(),
+            label=label[order],
+        )
+
+    def state_dict(self) -> dict:
+        return {"epoch": self._epoch}
+
+    def load_state_dict(self, state: dict) -> None:
+        self._epoch = int(state["epoch"])
+        return
+
+
+def build_single_position_plan(
+    records: Sequence[PuzzleRecord], position_index: int = 0
+) -> EpochPlan:
+    """One sample per puzzle at a fixed position, preserving prevalence."""
+    puzzle_index: list[int] = []
+    label: list[int] = []
+    for index, record in enumerate(records):
+        if len(record.segments) <= position_index:
+            continue
+        puzzle_index.append(index)
+        label.append(record.label)
+    positions = np.full(len(puzzle_index), position_index, dtype=np.int16)
+    return EpochPlan(
+        puzzle_index=np.asarray(puzzle_index, dtype=np.int32),
+        start=positions,
+        end=positions.copy(),
+        label=np.asarray(label, dtype=np.int8),
+    )
+
+
 def build_epoch_plan(
     records: Sequence[PuzzleRecord],
     positive_fraction: float = 0.5,
