@@ -956,3 +956,148 @@ class TestFineTuneOptions:
             assert checkpoint["unfreeze_last_block"] is False
             assert checkpoint["encoder_lr"] == 1e-3
         return
+
+
+class TestResume:
+    def test_resume_skips_the_completed_epochs(self, tmp_path, capsys):
+        with given("a first run that completed one epoch"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+            ]
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                assert cli.main() == 0
+            capsys.readouterr()
+
+        with when("training resumes from that checkpoint for a second epoch"):
+            resumed = argv + [
+                "--epochs",
+                "2",
+                "--resume",
+                str(tmp_path / "out" / "last.pt"),
+            ]
+            with patch("sys.argv", resumed):
+                exit_code = cli.main()
+            output = capsys.readouterr().out
+
+        with then("only the missing epoch runs and the planner advances"):
+            assert exit_code == 0
+            assert "resumed from" in output
+            assert "epoch=1 " not in output
+            assert "epoch=2 " in output
+            checkpoint = torch.load(
+                tmp_path / "out" / "last.pt", map_location="cpu", weights_only=False
+            )
+            assert checkpoint["epoch"] == 2
+            assert checkpoint["planner_state"]["epoch"] == 2
+        return
+
+    def test_resume_rejects_a_different_freeze_level(self, tmp_path):
+        with given("a checkpoint written by a frozen-encoder run"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+            ]
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                assert cli.main() == 0
+
+        with when("a full fine-tuning run tries to resume it"):
+            resumed = argv + [
+                "--epochs",
+                "2",
+                "--feature",
+                "full",
+                "--unfreeze-all",
+                "--resume",
+                str(tmp_path / "out" / "last.pt"),
+            ]
+            with patch("sys.argv", resumed):
+                with pytest.raises(ValueError, match="different fine-tuning level"):
+                    cli.main()
+        return
+
+    def test_resume_keeps_a_better_best_checkpoint(self, tmp_path):
+        with given("a run whose stored best is far better than its last epoch"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+            ]
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                assert cli.main() == 0
+            last_path = tmp_path / "out" / "last.pt"
+            best_path = tmp_path / "out" / "best.pt"
+            last = torch.load(last_path, map_location="cpu", weights_only=False)
+            last["metrics"]["pr_auc"] = 0.10
+            torch.save(last, last_path)
+            best = torch.load(best_path, map_location="cpu", weights_only=False)
+            best["metrics"]["pr_auc"] = 0.95
+            torch.save(best, best_path)
+
+        with when("a resumed epoch scores below the stored best"):
+            resumed = argv + ["--epochs", "2", "--resume", str(last_path)]
+            with patch("sys.argv", resumed):
+                assert cli.main() == 0
+
+        with then("the stored best checkpoint survives the resume"):
+            assert (
+                torch.load(best_path, map_location="cpu", weights_only=False)["epoch"]
+                == 1
+            )
+        return

@@ -107,6 +107,11 @@ def parse_args() -> argparse.Namespace:
         help="Positive-class weight; calibrated from train labels when omitted",
     )
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--resume",
+        default=None,
+        help="Resume from a checkpoint written by this script (same flags)",
+    )
     parser.add_argument("--device", default=None)
     parser.add_argument("--seed", type=int, default=17)
     return parser.parse_args()
@@ -371,6 +376,36 @@ def main() -> int:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     best_pr_auc = -1.0
+    start_epoch = 1
+    if args.resume is not None:
+        resume = torch.load(args.resume, map_location="cpu", weights_only=False)
+        if (
+            bool(resume.get("unfreeze_all", False)) != args.unfreeze_all
+            or bool(resume.get("unfreeze_last_block", False))
+            != args.unfreeze_last_block
+        ):
+            raise ValueError(
+                "resume checkpoint was written with a different fine-tuning level"
+            )
+        if resume.get("feature", "native") != args.feature:
+            raise ValueError(
+                "resume checkpoint was written with a different feature recipe"
+            )
+        model.encoder.load_state_dict(resume["encoder_state"])
+        model.head.load_state_dict(resume["head_state"])
+        planner.load_state_dict(resume["planner_state"])
+        start_epoch = int(resume["epoch"]) + 1
+        best_pr_auc = float(resume.get("metrics", {}).get("pr_auc", -1.0))
+        best_path = output_dir / "best.pt"
+        if best_path.exists():
+            previous_best = torch.load(
+                best_path, map_location="cpu", weights_only=False
+            )
+            best_pr_auc = max(
+                best_pr_auc,
+                float(previous_best.get("metrics", {}).get("pr_auc", -1.0)),
+            )
+        print(f"resumed from {args.resume} at epoch {start_epoch - 1}", flush=True)
     val_positives = int((val_plan.label == 1).sum())
     val_negatives = int((val_plan.label == 0).sum())
 
@@ -383,7 +418,7 @@ def main() -> int:
     )
     if focal is not None:
         print(f"focal_gamma={focal.gamma:.4f} focal_alpha={focal.alpha:.4f}")
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         plan = planner.next_epoch()
         train_loader = make_loader(
             PuzzleVariantDataset(train_records, plan),
