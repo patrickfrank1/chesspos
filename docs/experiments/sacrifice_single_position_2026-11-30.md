@@ -2,9 +2,8 @@
 
 ## Status
 
-**Running.** Started 2026-11-30 20:26 UTC on vast.ai instance 63384761
-(RTX 6000 Ada, 48 GB). One epoch of the single-position training task.
-Artifacts land in
+**Complete.** Ran 2026-11-30 20:26–20:54 UTC on vast.ai instance 63384761
+(RTX 6000 Ada, 48 GB), ~28 min / ~$0.3. Artifacts:
 `hf://buckets/patrickfrank1/chesspos-checkpoints/downstream/ae8x4_run/ae8x4/sacrifice_position/`.
 
 ## Question
@@ -77,4 +76,77 @@ material imbalance.
 
 ## Results
 
-Pending.
+Validation: one critical position per held-out puzzle (616,181 samples,
+7.56 % positive).
+
+| metric | value |
+|---|---:|
+| PR-AUC | **0.5694** |
+| AUROC | **0.8990** |
+| F1 (val-optimal threshold) | 0.5231 |
+| precision / recall | 0.5498 / 0.4988 |
+| accuracy | 0.9318 |
+| threshold | 0.836 |
+| train / val loss | 0.4198 / 0.3709 |
+
+PR-AUC is 7.5× the prevalence; accuracy now clears the always-negative
+baseline (0.924).
+
+### The control that matters
+
+The windowed run's 0.4501 was measured over **every** position of each
+held-out puzzle, which is a different (and easier) evaluation set. To separate
+the training task from the evaluation set, both checkpoints were scored on the
+identical critical-position plan (`single_position_control.json`):
+
+| checkpoint | training input | PR-AUC | AUROC | F1 |
+|---|---|---|---:|---:|---:|
+| windowed run, `sacrifice/best.pt` | contiguous subsequences | 0.3027 | 0.7528 | 0.2978 |
+| **this run, `sacrifice_position/best.pt`** | **one critical position** | **0.5694** | **0.8990** | **0.5231** |
+
+Training on the position that is actually being classified nearly doubles
+PR-AUC (+0.267) and adds +0.146 AUROC at identical inference cost. The
+windowed model also loses 0.15 PR-AUC when it is evaluated at the critical
+position instead of over the whole solution (0.4501 → 0.3027), which confirms
+that the later positions in a puzzle are easier: by then the sacrificed
+material is already off the board.
+
+### Against the other sacrifice results
+
+| model / task | eval set | PR-AUC | AUROC |
+|---|---|---|---:|---:|
+| 20M transformer, full FT, 1M windows | all positions | 0.455 | 0.834 |
+| 8:4 AE, full FT, windows, full corpus | all positions | 0.450 | 0.827 |
+| 8:4 AE, full FT, windows | critical position | 0.303 | 0.753 |
+| **8:4 AE, full FT, critical position** | **critical position** | **0.569** | **0.899** |
+| frozen AE, full corpus | all positions | 0.224 | 0.712 |
+
+The first two rows are not directly comparable to the last two (different
+evaluation sets), but the ordering is unambiguous: a model trained on the
+classification input beats every window-trained variant when both are scored
+on the same board.
+
+## Reading
+
+- The task is largely **local**: the critical board carries the signal, and
+  pooling a multi-position window into one 256-d latent actively hurts,
+  because the label is a property of one position but the training target is
+  attached to the whole subsequence.
+- The window formulation also spent capacity on sequence structure that the
+  label does not need. At 28 min for a full-corpus epoch, the single-position
+  task is ~2× cheaper per epoch and far stronger.
+- If a deployment wants one classifier for arbitrary positions (not just the
+  puzzle's critical one), this recipe is the right one: train and evaluate on
+  the same kind of input.
+
+## Artifacts
+
+- `ae8x4/sacrifice_position/{best.pt,last.pt,metrics.json}` — 106 MB each,
+  checkpoint carries `single_position=true`, `position_index=0`,
+  `planner_state.epoch=1`.
+- `ae8x4/single_position_control.json` — both checkpoints scored on the
+  identical critical-position plan.
+- `position.log` — full training log.
+- Code: `SinglePositionPlanner`, `build_single_position_plan` and
+  `--single-position/--position-index` (`afa7cda`), launcher task
+  (`5969ae5`), ordering check `scripts/analysis/verify_puzzle_order.py`.
