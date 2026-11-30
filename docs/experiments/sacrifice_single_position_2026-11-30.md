@@ -111,6 +111,8 @@ position instead of over the whole solution (0.4501 → 0.3027), which confirms
 that the later positions in a puzzle are easier: by then the sacrificed
 material is already off the board.
 
+![PR and ROC curves](figures/sacrifice_curves_ae8x4.png)
+
 ### Against the other sacrifice results
 
 | model / task | eval set | PR-AUC | AUROC |

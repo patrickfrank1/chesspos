@@ -24,11 +24,36 @@ to step 81,600 and was **stopped on 2026-11-23**. A full re-evaluation on a
 1,024-position training probes that suggested a late decline were noise. See
 [attention_autoencoder_6m_2026-11-22.md](attention_autoencoder_6m_2026-11-22.md).
 
+## 8:4 autoencoder downstream results (2026-11-30)
+
+All four sacrifice variants train the same 6.16M-puzzle corpus and differ in
+the input and readout; the score run is a separate head on the same encoder.
+Only the last three rows are directly comparable (identical 616k-position
+validation plan).
+
+| run | input | eval set | params trained | PR-AUC | AUROC | F1 |
+|---|---|---|---|---:|---:|---:|
+| [windowed](autoencoder_8x4_finetune_2026-11-30.md) | packed subsequences | all positions (2.85M) | enc + bottleneck + head | 0.4501 | 0.8273 | 0.4377 |
+| [windowed](autoencoder_8x4_finetune_2026-11-30.md) | packed subsequences | critical position (616k) | enc + bottleneck + head | 0.3027 | 0.7528 | 0.2978 |
+| [critical position](sacrifice_single_position_2026-11-30.md) | one position (`packed[0]`) | critical position (616k) | enc + bottleneck + head | 0.5694 | 0.8990 | 0.5231 |
+| [decoder head](sacrifice_decoder_head_2026-11-30.md) | one position (`packed[0]`) | critical position (616k) | enc + bottleneck + **decoder** + head | **0.5774** | **0.9018** | **0.5312** |
+
+![Sacrifice PR and ROC curves](figures/sacrifice_curves_ae8x4.png)
+
+Score regression (200k games, 3 epochs, held-out 20k-game test split): R²
+**0.1201**, decisive AUC **0.6984**, MAE 0.7866 — against 0.065 / 0.656 / 0.835
+for an affine material baseline.
+
+Take-away: the input/task alignment is worth +0.267 PR-AUC on the same
+evaluation; putting the head on the decoder adds +0.008 (inside noise) at 35 %
+more compute. The window bottleneck is a handicap for per-position labels;
+decoder depth is not the fix.
+
 ## Experiment reports
 
 | Date | Report | Topic | Outcome |
 |---|---|---|---|
-| 2026-11-30 | [Sacrifice head on the decoder readout](sacrifice_decoder_head_2026-11-30.md) | Head on the 8:4 autoencoder's decoder output, so the label trains encoder + bottleneck + decoder; leak-free because the decoder never sees the token ids | Running; results pending. |
+| 2026-11-30 | [Sacrifice head on the decoder readout](sacrifice_decoder_head_2026-11-30.md) | Head on the 8:4 autoencoder's decoder output, so the label trains encoder + bottleneck + decoder; leak-free because the decoder never sees the token ids | **PR-AUC 0.5774 / AUROC 0.9018** vs 0.5694 / 0.8990 for the latent head — a gain inside seed noise, at ~35 % extra time. Whole stack trains stably; the readout is not the bottleneck. |
 | 2026-11-30 | [Sacrifice from the critical position alone](sacrifice_single_position_2026-11-30.md) | Single-position input ablation of the 8:4 autoencoder: `packed[0]` only, full 6.16M corpus, one epoch | **PR-AUC 0.569 / AUROC 0.899** at the critical position, vs 0.303 / 0.753 for the window-trained model on the same set (+0.267 PR-AUC). Ordering verified against the raw CSV. |
 | 2026-11-30 | [Full fine-tune of the 8:4 autoencoder](autoencoder_8x4_finetune_2026-11-30.md) | Every parameter of the 8:4 / latent-256 attention autoencoder trained on sacrifice classification (full 6.16M corpus) and score regression (200k games) | Score held-out R² **0.120** / AUC **0.698** (vs 0.065 / 0.656 material baseline). Sacrifice PR-AUC **0.450** / AUROC **0.827** (vs 0.224 / 0.712 frozen). One epoch sacrificed; three for score, best at epoch 2. |
 | 2026-11-22 | [Attention autoencoder, one 512-d bottleneck per window](attention_autoencoder_6m_2026-11-22.md) | Single latent per packed window, latent-only decoder, full-sequence reconstruction, 6M params | Stopped at 42k/100k (val loss 1.57 → 0.7415, masked acc 0.33 → 0.650). Plateau = loss/metric mismatch: 88% of errors are empty squares, only 4.9% of loss weight; +3.5 EMPTY bias lifts accuracy to 0.861. 512-d latent caps 30-position reconstruction at 0.753. 20M/1024-d follow-up proposed. |
