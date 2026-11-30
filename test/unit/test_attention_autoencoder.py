@@ -25,7 +25,13 @@ from src.modeling.autoencoder import (
     restoration_targets,
 )
 from src.modeling.factory import build_model, model_config_from_dict
+from src.modeling.frozen import embedding_dim
 from src.modeling.masking import IGNORE_INDEX, MaskingConfig, mask_stream
+from src.modeling.puzzle_classifier import (
+    FrozenEncoderClassifier,
+    PoolingClassifier,
+    PoolingClassifierConfig,
+)
 from src.training.objectives import AuxiliaryLossConfig, compute_training_loss
 from src.training.window_dataset import WindowDataset, WindowDatasetConfig
 
@@ -545,6 +551,73 @@ class TestEmbeddingInterface:
         with then("the result matches the evaluation harness shape"):
             assert pooled.shape == (1, 1, 8)
             assert mask.tolist() == [[True]]
+        return
+
+    def test_encode_keeps_the_graph_for_fine_tuning(self):
+        with given("an autoencoder and one position per row"):
+            model = AttentionAutoencoderModel(tiny_config())
+            tokens, segment_ids, padding = pack(game_segments(1))
+
+        with when("the fine-tuning recipe encodes the window"):
+            pooled, mask = model.encode(tokens, segment_ids, padding)
+            pooled.pow(2).sum().backward()
+
+        with then("the latent is one vector per row and the encoder adapts"):
+            assert pooled.shape == (1, 1, 8)
+            assert mask.tolist() == [[True]]
+            assert model.bottleneck.query.grad is not None
+            assert model.bottleneck.query.grad.abs().sum() > 0
+        return
+
+    def test_embed_remains_an_inference_recipe(self):
+        with given("an autoencoder and one position per row"):
+            model = AttentionAutoencoderModel(tiny_config())
+            tokens, segment_ids, padding = pack(game_segments(1))
+
+        with when("the inference embedding is requested"):
+            pooled, _ = model.embed(tokens, segment_ids, padding)
+
+        with then("the returned latent carries no graph"):
+            assert not pooled.requires_grad
+        return
+
+    def test_full_feature_width_is_the_bottleneck_width(self):
+        with given("an autoencoder whose latent is narrower than its trunk"):
+            model = AttentionAutoencoderModel(tiny_config(latent_dim=8))
+
+        with when("the downstream feature widths are requested"):
+            native = embedding_dim(model, "native")
+            full = embedding_dim(model, "full")
+
+        with then("both recipes expose the bottleneck width"):
+            assert native == 8
+            assert full == 8
+        return
+
+    def test_full_finetuning_trains_the_encoder_and_bottleneck(self):
+        with given("an autoencoder wrapped for full fine-tuning"):
+            encoder = AttentionAutoencoderModel(tiny_config())
+            head = PoolingClassifier(PoolingClassifierConfig(d_model=8))
+            model = FrozenEncoderClassifier(
+                encoder, head, feature="full", unfreeze_all=True
+            )
+            tokens, segment_ids, padding = pack(game_segments(2))
+
+        with when("a binary classification step is run"):
+            model.train()
+            logits = model(tokens, segment_ids, padding)
+            loss = F.binary_cross_entropy_with_logits(logits, torch.ones_like(logits))
+            loss.backward()
+
+        with then("every parameter of the embedding path is updated"):
+            assert all(parameter.requires_grad for parameter in encoder.parameters())
+            embedding_grad = encoder.encoder.embedding.token_embedding.weight.grad
+            assert embedding_grad is not None
+            assert embedding_grad.abs().sum() > 0
+            bottleneck_grad = encoder.bottleneck.out.weight.grad
+            assert bottleneck_grad is not None
+            assert bottleneck_grad.abs().sum() > 0
+            assert model.head.classifier.weight.grad is not None
         return
 
     def test_evaluation_helper_normalizes_autoencoder_embeddings(self):

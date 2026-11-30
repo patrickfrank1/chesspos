@@ -199,6 +199,20 @@ class AttentionAutoencoderModel(nn.Module):
         output["n_supervised"] = int(supervised.sum().item())
         return output
 
+    def encode(
+        self,
+        tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the window latent as a one-slot segment tensor, with gradients.
+
+        ``embed`` is the inference version of this recipe and runs under
+        ``torch.no_grad()``; fine-tuning uses ``encode`` so task gradients reach
+        the encoder blocks and the bottleneck.
+        """
+        return self.encode_content(tokens, segment_ids, padding_mask)
+
     def encode_content(
         self,
         tokens: torch.Tensor,

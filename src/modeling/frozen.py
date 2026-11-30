@@ -113,5 +113,9 @@ def embedding_dim(encoder: nn.Module, feature: str = "native") -> int:
     if feature in ("native", "native_positions"):
         return int(getattr(encoder.config, "latent_dim", encoder.config.d_model))
     if feature == "full":
+        # The autoencoder's full trunk is its attention-pooled bottleneck, so
+        # the full recipe exposes the latent width instead of the block width.
+        if getattr(encoder.config, "arch", "transformer") == "attention_autoencoder":
+            return int(encoder.config.latent_dim)
         return int(encoder.config.d_model)
     raise ValueError(f"feature must be one of {FEATURE_RECIPES}, got {feature!r}")
