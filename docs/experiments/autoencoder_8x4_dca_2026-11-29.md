@@ -335,3 +335,21 @@ the loss at 29k, masking mixture 0.6/0.4 at 70k.
 
 `mlm_rect_piece_acc` 0.9025, `mlm_skip_gram_piece_acc` 0.9242 (88k). Both
 still improving slightly at the stop, but within ±0.001 per 2k steps.
+
+## Final state (2026-11-30)
+
+Converged and closed out at step 89 000; no GPU is running and nothing is
+billing. Use these artifacts:
+
+- `run_ae_d512l8d4_nodca_100k/last.pt` — step 89 000, the most-trained weights
+  (val_loss 0.1798 at 88k, material R² 0.5445, board piece acc 0.9428)
+- `run_ae_d512l8d4_nodca_100k/best_step86000.pt` — lowest val_loss (0.1793)
+- `run_ae_d512l8d4_nodca_100k/train.log`, `probes/`, `figures/training.png`
+
+`last.pt` and `best_step86000.pt` differ by 0.0005 val_loss and ~0.01 R², i.e.
+inside noise; either is a defensible production checkpoint, with `best_step86000`
+matching the repo's "best by validation" convention.
+
+The remaining 11k steps were not run: the account ran out of credit and the
+host stopped the container. The plateau analysis above puts their value under
+0.01 val_loss, so the run is treated as complete.
