@@ -17,6 +17,12 @@
 # NUM_WORKERS.
 set -euo pipefail
 
+# Plain ssh shells have no HF_TOKEN; the box keeps it in /root/.hf_token.
+if [ -z "${HF_TOKEN:-}" ] && [ -f /root/.hf_token ]; then
+    HF_TOKEN=$(cat /root/.hf_token)
+    export HF_TOKEN
+fi
+
 TASK="${1:?usage: run_downstream_finetune.sh all|score|sacrifice}"
 CHECKPOINT="${CHECKPOINT:-data/models/ae_8x4/best_step86000.pt}"
 OUT_ROOT="${OUT_ROOT:-data/models/downstream_finetune/ae8x4}"
