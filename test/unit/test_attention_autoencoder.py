@@ -857,3 +857,59 @@ class TestFlashCompatibleAttention:
         with then("the varlen stream ignores the padded tail exactly"):
             assert torch.allclose(plain, padded, atol=1e-6)
         return
+
+
+class TestDecoderReadout:
+    def test_decoder_readout_pools_per_segment_and_keeps_gradients(self):
+        with given("an autoencoder and a two-position packed window"):
+            model = AttentionAutoencoderModel(tiny_config())
+            tokens, segment_ids, padding = pack(game_segments(2))
+
+        with when("the decoder readout is requested"):
+            pooled, mask = model.encode_decoder(tokens, segment_ids, padding)
+            pooled.pow(2).sum().backward()
+
+        with then("one vector per position comes back with decoder gradients"):
+            assert pooled.shape == (1, 2, 16)
+            assert mask.tolist() == [[True, True]]
+            gradient = model.decoder.blocks[0].qkv.weight.grad
+            assert gradient is not None
+            assert gradient.abs().sum() > 0
+        return
+
+    def test_decoder_feature_width_is_the_block_width(self):
+        with given("an autoencoder whose latent is narrower than its blocks"):
+            model = AttentionAutoencoderModel(tiny_config(latent_dim=8))
+
+        with when("the feature widths are requested"):
+            widths = {
+                feature: embedding_dim(model, feature)
+                for feature in ("native", "full", "decoder")
+            }
+
+        with then("the decoder recipe exposes the block width"):
+            assert widths == {"native": 8, "full": 8, "decoder": 16}
+        return
+
+    def test_decoder_feature_finetuning_trains_the_whole_stack(self):
+        with given("an autoencoder wrapped with the decoder readout"):
+            encoder = AttentionAutoencoderModel(tiny_config())
+            head = PoolingClassifier(PoolingClassifierConfig(d_model=16))
+            model = FrozenEncoderClassifier(
+                encoder, head, feature="decoder", unfreeze_all=True
+            )
+            tokens, segment_ids, padding = pack(game_segments(1))
+
+        with when("a binary classification step is run"):
+            model.train()
+            logits = model(tokens, segment_ids, padding)
+            loss = F.binary_cross_entropy_with_logits(logits, torch.ones_like(logits))
+            loss.backward()
+
+        with then("the decoder and the encoder both receive gradients"):
+            decoder_grad = encoder.decoder.blocks[0].qkv.weight.grad
+            encoder_grad = encoder.encoder.embedding.token_embedding.weight.grad
+            assert decoder_grad is not None and decoder_grad.abs().sum() > 0
+            assert encoder_grad is not None and encoder_grad.abs().sum() > 0
+            assert model.head.classifier.weight.grad is not None
+        return

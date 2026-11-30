@@ -9,6 +9,7 @@
 #   sacrifice_position
 #              sacrifice classification on one position per puzzle (the
 #              critical position, packed[0]), for the input ablation.
+#              POSITION_FEATURE=decoder puts the head on the decoder readout.
 #   all        score, then sacrifice; writes <out>/score.done / sacrifice.done.
 #
 # The encoder blocks, the attention bottleneck and the task head all train
@@ -17,7 +18,8 @@
 #
 # Env overrides: CHECKPOINT, OUT_ROOT, DATA_DIR, TRAIN_GAMES, SCORE_EPOCHS,
 # SACRIFICE_EPOCHS, BATCH_SCORE, BATCH_SACRIFICE, ENCODER_LR, HEAD_LR,
-# NUM_WORKERS, POSITION_EPOCHS, BATCH_POSITION, POSITION_INDEX, POSITION_OUT.
+# NUM_WORKERS, POSITION_EPOCHS, BATCH_POSITION, POSITION_INDEX, POSITION_OUT,
+# POSITION_FEATURE.
 set -euo pipefail
 
 # Plain ssh shells have no HF_TOKEN; the box keeps it in /root/.hf_token.
@@ -35,6 +37,7 @@ SCORE_EPOCHS="${SCORE_EPOCHS:-3}"
 SACRIFICE_EPOCHS="${SACRIFICE_EPOCHS:-3}"
 POSITION_EPOCHS="${POSITION_EPOCHS:-1}"
 POSITION_INDEX="${POSITION_INDEX:-0}"
+POSITION_FEATURE="${POSITION_FEATURE:-full}"
 BATCH_SCORE="${BATCH_SCORE:-256}"
 BATCH_SACRIFICE="${BATCH_SACRIFICE:-128}"
 BATCH_POSITION="${BATCH_POSITION:-256}"
@@ -139,7 +142,7 @@ if [ "$TASK" = "sacrifice_position" ]; then
         --epochs "$POSITION_EPOCHS" \
         --batch-size "$BATCH_POSITION" \
         --num-workers "$NUM_WORKERS" \
-        --feature full \
+        --feature "$POSITION_FEATURE" \
         --unfreeze-all \
         --encoder-lr "$ENCODER_LR" \
         --lr "$HEAD_LR" \

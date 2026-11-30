@@ -213,6 +213,40 @@ class AttentionAutoencoderModel(nn.Module):
         """
         return self.encode_content(tokens, segment_ids, padding_mask)
 
+    def encode_decoder(
+        self,
+        tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pool the decoder's per-token states into per-segment embeddings.
+
+        The decoder is conditioned only on the bottleneck latent plus
+        segment/slot embeddings — it never sees the input token identities — so
+        this readout is still a function of the latent alone. Gradients from a
+        downstream head reach the decoder blocks, the bottleneck and the
+        encoder.
+        """
+        if padding_mask is None:
+            padding_mask = tokens.ne(PAD)
+        latent = self.encode_latent(tokens, segment_ids, padding_mask)
+        hidden = self.decode(latent, tokens, segment_ids, padding_mask)
+        valid = padding_mask.bool() & tokens.ge(EMPTY)
+        width = hidden.shape[-1]
+        segments = int(segment_ids.max().item()) + 1
+        weights = valid.to(hidden.dtype)
+        sums = hidden.new_zeros((tokens.shape[0], segments, width))
+        sums.scatter_add_(
+            1,
+            segment_ids.unsqueeze(-1).expand(-1, -1, width),
+            hidden * weights.unsqueeze(-1),
+        )
+        counts = weights.new_zeros((tokens.shape[0], segments))
+        counts.scatter_add_(1, segment_ids, weights)
+        pooled = sums / counts.clamp_min(1.0).unsqueeze(-1)
+        present = counts.any(dim=0)
+        return pooled[:, present], counts[:, present] > 0
+
     def encode_content(
         self,
         tokens: torch.Tensor,

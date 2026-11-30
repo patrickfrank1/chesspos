@@ -3,7 +3,9 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-FEATURE_RECIPES = ("native", "full", "native_positions")
+FEATURE_RECIPES = ("native", "full", "native_positions", "decoder")
+# Recipes that keep the autograd graph open; only these may be fine-tuned.
+GRADIENT_RECIPES = ("full", "decoder")
 
 
 def encoder_embeddings(
@@ -24,6 +26,8 @@ def encoder_embeddings(
         return encoder.embed(tokens, segment_ids, padding_mask=padding_mask)
     if feature == "full":
         return encoder.encode(tokens, segment_ids, padding_mask=padding_mask)
+    if feature == "decoder":
+        return encoder.encode_decoder(tokens, segment_ids, padding_mask=padding_mask)
     if feature == "native_positions":
         return embed_per_position(encoder, tokens, segment_ids, padding_mask)
     raise ValueError(f"feature must be one of {FEATURE_RECIPES}, got {feature!r}")
@@ -117,5 +121,7 @@ def embedding_dim(encoder: nn.Module, feature: str = "native") -> int:
         # the full recipe exposes the latent width instead of the block width.
         if getattr(encoder.config, "arch", "transformer") == "attention_autoencoder":
             return int(encoder.config.latent_dim)
+        return int(encoder.config.d_model)
+    if feature == "decoder":
         return int(encoder.config.d_model)
     raise ValueError(f"feature must be one of {FEATURE_RECIPES}, got {feature!r}")

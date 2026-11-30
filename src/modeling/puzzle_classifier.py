@@ -7,7 +7,12 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from src.modeling.frozen import FEATURE_RECIPES, encoder_embeddings, freeze_encoder
+from src.modeling.frozen import (
+    FEATURE_RECIPES,
+    GRADIENT_RECIPES,
+    encoder_embeddings,
+    freeze_encoder,
+)
 from src.modeling.transformer import MaskedStreamTransformer
 
 
@@ -108,10 +113,10 @@ class FrozenEncoderClassifier(nn.Module):
             raise ValueError(
                 "unfreeze_last_block and unfreeze_all are mutually exclusive"
             )
-        if (unfreeze_last_block or unfreeze_all) and feature != "full":
+        if (unfreeze_last_block or unfreeze_all) and feature not in GRADIENT_RECIPES:
             raise ValueError(
-                "fine-tuning requires feature='full': the native embedding "
-                "runs under torch.no_grad()"
+                f"fine-tuning requires feature in {GRADIENT_RECIPES}: the native "
+                "embedding runs under torch.no_grad()"
             )
         self.encoder = encoder
         self.head = head

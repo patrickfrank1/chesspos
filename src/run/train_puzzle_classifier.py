@@ -22,7 +22,7 @@ from src.dataset.puzzle_variants import (
     split_for_puzzle,
 )
 from src.modeling.factory import build_model, model_config_from_dict
-from src.modeling.frozen import embedding_dim
+from src.modeling.frozen import FEATURE_RECIPES, embedding_dim
 from src.modeling.puzzle_classifier import (
     FrozenEncoderClassifier,
     PoolingClassifier,
@@ -67,7 +67,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pooling", choices=("mean", "attention"), default="attention")
     parser.add_argument(
         "--feature",
-        choices=("native", "full", "native_positions"),
+        choices=FEATURE_RECIPES,
         default="native",
         help="Encoder embedding: native embed() or full-trunk encode()",
     )

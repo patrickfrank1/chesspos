@@ -24,7 +24,7 @@ from src.dataset.game_outcomes import (
     split_for_game,
 )
 from src.modeling.factory import build_model, model_config_from_dict
-from src.modeling.frozen import embedding_dim
+from src.modeling.frozen import FEATURE_RECIPES, embedding_dim
 from src.modeling.score_head import (
     FrozenEncoderScore,
     ScoreHead,
@@ -63,9 +63,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--head-hidden-dim", type=int, default=256)
     parser.add_argument("--pooling", choices=("mean", "attention"), default="mean")
-    parser.add_argument(
-        "--feature", choices=("native", "full", "native_positions"), default="native"
-    )
+    parser.add_argument("--feature", choices=FEATURE_RECIPES, default="native")
     parser.add_argument("--loss", choices=("mse", "huber"), default="mse")
     parser.add_argument("--amp", choices=("none", "bf16"), default="none")
     parser.add_argument(
