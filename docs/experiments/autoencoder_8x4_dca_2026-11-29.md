@@ -282,3 +282,56 @@ Rectangle accuracy is lower than skip-gram accuracy for every checkpoint: a
 masked rectangle must be filled from the same board's remaining context, while
 a fully masked board in a skip-gram window can be inferred from the surrounding
 visible boards along the game.
+
+---
+
+# Run evaluation and plateau verdict (2026-11-30, stopped at 89k)
+
+The host stopped the container at step ~89 000. `last.pt` (step 89 000,
+`best_val_loss` 0.1793, mixture 0.6/0.4, git `8dbfc39`), `best_step86000.pt`
+and the full log are in
+`hf://buckets/patrickfrank1/chesspos-checkpoints/run_ae_d512l8d4_nodca_100k/`.
+Resuming the last 11k steps needs ~5 h / ~$3.5 of GPU, which is blocked on the
+vast.ai account having no credit.
+
+![training curves](figures/ae_8x4_nodca_100k_training.png)
+
+## Plateau: yes, in everything the loss measures
+
+| window | val_loss slope / step | drift over window | eval sd |
+|---|---:|---:|---:|
+| from 40k | −7.9e-7 | −0.038 | 0.0119 |
+| from 60k | −6.7e-7 | −0.019 | 0.0062 |
+| from 70k | −4.7e-7 | −0.009 | 0.0033 |
+| from 78k | −1.9e-7 | **−0.002** | 0.0011 |
+
+- val_loss over the last 10k steps: **0.1809 → 0.1798** (−0.001, i.e. ~2 eval
+  standard deviations over 5 evals, and the slope is 3x smaller than at 60k).
+- board piece accuracy: **0.9430 → 0.9428**, flat since 76k.
+- material R²: +0.013 over the last 10k, but eval-to-eval sd is 0.013 and the
+  probe's 95 % CI is ±0.15, so **no resolvable movement** since ~76k. The
+  trajectory (0.31 → 0.54) is real; the last few thousand steps are noise.
+- lr is 6.2e-6 at 89k (peak 2e-4), so the cosine had effectively finished:
+  the missing 11k steps were worth well under 0.01 val_loss by construction.
+
+## Where it landed vs the previous 100k run
+
+| | 6:3 · 512 · 100k steps | 8:4 · 256 · 89k steps |
+|---|---:|---:|
+| val_loss (content-only) | 0.2128 | **0.1798** |
+| val_acc (masked) | 0.9160 | **0.9169** |
+| board piece acc | 0.9318 | **0.9428** |
+| material R² | 0.5535 | 0.5445 (inside CI) |
+| token rank | 62.4 | 57.2 |
+| wall clock | ~26 h | ~24 h (325-365k tok/s) |
+
+The smaller latent with two extra encoder / one extra decoder block wins
+clearly on reconstruction and board accuracy at 11 % fewer steps, ties on the
+material probe, and uses a less redundant latent (rank 57 of 256 vs 62 of
+512). The two regime changes are marked on the figure: CLS/SEP removed from
+the loss at 29k, masking mixture 0.6/0.4 at 70k.
+
+## Per-masking-mode accuracy at the end
+
+`mlm_rect_piece_acc` 0.9025, `mlm_skip_gram_piece_acc` 0.9242 (88k). Both
+still improving slightly at the stop, but within ±0.001 per 2k steps.
