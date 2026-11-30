@@ -1381,6 +1381,8 @@ def main() -> None:
                     "mlm_board_prior_baseline",
                     "mlm_random_piece_acc",
                     "mlm_span_piece_acc",
+                    "mlm_rect_piece_acc",
+                    "mlm_skip_gram_piece_acc",
                     "mean_top10_cosine",
                     "mean_random_pair_cosine",
                     "cos_to_move_child",

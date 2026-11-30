@@ -420,3 +420,53 @@ class TestProbeConfidenceIntervals:
             assert np.isclose(cpu_corr1, gpu_corr1, atol=1e-3)
             assert np.isclose(cpu_corr2, gpu_corr2, atol=1e-3)
         return
+
+
+class TestTrainingMixtureModes:
+    def test_breakdown_scores_rect_and_skip_gram(self):
+        with given("a tiny model and random games"):
+            from src.evaluation.eval_suite import mlm_breakdown
+
+            model = MaskedStreamTransformer(TINY_CONFIG)
+            model.eval()
+            games = build_games()
+            device = torch.device("cpu")
+            prior = np.full(52, 1 / 52)
+
+        with when("the breakdown runs over every configured mode"):
+            stats = mlm_breakdown(
+                model,
+                games,
+                device,
+                windows=2,
+                batch_size=1,
+                seed=0,
+                max_seq_len=512,
+                max_segments=16,
+                prior=prior,
+            )
+
+        with then("both modes the trainer trains on are scored"):
+            assert "rect" in stats
+            assert "skip_gram" in stats
+            for mode in ("rect", "skip_gram"):
+                assert 0.0 <= stats[mode]["piece_acc"] <= 1.0
+                assert 0.0 <= stats[mode]["acc"] <= 1.0
+        return
+
+    def test_rect_and_skip_gram_configs_are_pure(self):
+        with given("the eval suite's mode table"):
+            from src.evaluation.eval_suite import MODE_CONFIGS
+
+        with when("the two training modes are inspected"):
+            rect = MODE_CONFIGS["rect"]
+            skip = MODE_CONFIGS["skip_gram"]
+
+        with then("each activates exactly one mixture component"):
+            assert rect.p_rect == 1.0
+            assert rect.p_skip_gram == 0.0
+            assert rect.p_random == 0.0 and rect.p_board == 0.0 and rect.p_span == 0.0
+            assert skip.p_skip_gram == 1.0
+            assert skip.p_rect == 0.0
+            assert skip.p_random == 0.0 and skip.p_board == 0.0 and skip.p_span == 0.0
+        return

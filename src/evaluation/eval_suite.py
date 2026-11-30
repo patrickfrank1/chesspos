@@ -35,6 +35,14 @@ MODE_CONFIGS = {
     "span": MaskingConfig(
         p_random=0.0, p_board=0.0, p_span=1.0, p_rect=0.0, p_skip_gram=0.0
     ),
+    # The two modes the training mixture actually draws, so a mixture change
+    # can be read per mode instead of only through the aggregate.
+    "rect": MaskingConfig(
+        p_random=0.0, p_board=0.0, p_span=0.0, p_rect=1.0, p_skip_gram=0.0
+    ),
+    "skip_gram": MaskingConfig(
+        p_random=0.0, p_board=0.0, p_span=0.0, p_rect=0.0, p_skip_gram=1.0
+    ),
 }
 SCALAR_CLASS_BOUNDS = {
     "turn": (TURN_WHITE, CASTLE_BASE),
