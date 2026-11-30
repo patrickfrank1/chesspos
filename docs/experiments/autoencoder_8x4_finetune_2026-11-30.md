@@ -136,11 +136,12 @@ always-negative baseline (0.924), as expected on a natural-prevalence split.
 
 | task | model / protocol | metric |
 |---|---|---|
-| score | frozen AE probe (this checkpoint) | R² 0.061, AUC 0.646 |
+| score | frozen 20M AE probe (`ae20m`, 2026-11-23) | R² 0.061, AUC 0.646 |
 | score | material-only affine baseline | R² 0.065, AUC 0.656 |
 | score | **8:4 AE, full fine-tune (this run)** | **R² 0.120, AUC 0.698** |
 | score | 20 m transformer, full fine-tune (2026-11-15) | R² 0.131, AUC 0.713 |
-| sacrifice | frozen AE, full corpus | PR-AUC 0.224, AUC 0.712 |
+| sacrifice | frozen 20M transformer, full corpus, all positions | PR-AUC 0.224, AUC 0.712 |
+| sacrifice | frozen 20M AE, per-position (`ae20m`) | PR-AUC 0.288, AUC 0.745 |
 | sacrifice | **8:4 AE, full fine-tune (this run)** | **PR-AUC 0.450, AUC 0.827** |
 | sacrifice | 20 m transformer, full fine-tune, 1 M subset | PR-AUC 0.455, AUC 0.834 |
 

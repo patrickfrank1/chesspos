@@ -119,7 +119,8 @@ material is already off the board.
 | 8:4 AE, full FT, windows, full corpus | all positions | 0.450 | 0.827 |
 | 8:4 AE, full FT, windows | critical position | 0.303 | 0.753 |
 | **8:4 AE, full FT, critical position** | **critical position** | **0.569** | **0.899** |
-| frozen AE, full corpus | all positions | 0.224 | 0.712 |
+| frozen 20M transformer, full corpus | all positions | 0.224 | 0.712 |
+| frozen 20M AE, per-position (`ae20m`) | per position | 0.288 | 0.745 |
 
 The first two rows are not directly comparable to the last two (different
 evaluation sets), but the ordering is unambiguous: a model trained on the
