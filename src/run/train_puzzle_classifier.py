@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
@@ -438,6 +439,10 @@ def main() -> int:
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    history_path = output_dir / "history.json"
+    history: list[dict] = []
+    if history_path.exists():
+        history = json.loads(history_path.read_text())
     best_pr_auc = -1.0
     start_epoch = 1
     if args.resume is not None:
@@ -520,6 +525,15 @@ def main() -> int:
             f"auroc={metrics['auroc']:.4f} pr_auc={metrics['pr_auc']:.4f} "
             f"f1={metrics['f1']:.4f} threshold={metrics['threshold']:.4f}"
         )
+        history.append(
+            {
+                "epoch": epoch,
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                **metrics,
+            }
+        )
+        history_path.write_text(json.dumps(history, indent=2) + "\n")
         if retrieval is not None:
             retrieval_metrics = evaluate_retrieval(
                 encoder,

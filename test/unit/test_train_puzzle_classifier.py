@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
@@ -1201,6 +1202,11 @@ class TestSinglePositionInput:
             assert checkpoint["balanced_single_position"] is True
             assert checkpoint["position_index"] == 0
             assert checkpoint["planner_state"]["epoch"] == 1
+            history = json.loads((tmp_path / "out" / "history.json").read_text())
+            assert len(history) == 1
+            assert history[0]["epoch"] == 1
+            assert "pr_auc" in history[0]
+            assert "auroc" in history[0]
         return
 
     def test_single_and_balanced_modes_are_mutually_exclusive(self):
