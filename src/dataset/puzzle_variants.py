@@ -550,6 +550,48 @@ def build_single_position_plan(
     )
 
 
+def subsample_plan(plan: EpochPlan, limit: int, seed: int = 0) -> EpochPlan:
+    """Take a class-stratified subset of an epoch plan.
+
+    Used to bound the per-epoch validation cost. The subset keeps the natural
+    class ratio of the original plan and is deterministic for a given seed.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    total = len(plan)
+    if limit >= total:
+        return plan
+    positive = np.flatnonzero(plan.label == 1)
+    negative = np.flatnonzero(plan.label == 0)
+    if positive.size == 0 or negative.size == 0:
+        raise ValueError("subsample_plan requires both classes")
+    if limit < 2:
+        raise ValueError("limit must be at least 2")
+
+    n_pos = int(round(limit * positive.size / total))
+    n_pos = min(max(n_pos, 1), positive.size)
+    n_neg = min(limit - n_pos, negative.size)
+    if n_neg < 1:
+        n_neg = 1
+        n_pos = min(limit - n_neg, positive.size)
+    n_pos = min(limit - n_neg, positive.size)
+
+    rng = np.random.default_rng(seed)
+    chosen = np.concatenate(
+        [
+            rng.choice(positive, size=n_pos, replace=False),
+            rng.choice(negative, size=n_neg, replace=False),
+        ]
+    )
+    rng.shuffle(chosen)
+    return EpochPlan(
+        puzzle_index=plan.puzzle_index[chosen],
+        start=plan.start[chosen],
+        end=plan.end[chosen],
+        label=plan.label[chosen],
+    )
+
+
 def build_epoch_plan(
     records: Sequence[PuzzleRecord],
     positive_fraction: float = 0.5,

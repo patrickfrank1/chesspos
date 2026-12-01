@@ -17,6 +17,7 @@ from src.dataset.puzzle_variants import (
     pack_segments,
     split_for_puzzle,
     split_stream,
+    subsample_plan,
     variant_count,
 )
 from src.dataset.token_stream import CLS, PAD, SEP
@@ -606,4 +607,37 @@ class TestBalancedSinglePositionPlanner:
 
         with then("both invalid configurations raise"):
             assert len(errors) == 2
+        return
+
+
+class TestSubsamplePlan:
+    def test_keeps_the_class_ratio_and_is_deterministic(self):
+        with given("a balanced plan over one hundred puzzles"):
+            records = [make_record(f"p{index}", 1, 1) for index in range(50)] + [
+                make_record(f"n{index}", 1, 0) for index in range(50)
+            ]
+            plan = build_epoch_plan(records, positive_fraction=0.5, seed=3)
+
+        with when("a twenty-sample stratified subset is drawn twice"):
+            first = subsample_plan(plan, limit=20, seed=17)
+            second = subsample_plan(plan, limit=20, seed=17)
+
+        with then("the subset is balanced, in bounds and reproducible"):
+            assert len(first) == 20
+            assert 8 <= int(first.label.sum()) <= 12
+            assert np.array_equal(first.puzzle_index, second.puzzle_index)
+            assert np.all(first.puzzle_index >= 0)
+            assert np.all(first.puzzle_index < len(records))
+        return
+
+    def test_returns_the_original_plan_when_the_limit_is_large(self):
+        with given("a small plan and a limit above its size"):
+            records = make_records()
+            plan = build_epoch_plan(records, seed=3)
+
+        with when("the plan is subsampled"):
+            result = subsample_plan(plan, limit=len(plan) + 10, seed=17)
+
+        with then("the original plan is returned unchanged"):
+            assert result is plan
         return

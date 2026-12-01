@@ -794,6 +794,18 @@ class TestFineTuneOptions:
             assert all_parameters.unfreeze_last_block is False
         return
 
+    def test_parse_args_exposes_the_validation_limit(self):
+        with given("a validation limit on the command line"):
+            argv = ["train_puzzle_classifier.py", "--val-limit", "200000"]
+
+        with when("the arguments are parsed"):
+            with patch("sys.argv", argv):
+                args = parse_args()
+
+        with then("the trainer receives the cap"):
+            assert args.val_limit == 200000
+        return
+
     def test_parse_args_exposes_torch_compile(self):
         with given("the torch.compile flag on the command line"):
             argv = ["train_puzzle_classifier.py", "--compile"]

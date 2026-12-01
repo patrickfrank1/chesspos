@@ -22,6 +22,7 @@ from src.dataset.puzzle_variants import (
     collate_variants,
     load_puzzle_records,
     split_for_puzzle,
+    subsample_plan,
 )
 from src.modeling.factory import build_model, model_config_from_dict
 from src.modeling.frozen import FEATURE_RECIPES, embedding_dim
@@ -116,6 +117,12 @@ def parse_args() -> argparse.Namespace:
         help="Positive-class weight; calibrated from train labels when omitted",
     )
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--val-limit",
+        type=int,
+        default=None,
+        help="Optional class-stratified cap on the per-epoch validation plan",
+    )
     input_mode = parser.add_mutually_exclusive_group()
     input_mode.add_argument(
         "--single-position",
@@ -406,6 +413,8 @@ def main() -> int:
         if single_position_mode
         else build_validation_plan(val_records)
     )
+    if args.val_limit is not None:
+        val_plan = subsample_plan(val_plan, args.val_limit, seed=args.seed)
     val_loader = make_loader(
         PuzzleVariantDataset(val_records, val_plan),
         batch_size=args.batch_size,
