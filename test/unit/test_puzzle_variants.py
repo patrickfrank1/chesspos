@@ -4,6 +4,7 @@ import numpy as np
 
 from bdd import given, then, when
 from src.dataset.puzzle_variants import (
+    BalancedSinglePositionPlanner,
     EpochPlan,
     PuzzleRecord,
     PuzzleVariantDataset,
@@ -491,4 +492,118 @@ class TestSinglePositionPlan:
             assert sample["label"] == records[0].label
             assert sample["tokens"][0] == CLS
             assert sample["tokens"][-1] == SEP
+        return
+
+
+class TestBalancedSinglePositionPlanner:
+    def test_uses_every_positive_once_and_draws_an_equal_number_of_negatives(self):
+        with given("three positives and four negatives"):
+            records = make_records()
+            planner = BalancedSinglePositionPlanner(records, position_index=0, seed=17)
+
+        with when("one epoch plan is built"):
+            plan = planner.next_epoch()
+
+        with then("all positives appear once and the classes are balanced"):
+            positives = sorted(plan.puzzle_index[plan.label == 1].tolist())
+            negatives = plan.puzzle_index[plan.label == 0].tolist()
+            assert positives == [0, 1, 2]
+            assert len(negatives) == 3
+            assert len(set(negatives)) == 3
+            assert set(negatives) <= {3, 4, 5, 6}
+            assert np.all(plan.start == 0) and np.all(plan.end == 0)
+        return
+
+    def test_rolls_negatives_without_repeating_until_the_pool_is_exhausted(self):
+        with given("two positives and eight negatives"):
+            records = [make_record(f"p{index}", 1, 1) for index in range(2)] + [
+                make_record(f"n{index}", 1, 0) for index in range(8)
+            ]
+            planner = BalancedSinglePositionPlanner(records, seed=17)
+
+        with when("four epochs are planned"):
+            negative_seen = []
+            positive_seen = []
+            for _ in range(4):
+                plan = planner.next_epoch()
+                positive_seen.append(
+                    sorted(plan.puzzle_index[plan.label == 1].tolist())
+                )
+                negative_seen.extend(plan.puzzle_index[plan.label == 0].tolist())
+
+        with then("each positive appears every epoch and all negatives are used once"):
+            assert positive_seen == [[0, 1]] * 4
+            assert sorted(negative_seen) == list(range(2, 10))
+        return
+
+    def test_repeats_negatives_when_positives_outnumber_them(self):
+        with given("four positives and two negatives"):
+            records = [make_record(f"p{index}", 1, 1) for index in range(4)] + [
+                make_record(f"n{index}", 1, 0) for index in range(2)
+            ]
+            planner = BalancedSinglePositionPlanner(records, seed=17)
+
+        with when("one epoch plan is built"):
+            plan = planner.next_epoch()
+
+        with then("the plan is balanced and every negative is still used"):
+            assert int(plan.label.sum()) == 4
+            negatives = plan.puzzle_index[plan.label == 0].tolist()
+            assert len(negatives) == 4
+            assert set(negatives) == {4, 5}
+        return
+
+    def test_is_deterministic_and_resumes_from_its_state(self):
+        with given("two planners with the same seed"):
+            records = make_records()
+            first = BalancedSinglePositionPlanner(records, seed=17)
+            second = BalancedSinglePositionPlanner(records, seed=17)
+
+        with when("the first planner saves state and advances, the second resumes"):
+            first.next_epoch()
+            state = first.state_dict()
+            expected = first.next_epoch()
+            second.load_state_dict(state)
+            restored = second.next_epoch()
+
+        with then("the restored planner reproduces the next epoch"):
+            assert np.array_equal(expected.puzzle_index, restored.puzzle_index)
+            assert np.array_equal(expected.label, restored.label)
+            assert state["epoch"] == 1
+        return
+
+    def test_skips_puzzles_shorter_than_the_requested_position(self):
+        with given("records whose first two positives have one position"):
+            records = [
+                make_record("short", 1, 1),
+                make_record("long", 3, 1),
+                make_record("neg", 3, 0),
+            ]
+            planner = BalancedSinglePositionPlanner(records, position_index=2, seed=17)
+
+        with when("one epoch plan is built"):
+            plan = planner.next_epoch()
+
+        with then("only the long positive is usable"):
+            assert list(plan.puzzle_index[plan.label == 1]) == [1]
+            assert np.all(plan.start == 2)
+        return
+
+    def test_rejects_missing_class_or_bad_index(self):
+        with given("records without positives and a negative position index"):
+            records = [make_record("n0", 2, 0), make_record("n1", 2, 0)]
+
+        with when("a planner is requested"):
+            errors = []
+            try:
+                BalancedSinglePositionPlanner(records, position_index=0)
+            except ValueError as error:
+                errors.append(error)
+            try:
+                BalancedSinglePositionPlanner(make_records(), position_index=-1)
+            except ValueError as error:
+                errors.append(error)
+
+        with then("both invalid configurations raise"):
+            assert len(errors) == 2
         return

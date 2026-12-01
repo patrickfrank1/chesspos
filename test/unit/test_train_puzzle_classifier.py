@@ -793,6 +793,18 @@ class TestFineTuneOptions:
             assert all_parameters.unfreeze_last_block is False
         return
 
+    def test_parse_args_exposes_torch_compile(self):
+        with given("the torch.compile flag on the command line"):
+            argv = ["train_puzzle_classifier.py", "--compile"]
+
+        with when("the arguments are parsed"):
+            with patch("sys.argv", argv):
+                args = parse_args()
+
+        with then("the trainer is asked to compile"):
+            assert args.compile is True
+        return
+
     def test_unfreeze_flags_are_mutually_exclusive(self):
         with given("both fine-tuning flags on the command line"):
             argv = [
@@ -1145,6 +1157,67 @@ class TestSinglePositionInput:
             assert checkpoint["single_position"] is True
             assert checkpoint["position_index"] == 0
             assert checkpoint["planner_state"]["epoch"] == 1
+        return
+
+    def test_training_records_the_balanced_single_position_input(self, tmp_path):
+        with given("a tiny encoder, a labeled shard and balanced single positions"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+                "--balanced-single-position",
+                "--position-index",
+                "0",
+            ]
+
+        with when("the training entry point runs"):
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                exit_code = cli.main()
+
+        with then("the checkpoint records the balanced input mode"):
+            assert exit_code == 0
+            checkpoint = torch.load(
+                tmp_path / "out" / "best.pt", map_location="cpu", weights_only=False
+            )
+            assert checkpoint["single_position"] is True
+            assert checkpoint["balanced_single_position"] is True
+            assert checkpoint["position_index"] == 0
+            assert checkpoint["planner_state"]["epoch"] == 1
+        return
+
+    def test_single_and_balanced_modes_are_mutually_exclusive(self):
+        with given("both single-position input flags on the command line"):
+            argv = [
+                "train_puzzle_classifier.py",
+                "--single-position",
+                "--balanced-single-position",
+            ]
+
+        with when("the arguments are parsed"):
+            with patch("sys.argv", argv):
+                with pytest.raises(SystemExit):
+                    parse_args()
+
+        with then("argparse rejects the pair"):
+            assert True
         return
 
     def test_resume_rejects_a_different_input_mode(self, tmp_path):

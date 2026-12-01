@@ -11,6 +11,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from src.dataset.puzzle_variants import (
+    BalancedSinglePositionPlanner,
     EpochPlan,
     PuzzleRecord,
     PuzzleVariantDataset,
@@ -85,6 +86,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pos-weight", type=float, default=None)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=100)
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="Wrap the classifier in torch.compile (flash-attn remains enabled)",
+    )
     parser.add_argument("--retrieval-benchmark", default=None)
     parser.add_argument("--retrieval-benchmark-revision", default=None)
     parser.add_argument("--retrieval-batch-size", type=int, default=128)
@@ -109,16 +115,25 @@ def parse_args() -> argparse.Namespace:
         help="Positive-class weight; calibrated from train labels when omitted",
     )
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument(
+    input_mode = parser.add_mutually_exclusive_group()
+    input_mode.add_argument(
         "--single-position",
         action="store_true",
         help="Train and validate on one position per puzzle instead of windows",
+    )
+    input_mode.add_argument(
+        "--balanced-single-position",
+        action="store_true",
+        help=(
+            "Train on one position per puzzle using every positive once per "
+            "epoch plus an equal number of rolling negatives"
+        ),
     )
     parser.add_argument(
         "--position-index",
         type=int,
         default=0,
-        help="Position used by --single-position (0 is the critical position)",
+        help="Position used by the single-position modes (0 is critical)",
     )
     parser.add_argument(
         "--resume",
@@ -128,6 +143,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default=None)
     parser.add_argument("--seed", type=int, default=17)
     return parser.parse_args()
+
+
+def _input_label(args: argparse.Namespace) -> str:
+    position = f"position#{args.position_index}"
+    if args.balanced_single_position:
+        return f"balanced_{position}"
+    if args.single_position:
+        return position
+    return "window"
 
 
 def load_frozen_encoder(path: str, device: torch.device) -> nn.Module:
@@ -290,6 +314,7 @@ def save_checkpoint(
     feature: str = "native",
     encoder_lr: float = 1e-5,
     single_position: bool = False,
+    balanced_single_position: bool = False,
     position_index: int = 0,
 ) -> None:
     torch.save(
@@ -304,6 +329,7 @@ def save_checkpoint(
             "encoder_lr": encoder_lr,
             "planner_state": planner.state_dict(),
             "single_position": single_position,
+            "balanced_single_position": balanced_single_position,
             "position_index": position_index,
             "epoch": epoch,
             "metrics": metrics,
@@ -353,23 +379,30 @@ def main() -> int:
         unfreeze_all=args.unfreeze_all,
     ).to(device)
 
-    planner = (
-        SinglePositionPlanner(
+    single_position_mode = args.single_position or args.balanced_single_position
+    if args.balanced_single_position:
+        planner = BalancedSinglePositionPlanner(
             train_records,
             position_index=args.position_index,
             positive_fraction=args.positive_fraction,
             seed=args.seed,
         )
-        if args.single_position
-        else RollingVariantPlanner(
+    elif args.single_position:
+        planner = SinglePositionPlanner(
+            train_records,
+            position_index=args.position_index,
+            positive_fraction=args.positive_fraction,
+            seed=args.seed,
+        )
+    else:
+        planner = RollingVariantPlanner(
             train_records,
             positive_fraction=args.positive_fraction,
             seed=args.seed,
         )
-    )
     val_plan = (
         build_single_position_plan(val_records, args.position_index)
-        if args.single_position
+        if single_position_mode
         else build_validation_plan(val_records)
     )
     val_loader = make_loader(
@@ -422,7 +455,9 @@ def main() -> int:
                 "resume checkpoint was written with a different feature recipe"
             )
         if (
-            bool(resume.get("single_position", False)) != args.single_position
+            bool(resume.get("single_position", False)) != single_position_mode
+            or bool(resume.get("balanced_single_position", False))
+            != args.balanced_single_position
             or int(resume.get("position_index", 0)) != args.position_index
         ):
             raise ValueError(
@@ -452,10 +487,14 @@ def main() -> int:
         f"pooling={args.pooling} feature={args.feature} "
         f"unfreeze_last_block={args.unfreeze_last_block} "
         f"unfreeze_all={args.unfreeze_all} "
-        f"input={'position#' + str(args.position_index) if args.single_position else 'window'}"
+        f"input={_input_label(args)}"
     )
     if focal is not None:
         print(f"focal_gamma={focal.gamma:.4f} focal_alpha={focal.alpha:.4f}")
+    train_model = model
+    if args.compile:
+        train_model = torch.compile(model, dynamic=True)
+        print("torch.compile enabled (dynamic=True)", flush=True)
     for epoch in range(start_epoch, args.epochs + 1):
         plan = planner.next_epoch()
         train_loader = make_loader(
@@ -465,7 +504,7 @@ def main() -> int:
             device=device,
         )
         train_loss = train_epoch(
-            model,
+            train_model,
             train_loader,
             optimizer,
             device,
@@ -475,7 +514,7 @@ def main() -> int:
             focal=focal,
             amp=args.amp,
         )
-        metrics, val_loss = evaluate(model, val_loader, device, amp=args.amp)
+        metrics, val_loss = evaluate(train_model, val_loader, device, amp=args.amp)
         print(
             f"epoch={epoch} train_loss={train_loss:.4f} val_loss={val_loss:.4f} "
             f"auroc={metrics['auroc']:.4f} pr_auc={metrics['pr_auc']:.4f} "
@@ -506,7 +545,8 @@ def main() -> int:
             metrics,
             feature=args.feature,
             encoder_lr=args.encoder_lr,
-            single_position=args.single_position,
+            single_position=single_position_mode,
+            balanced_single_position=args.balanced_single_position,
             position_index=args.position_index,
         )
         if metrics["pr_auc"] > best_pr_auc:
@@ -519,7 +559,8 @@ def main() -> int:
                 metrics,
                 feature=args.feature,
                 encoder_lr=args.encoder_lr,
-                single_position=args.single_position,
+                single_position=single_position_mode,
+                balanced_single_position=args.balanced_single_position,
                 position_index=args.position_index,
             )
             print(f"saved best checkpoint to {output_dir / 'best.pt'}")

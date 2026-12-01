@@ -391,6 +391,145 @@ class SinglePositionPlanner:
         return
 
 
+class BalancedSinglePositionPlanner:
+    """One critical position per puzzle with every positive used each epoch.
+
+    Unlike :class:`SinglePositionPlanner`, which fixes the negative side and
+    samples positives with replacement, this planner fixes the positive side:
+    every positive puzzle contributes exactly one sample per epoch. Negatives
+    are drawn from a rolling permutation to match the positive count, so no
+    negative is reused until the negative pool has been traversed (unless a
+    theme has more positives than negatives, in which case the pool wraps).
+    """
+
+    def __init__(
+        self,
+        records: Sequence[PuzzleRecord],
+        position_index: int = 0,
+        positive_fraction: float = 0.5,
+        seed: int = 0,
+    ):
+        if position_index < 0:
+            raise ValueError("position_index must be non-negative")
+        if not 0 < positive_fraction < 1:
+            raise ValueError("positive_fraction must be between 0 and 1")
+
+        self.records = list(records)
+        self.position_index = int(position_index)
+        self.positive_fraction = positive_fraction
+        self.seed = seed
+
+        usable = np.array(
+            [
+                index
+                for index, record in enumerate(self.records)
+                if len(record.segments) > self.position_index
+            ],
+            dtype=np.int32,
+        )
+        labels = np.array(
+            [self.records[int(index)].label for index in usable], dtype=np.int8
+        )
+        self.positive_indices = usable[labels == 1]
+        self.negative_indices = usable[labels == 0]
+        if self.positive_indices.size == 0 or self.negative_indices.size == 0:
+            raise ValueError(
+                "BalancedSinglePositionPlanner requires at least one positive "
+                "and one negative puzzle at the requested position"
+            )
+
+        self.n_pos = int(self.positive_indices.size)
+        self.n_neg = max(
+            1,
+            int(round(self.n_pos * (1.0 - positive_fraction) / positive_fraction)),
+        )
+        self._epoch = 0
+        self._negative_cycle = 0
+        self._negative_cursor = 0
+        self._negative_permutation = self._make_negative_permutation(0)
+        return
+
+    def _make_negative_permutation(self, cycle: int) -> np.ndarray:
+        rng = np.random.default_rng([self.seed, cycle, 0x9E3779B1])
+        return rng.permutation(self.negative_indices.size).astype(np.int32)
+
+    def _start_new_negative_cycle(self) -> None:
+        self._negative_cycle += 1
+        self._negative_cursor = 0
+        self._negative_permutation = self._make_negative_permutation(
+            self._negative_cycle
+        )
+        return
+
+    def _take_negatives(self, count: int) -> np.ndarray:
+        n_available = int(self.negative_indices.size)
+        if self.n_neg <= n_available:
+            # Keep an epoch inside one cycle so no negative repeats. If the
+            # current cycle cannot supply a full epoch, discard its tail and
+            # start the next cycle at the epoch boundary.
+            if self._negative_cursor + self.n_neg > n_available:
+                self._start_new_negative_cycle()
+            chosen = self._negative_permutation[
+                self._negative_cursor : self._negative_cursor + count
+            ]
+            self._negative_cursor += count
+            return chosen
+
+        chunks: list[np.ndarray] = []
+        filled = 0
+        while filled < count:
+            if self._negative_cursor >= n_available:
+                self._start_new_negative_cycle()
+            take = min(n_available - self._negative_cursor, count - filled)
+            chunks.append(
+                self._negative_permutation[
+                    self._negative_cursor : self._negative_cursor + take
+                ]
+            )
+            filled += take
+            self._negative_cursor += take
+        return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.int32)
+
+    def next_epoch(self) -> EpochPlan:
+        positive_rng = np.random.default_rng([self.seed, self._epoch, 0x85EBCA6B])
+        positives = self.positive_indices[positive_rng.permutation(self.n_pos)]
+        negatives = self.negative_indices[self._take_negatives(self.n_neg)]
+        puzzle_index = np.concatenate([positives, negatives]).astype(np.int32)
+        start = np.full(puzzle_index.size, self.position_index, dtype=np.int16)
+        label = np.concatenate(
+            [
+                np.ones(positives.size, dtype=np.int8),
+                np.zeros(negatives.size, dtype=np.int8),
+            ]
+        )
+        order = np.random.default_rng([self.seed, self._epoch, 0xC2B2AE35]).permutation(
+            puzzle_index.size
+        )
+        self._epoch += 1
+        return EpochPlan(
+            puzzle_index=puzzle_index[order],
+            start=start[order],
+            end=start[order].copy(),
+            label=label[order],
+        )
+
+    def state_dict(self) -> dict:
+        return {
+            "epoch": self._epoch,
+            "negative_cycle": self._negative_cycle,
+            "negative_cursor": self._negative_cursor,
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self._epoch = int(state["epoch"])
+        self._negative_cycle = int(state["negative_cycle"])
+        self._negative_cursor = int(state["negative_cursor"])
+        self._negative_permutation = self._make_negative_permutation(
+            self._negative_cycle
+        )
+        return
+
+
 def build_single_position_plan(
     records: Sequence[PuzzleRecord], position_index: int = 0
 ) -> EpochPlan:

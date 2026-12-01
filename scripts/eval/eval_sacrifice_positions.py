@@ -41,6 +41,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--amp", choices=("none", "bf16"), default="bf16")
     parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--metrics-output",
+        default=None,
+        help="Optional JSON path for the evaluation metrics",
+    )
     parser.add_argument("--device", default=None)
     return parser.parse_args()
 
@@ -92,16 +97,20 @@ def main() -> int:
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output, scores=scores, labels=labels, puzzle_ids=puzzle_ids)
-    print(
-        json.dumps(
-            {
-                "checkpoint": args.checkpoint,
-                "positions": int(scores.size),
-                "positives": int(labels.sum()),
-                "metrics": metrics,
-            }
-        )
-    )
+    payload = {
+        "theme": args.theme,
+        "checkpoint": args.checkpoint,
+        "position_index": args.position_index,
+        "positions": int(scores.size),
+        "positives": int(labels.sum()),
+        "prevalence": float(labels.mean()) if labels.size else 0.0,
+        "metrics": metrics,
+    }
+    if args.metrics_output is not None:
+        metrics_path = Path(args.metrics_output)
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        metrics_path.write_text(json.dumps(payload, indent=2) + "\n")
+    print(json.dumps(payload))
     return 0
 
 
