@@ -453,13 +453,13 @@ def load_benchmark(
     ):
         near_relevance.setdefault(int(query), {})[int(candidate)] = int(grade)
 
-    strategic_queries: dict[str, np.ndarray] = {}
+    strategic_queries: dict[str, list[int]] = {}
     strategic_table = pq.read_table(path / STRATEGIC_QUERIES_FILE)
     themes = strategic_table.column("theme").to_pylist()
     queries = strategic_table.column("query_position_id").to_pylist()
     for theme, query in zip(themes, queries):
         strategic_queries.setdefault(str(theme), []).append(int(query))
-    strategic_queries = {
+    strategic_query_arrays = {
         theme: np.asarray(values, dtype=np.int64)
         for theme, values in strategic_queries.items()
     }
@@ -468,7 +468,7 @@ def load_benchmark(
         positions=positions,
         near_queries=near_queries,
         near_relevance=near_relevance,
-        strategic_queries=strategic_queries,
+        strategic_queries=strategic_query_arrays,
         manifest=manifest,
     )
 

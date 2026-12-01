@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Sequence, cast
 
 import numpy as np
 import torch
+
+from src.modeling.interfaces import EmbeddingEncoder
 
 from src.training.window_dataset import CLS, PAD, SEP
 
@@ -37,6 +39,7 @@ def embed_tokens(
 ) -> torch.Tensor:
     """Embed segments into L2-normalized CPU float32 vectors."""
     device = torch.device(device) if isinstance(device, str) else device
+    encoder = cast(EmbeddingEncoder, model)
     segments = list(segments)
     if not segments:
         return torch.zeros((0, 0), dtype=torch.float32)
@@ -55,7 +58,7 @@ def embed_tokens(
             with torch.autocast(
                 device_type=device.type, dtype=torch.bfloat16, enabled=enabled
             ):
-                pooled, _ = model.embed(
+                pooled, _ = encoder.embed(
                     batch["tokens"],
                     batch["segment_ids"],
                     padding_mask=batch["padding_mask"],

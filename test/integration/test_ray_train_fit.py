@@ -1,11 +1,14 @@
 import random
 from pathlib import Path
+from typing import cast
 
 import chess
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import ray
+from ray._private import ray_constants
+from ray.train import Result
 
 from bdd import given, then, when
 from src.dataset.token_stream import TokenStreamEncoder, pack_stream
@@ -71,9 +74,7 @@ class TestRayTrainFit:
             # Keep Ray workers on the test venv (which has torch) instead of
             # letting the uv-run hook build a fresh base-dependency venv.
             # The constant is read at import time, so patch it directly.
-            monkeypatch.setattr(
-                ray._private.ray_constants, "RAY_ENABLE_UV_RUN_RUNTIME_ENV", False
-            )
+            monkeypatch.setattr(ray_constants, "RAY_ENABLE_UV_RUN_RUNTIME_ENV", False)
             ray.init(
                 ignore_reinit_error=True,
                 runtime_env={
@@ -83,11 +84,15 @@ class TestRayTrainFit:
             )
             try:
                 trainer = build_trainer(config)
-                result = trainer.fit()
+                # ``TorchTrainer.fit`` is typed as returning ``None`` by
+                # ray.train's public annotations even though it returns a
+                # ``Result``; cast to recover the real runtime type.
+                result = cast(Result, trainer.fit())
             finally:
                 ray.shutdown()
 
         with then("the run reports the final step and a checkpoint"):
+            assert result.metrics is not None
             assert result.metrics["step"] == 2
             assert result.checkpoint is not None
         return

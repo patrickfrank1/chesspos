@@ -23,7 +23,7 @@ class LatentDecoder(nn.Module):
     def __init__(self, config: AttentionAutoencoderConfig) -> None:
         super().__init__()
         self.from_latent = nn.Linear(config.latent_dim, config.d_model)
-        self.segment_embedding = nn.Embedding(config.max_segments + 1, config.d_model)
+        self.segment_embedding = nn.Embedding(config.n_segments + 1, config.d_model)
         self.slot_embedding = nn.Embedding(config.segment_len + 1, config.d_model)
         self.blocks = nn.ModuleList(
             VarlenTransformerLayer(

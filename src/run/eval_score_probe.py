@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Sequence
+from typing import Sequence, cast
 
 import torch
 
@@ -15,6 +15,7 @@ from src.dataset.game_outcomes import (
     load_game_records,
 )
 from src.modeling.factory import build_model, model_config_from_dict
+from src.modeling.transformer import MaskedStreamTransformer
 from src.modeling.score_head import (
     FrozenEncoderScore,
     ScoreHead,
@@ -59,7 +60,10 @@ def load_score_probe(path: str | Path, device: torch.device) -> FrozenEncoderSco
     if not path.exists():
         raise FileNotFoundError(f"probe checkpoint not found: {path}")
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    encoder = build_model(model_config_from_dict(checkpoint["encoder_config"]))
+    encoder = cast(
+        MaskedStreamTransformer,
+        build_model(model_config_from_dict(checkpoint["encoder_config"])),
+    )
     encoder.load_state_dict(checkpoint["encoder_state"])
     head = ScoreHead(ScoreHeadConfig(**checkpoint["head_config"]))
     head.load_state_dict(checkpoint["head_state"])
@@ -83,13 +87,21 @@ def _remote_records(args: argparse.Namespace) -> list[GameOutcome]:
         if args.remote_shard_patterns
         else [None]
     )
-    per_pattern = None if args.limit is None else max(1, args.limit // len(patterns))
+    limit_arg = args.limit
+    per_pattern: int | None = (
+        None if limit_arg is None else max(1, int(limit_arg) // len(patterns))
+    )
     records: list[GameOutcome] = []
     for index, pattern in enumerate(patterns):
-        remaining = None if args.limit is None else args.limit - len(records)
-        if remaining is not None and remaining <= 0:
+        remaining = None if limit_arg is None else int(limit_arg) - len(records)
+        if remaining is None:
+            limit = per_pattern
+        elif remaining <= 0:
             break
-        limit = remaining if per_pattern is None else min(per_pattern, remaining)
+        elif per_pattern is None:
+            limit = remaining
+        else:
+            limit = min(per_pattern, remaining)
         records.extend(
             load_remote_game_records(
                 args.remote_repo,

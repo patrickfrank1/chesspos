@@ -51,7 +51,9 @@ def _fake_train(reports: list[dict]) -> SimpleNamespace:
     )
 
 
-def test_reported_train_loss_reflects_the_interval_at_a_save_step(tmp_path):
+def test_reported_train_loss_reflects_the_interval_at_a_save_step(
+    tmp_path, monkeypatch
+):
     with given("a tiny local train/val split and a fake single-worker Ray context"):
         train_dir = tmp_path / "train"
         val_dir = tmp_path / "val"
@@ -59,8 +61,7 @@ def test_reported_train_loss_reflects_the_interval_at_a_save_step(tmp_path):
         _write_split(val_dir)
         reports: list[dict] = []
         fake_train = _fake_train(reports)
-        original_train = ray_train.train
-        ray_train.train = fake_train
+        monkeypatch.setattr(ray_train, "train", fake_train)
         config = RayTrainingConfig(
             train_dir=str(train_dir),
             val_dir=str(val_dir),
@@ -93,11 +94,8 @@ def test_reported_train_loss_reflects_the_interval_at_a_save_step(tmp_path):
             seed=0,
         )
 
-    try:
-        with when("the worker loop reaches the final save step (also a log step)"):
-            train_loop_per_worker(config.to_dict())
-    finally:
-        ray_train.train = original_train
+    with when("the worker loop reaches the final save step (also a log step)"):
+        train_loop_per_worker(config.to_dict())
 
     with then("the reported train loss is the latest interval average, not zero"):
         assert reports, "the loop did not report any metrics"

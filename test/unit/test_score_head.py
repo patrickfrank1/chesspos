@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any, cast
+
 import numpy as np
 import torch
 
@@ -14,7 +16,11 @@ from src.modeling.score_head import (
     ScoreHead,
     ScoreHeadConfig,
 )
-from src.modeling.transformer import MaskedStreamTransformer, TransformerConfig
+from src.modeling.transformer import (
+    MaskedStreamTransformer,
+    TransformerBlock,
+    TransformerConfig,
+)
 
 
 def tiny_encoder(d_model: int = 1, d_ff: int = 2) -> MaskedStreamTransformer:
@@ -113,6 +119,7 @@ class TestScoreHead:
             mask = torch.tensor([[True, False, False, False]])
 
         with when("both inputs are scored after a random query"):
+            assert head.query is not None
             with torch.no_grad():
                 head.query.normal_()
             score_valid = head(valid)
@@ -157,7 +164,7 @@ class TestScoreHead:
 
     def test_rejects_invalid_configuration(self):
         with given("invalid head configs"):
-            cases = [
+            cases: list[dict[str, Any]] = [
                 dict(d_model=0),
                 dict(d_model=4, pooling="max"),
                 dict(d_model=4, dropout=1.0),
@@ -284,6 +291,7 @@ class TestAttentionTokenPool:
             (score - 1.0).pow(2).mean().backward()
 
         with then("the query trains and the encoder stays frozen"):
+            assert model.token_pool is not None
             assert model.token_pool.query is not None
             assert model.token_pool.query.grad is not None
             assert all(p.grad is None for p in model.encoder.parameters())
@@ -307,8 +315,9 @@ class TestAttentionTokenPool:
             (score - 1.0).pow(2).mean().backward()
 
         with then("gradients reach the last block through the attention pool"):
-            assert encoder.blocks[1].qkv.weight.grad is not None
-            assert encoder.blocks[1].qkv.weight.grad.abs().sum() > 0
+            block = cast(TransformerBlock, encoder.blocks[1])
+            assert block.qkv.weight.grad is not None
+            assert block.qkv.weight.grad.abs().sum() > 0
         return
 
     def test_mean_token_pooling_keeps_the_native_embedding_path(self):
@@ -366,8 +375,9 @@ class TestFullFineTune:
         with then("the first block and embeddings receive gradients"):
             assert all(p.requires_grad for p in model.encoder.parameters())
             assert model.encoder.training is True
-            assert encoder.blocks[0].qkv.weight.grad is not None
-            assert encoder.blocks[0].qkv.weight.grad.abs().sum() > 0
+            block = cast(TransformerBlock, encoder.blocks[0])
+            assert block.qkv.weight.grad is not None
+            assert block.qkv.weight.grad.abs().sum() > 0
         return
 
     def test_eval_mode_restores_the_frozen_behaviour_of_the_encoder(self):
@@ -445,7 +455,10 @@ class TestAutoencoderBottleneck:
         with given("an autoencoder whose bottleneck is wider than d_model"):
             encoder = tiny_autoencoder(latent_dim=4, d_model=2)
             head = ScoreHead(ScoreHeadConfig(d_model=embedding_dim(encoder, "native")))
-            model = FrozenEncoderScore(encoder, head, feature="native")
+            # The wrapper is typed for transformers but accepts any encoder.
+            model = FrozenEncoderScore(
+                cast(MaskedStreamTransformer, encoder), head, feature="native"
+            )
             tokens, segment_ids, padding_mask = batch_from_fen()
 
         with when("the frozen wrapper scores a batch"):
@@ -465,7 +478,10 @@ class TestAutoencoderFineTuning:
             encoder = tiny_autoencoder(latent_dim=4, d_model=2)
             head = ScoreHead(ScoreHeadConfig(d_model=4))
             model = FrozenEncoderScore(
-                encoder, head, feature="native", unfreeze_all=True
+                cast(MaskedStreamTransformer, encoder),
+                head,
+                feature="native",
+                unfreeze_all=True,
             )
             tokens, segment_ids, padding_mask = batch_from_fen()
 

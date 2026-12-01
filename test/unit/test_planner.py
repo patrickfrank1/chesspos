@@ -31,7 +31,9 @@ class TestArchivePlanner:
 
         with then("only .pgn and .pgn.zst files become work items"):
             assert [item.archive_id for item in items] == ["a", "b"]
-            assert items[1].path.endswith("b.pgn.zst")
+            b_path = items[1].path
+            assert b_path is not None
+            assert b_path.endswith("b.pgn.zst")
         return
 
     def test_plan_from_local_directory_ignores_non_pgn_zst(self, tmp_path):

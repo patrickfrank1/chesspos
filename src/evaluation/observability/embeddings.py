@@ -8,14 +8,14 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
+from torch import nn
 
 from src.evaluation.core.embeddings import embed_tokens
 from src.evaluation.observability.samples import PositionSample
-from src.modeling.transformer import MaskedStreamTransformer
 
 
 def embed_samples(
-    model: MaskedStreamTransformer,
+    model: nn.Module,
     samples: Sequence[PositionSample],
     device: torch.device | str,
     *,

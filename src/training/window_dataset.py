@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import os
 from collections import deque
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Queue
 from threading import Thread
+from typing import Any, NotRequired, TypedDict
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -60,6 +62,23 @@ class WindowDatasetConfig:
     def __post_init__(self) -> None:
         self.max_segments = resolve_max_segments(self.max_seq_len, self.max_segments)
         return
+
+    @property
+    def n_segments(self) -> int:
+        """Segment capacity, resolved from ``max_seq_len`` in ``__post_init__``."""
+        if self.max_segments is None:
+            raise ValueError("max_segments was not resolved")
+        return self.max_segments
+
+
+class WindowSample(TypedDict):
+    """One packed training window: token arrays plus optional provenance."""
+
+    tokens: np.ndarray
+    targets: np.ndarray
+    weights: NotRequired[np.ndarray]
+    game_id: NotRequired[int]
+    start_index: NotRequired[int]
 
 
 def worker_skip_windows(
@@ -191,7 +210,7 @@ class WindowDataset(Dataset):
     def __len__(self) -> int:
         return len(self.games)
 
-    def __getitem__(self, index: int) -> dict[str, np.ndarray]:
+    def __getitem__(self, index: int) -> WindowSample:
         config = self.config
         seed = None if config.seed is None else config.seed + index
         rng = np.random.default_rng(seed)
@@ -247,14 +266,14 @@ def _sample_full(
     budget = config.max_seq_len - 1
     lengths = np.fromiter((len(s) for s in segments), dtype=np.int64)
     total = int(lengths.sum() + len(segments))
-    if total <= budget and len(segments) <= config.max_segments:
+    if total <= budget and len(segments) <= config.n_segments:
         return list(segments), 0
     start = int(rng.integers(len(segments)))
     chosen: list[np.ndarray] = []
     used = 0
     for i in range(start, len(segments)):
         cost = int(lengths[i]) + 1
-        if used + cost > budget or len(chosen) >= config.max_segments:
+        if used + cost > budget or len(chosen) >= config.n_segments:
             break
         chosen.append(segments[i])
         used += cost
@@ -273,7 +292,7 @@ def _sample_long(
     budget = config.max_seq_len - 1
     lengths = np.fromiter((len(s) for s in segments), dtype=np.int64)
     total = int(lengths.sum() + len(segments))
-    if total <= budget and len(segments) <= config.max_segments:
+    if total <= budget and len(segments) <= config.n_segments:
         return list(segments), 0
     max_start = len(segments) - min_segments
     if max_start < 0:
@@ -283,7 +302,7 @@ def _sample_long(
     used = 0
     for i in range(start, len(segments)):
         cost = int(lengths[i]) + 1
-        if used + cost > budget or len(chosen) >= config.max_segments:
+        if used + cost > budget or len(chosen) >= config.n_segments:
             break
         chosen.append(segments[i])
         used += cost
@@ -313,7 +332,7 @@ def _build_window(
     rng: np.random.Generator,
     mode: str | None,
     game_id: int = 0,
-) -> dict[str, np.ndarray]:
+) -> WindowSample:
     """Sample, pack, and mask one window from a game's segments."""
     if mode in ("board", "span", "skip_gram"):
         if len(segments) >= config.masking.min_context_segments:
@@ -650,9 +669,12 @@ class StreamingWindowDataset(IterableDataset):
         if config.games is not None:
             raise ValueError("streaming dataset requires data_dir, not preloaded games")
         self.remote = config.remote_repo is not None
+        self.shards: list[str | Path]
         if self.remote:
             from src.training.hf_data import list_split_shards
 
+            if config.remote_repo is None:
+                raise ValueError("remote_repo is required for streaming")
             self.remote_shards = sorted(
                 list_split_shards(
                     config.remote_repo,
@@ -685,12 +707,14 @@ class StreamingWindowDataset(IterableDataset):
         :class:`ShardGames`, keeping per-worker memory near the packed array.
         """
         if not self.remote:
-            return _load_shard_games(self.shards[index])
+            return _load_shard_games(Path(self.shards[index]))
         from src.training.hf_data import delete_shard, fetch_shard
 
+        if self.config.remote_repo is None:
+            raise ValueError("remote_repo is required for streaming")
         path = fetch_shard(
             self.config.remote_repo,
-            self.shards[index],
+            str(self.shards[index]),
             cache_dir=self.config.remote_cache_dir,
             revision=self.config.remote_revision,
         )
@@ -802,7 +826,7 @@ class StreamingWindowDataset(IterableDataset):
         rng: np.random.Generator,
         mode_counter: int,
         game_id: int,
-    ) -> dict[str, np.ndarray]:
+    ) -> WindowSample:
         config = self.config
         mode = config.force_mode
         if mode is None and config.balanced_modes:
@@ -823,7 +847,7 @@ def _pack(segments: list[np.ndarray]) -> np.ndarray:
     return tokens
 
 
-def collate_windows(batch: list[dict[str, np.ndarray]]) -> dict[str, torch.Tensor]:
+def collate_windows(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
     lengths = [len(sample["tokens"]) for sample in batch]
     max_len = max(lengths)
     n = len(batch)

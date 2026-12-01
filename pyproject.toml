@@ -31,6 +31,7 @@ dev = [
     "pytest>=9.1.1",
     "pytest-xdist>=3.8.0",
     "ruff>=0.15.22",
+    "ty>=1.0.0",
 ]
 
 [tool.uv]
@@ -51,6 +52,16 @@ explicit = true
 name = "pytorch-gpu"
 url = "https://download.pytorch.org/whl/cu126"
 explicit = true
+
+[tool.ty.src]
+include = ["src", "test"]
+# Legacy modules are outside the current pipeline; see AGENTS.md "Repository Layout".
+exclude = [
+    "**/*.ipynb",
+    "src/preprocessing/",
+    "src/search/",
+    "src/evaluation/old_visualisation.py",
+]
 
 [tool.pytest.ini_options]
 pythonpath = [".", "test"]

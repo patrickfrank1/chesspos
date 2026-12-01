@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 from dataclasses import dataclass
 from typing import Any
 
@@ -44,14 +45,23 @@ class HuggingFaceClient:
         if commit_message is None:
             commit_message = f"Add {split} batch {batch_number}"
 
-        url = dataset.push_to_hub(
-            self.repo_name,
+        # ``datasets`` no longer accepts ``path_in_repo``/``repo_type`` on
+        # ``push_to_hub`` (it names shards itself), so upload the parquet
+        # ourselves to keep the ``{split}/batch_{NNNN}.parquet`` layout the
+        # shard reader expects.
+        buffer = io.BytesIO()
+        dataset.to_parquet(buffer)
+        self._api.upload_file(
+            path_or_fileobj=buffer.getvalue(),
             path_in_repo=path_in_repo,
-            commit_message=commit_message,
+            repo_id=self.repo_name,
             repo_type="dataset",
+            commit_message=commit_message,
             token=self.token,
         )
-        return url
+        return (
+            f"https://huggingface.co/datasets/{self.repo_name}/blob/main/{path_in_repo}"
+        )
 
     def create_version_tag(self, tag: str, tag_message: str | None = None) -> str:
         if tag_message is None:

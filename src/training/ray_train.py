@@ -18,12 +18,16 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
+from typing import cast
 
 import ray.train as train
+import ray.train.torch  # noqa: F401 - registers train.torch
 import torch
 import yaml
-from ray.train import Checkpoint, CheckpointConfig, RunConfig, ScalingConfig
+from ray.train import Checkpoint
 from ray.train.torch import TorchTrainer
+from ray.train.v2.api.config import CheckpointConfig, RunConfig, ScalingConfig
+from torch import nn
 from torch.utils.data import DataLoader
 
 from src.dataset.token_stream import resolve_max_segments
@@ -150,6 +154,13 @@ class RayTrainingConfig:
     def __post_init__(self) -> None:
         self.max_segments = resolve_max_segments(self.max_seq_len, self.max_segments)
         return
+
+    @property
+    def n_segments(self) -> int:
+        """Segment capacity, resolved from ``max_seq_len`` in ``__post_init__``."""
+        if self.max_segments is None:
+            raise ValueError("max_segments was not resolved")
+        return self.max_segments
 
     @classmethod
     def from_dict(cls, values: dict) -> RayTrainingConfig:
@@ -420,7 +431,7 @@ def train_loop_per_worker(config: dict) -> None:
     model = build_model(model_config).to(device)
     raw_model = model
     if cfg.compile:
-        model = torch.compile(model)
+        model = cast(nn.Module, torch.compile(model))
     model = train.torch.prepare_model(model)
     n_params = sum(p.numel() for p in raw_model.parameters())
 
@@ -689,7 +700,7 @@ def train_loop_per_worker(config: dict) -> None:
                     windows=cfg.eval_batches,
                     batch_size=cfg.batch_size,
                     max_seq_len=cfg.max_seq_len,
-                    max_segments=cfg.max_segments,
+                    max_segments=cfg.n_segments,
                     pool_size=cfg.eval_pool_size,
                     counterfactual_n=cfg.eval_counterfactual,
                     seed=cfg.seed,

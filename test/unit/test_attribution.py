@@ -253,7 +253,7 @@ class TestKernelShap:
 
             def value_fn(coalitions: np.ndarray) -> np.ndarray:
                 coalitions = np.asarray(coalitions, dtype=bool)
-                return coalitions.all(axis=1).astype(np.float64)
+                return np.asarray(coalitions.all(axis=1), dtype=np.float64)
 
         with when("the Shapley values are estimated"):
             phi = kernel_shap(value_fn, n_players=3, nsamples=64, seed=7)

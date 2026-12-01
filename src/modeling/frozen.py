@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from typing import cast
+
 import torch
 from torch import nn
+
+from src.modeling.interfaces import EmbeddingEncoder
 
 FEATURE_RECIPES = ("native", "full", "native_positions")
 
@@ -18,12 +22,13 @@ def _native_embed(
     retrieval. When the probe is fine-tuning, use the undecorated
     ``encode_content`` so gradients reach the bottleneck.
     """
+    native = cast(EmbeddingEncoder, encoder)
     if (
         getattr(encoder, "supports_native_finetuning", False)
         and torch.is_grad_enabled()
     ):
-        return encoder.encode_content(tokens, segment_ids, padding_mask=padding_mask)
-    return encoder.embed(tokens, segment_ids, padding_mask=padding_mask)
+        return native.encode_content(tokens, segment_ids, padding_mask=padding_mask)
+    return native.embed(tokens, segment_ids, padding_mask=padding_mask)
 
 
 def encoder_embeddings(
@@ -40,10 +45,11 @@ def encoder_embeddings(
     ``content_pooling``. ``full`` uses the non-isolated trunk (``encode``), so
     every pooled segment carries the turn/castling/en-passant tokens.
     """
+    native = cast(EmbeddingEncoder, encoder)
     if feature == "native":
         return _native_embed(encoder, tokens, segment_ids, padding_mask)
     if feature == "full":
-        return encoder.encode(tokens, segment_ids, padding_mask=padding_mask)
+        return native.encode(tokens, segment_ids, padding_mask=padding_mask)
     if feature == "native_positions":
         return embed_per_position(encoder, tokens, segment_ids, padding_mask)
     raise ValueError(f"feature must be one of {FEATURE_RECIPES}, got {feature!r}")
@@ -167,8 +173,9 @@ def freeze_encoder(encoder: nn.Module) -> None:
 
 def embedding_dim(encoder: nn.Module, feature: str = "native") -> int:
     """Return the width of the vectors produced by the feature recipe."""
+    config = cast(EmbeddingEncoder, encoder).config
     if feature in ("native", "native_positions"):
-        return int(getattr(encoder.config, "latent_dim", encoder.config.d_model))
+        return int(getattr(config, "latent_dim", config.d_model))
     if feature == "full":
-        return int(encoder.config.d_model)
+        return int(config.d_model)
     raise ValueError(f"feature must be one of {FEATURE_RECIPES}, got {feature!r}")

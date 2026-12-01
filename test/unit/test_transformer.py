@@ -1,3 +1,5 @@
+from typing import cast
+
 import numpy as np
 import pytest
 import torch
@@ -494,7 +496,7 @@ class TestTransformer:
                     return self.inner(x)
 
             recording = RecordingHead(model.head)
-            model.head = recording
+            model.head = cast(nn.Linear, recording)
 
         with when("the model runs a forward pass with targets"):
             with torch.no_grad():
@@ -531,7 +533,7 @@ class TestTransformer:
                     recorded["logits"] = logits
                     return logits
 
-            model.head = RecordingHead(model.head)
+            model.head = cast(nn.Linear, RecordingHead(model.head))
 
         with when("the weighted loss is computed"):
             with torch.no_grad():

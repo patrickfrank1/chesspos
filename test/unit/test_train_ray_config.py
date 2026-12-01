@@ -1,5 +1,6 @@
-import pytest
 from pathlib import Path
+
+import pytest
 
 from bdd import given, then, when
 from src.modeling.transformer import TransformerConfig
@@ -383,6 +384,7 @@ class TestBuildRunConfig:
             run_config = build_run_config(config)
 
         with then("the storage path is an absolute local path under the cwd"):
+            assert run_config.storage_path is not None
             storage_path = Path(run_config.storage_path)
             assert storage_path.is_absolute()
             assert storage_path == tmp_path / "ray_results"
@@ -397,6 +399,7 @@ class TestBuildRunConfig:
             run_config = build_run_config(config)
 
         with then("the storage path is resolved against the cwd"):
+            assert run_config.storage_path is not None
             storage_path = Path(run_config.storage_path)
             assert storage_path.is_absolute()
             assert storage_path == tmp_path / "runs" / "storage"
@@ -410,6 +413,7 @@ class TestBuildRunConfig:
             run_config = build_run_config(config)
 
         with then("the storage path is unchanged"):
+            assert run_config.storage_path is not None
             assert Path(run_config.storage_path) == Path("/tmp/ray-results")
         return
 
@@ -420,10 +424,14 @@ class TestWorkerRuntimeEnv:
             monkeypatch.setenv("HF_TOKEN", "secret-token")
 
         with when("the run config is built"):
+            # ray.train re-exports the v1 or v2 RunConfig behind is_v2_enabled(),
+            # so ty sees a union where only the v2 class has worker_runtime_env.
             run_config = build_run_config(RayTrainingConfig())
 
         with then("the worker runtime env carries the token"):
-            env_vars = run_config.worker_runtime_env["env_vars"]
+            runtime_env = run_config.worker_runtime_env
+            assert isinstance(runtime_env, dict)
+            env_vars = runtime_env["env_vars"]
             assert env_vars["HF_TOKEN"] == "secret-token"
         return
 
@@ -454,6 +462,8 @@ class TestWorkerRuntimeEnv:
             run_config = build_run_config(RayTrainingConfig())
 
         with then("the unrelated variable is not forwarded to workers"):
-            env_vars = (run_config.worker_runtime_env or {}).get("env_vars", {})
+            runtime_env = run_config.worker_runtime_env
+            assert isinstance(runtime_env, dict)
+            env_vars = runtime_env.get("env_vars", {})
             assert "BOGUS_SECRET" not in env_vars
         return

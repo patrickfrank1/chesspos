@@ -9,6 +9,7 @@ deterministic, evenly spread subset of Parquet shards.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
@@ -113,13 +114,18 @@ def _list_split_shards(
 ) -> list[tuple[str, int]]:
     """List the split's Parquet shards with their sizes."""
     api = HfApi()
-    kwargs = {"repo_type": "dataset", "path_in_repo": split, "recursive": True}
+    kwargs: dict[str, Any] = {
+        "repo_type": "dataset",
+        "path_in_repo": split,
+        "recursive": True,
+    }
     if revision is not None:
         kwargs["revision"] = revision
     shards = []
     for entry in api.list_repo_tree(repo_id, **kwargs):
-        if entry.path.endswith(".parquet"):
-            shards.append((entry.path, entry.size))
+        size = getattr(entry, "size", None)
+        if entry.path.endswith(".parquet") and size is not None:
+            shards.append((entry.path, int(size)))
     return shards
 
 
@@ -142,10 +148,15 @@ def fetch_shard(
     than as a symlink into the global blob cache), so :func:`delete_shard`
     actually frees the disk space.
     """
-    kwargs = {"repo_type": "dataset", "local_dir": cache_dir}
-    if revision is not None:
-        kwargs["revision"] = revision
-    return Path(hf_hub_download(repo_id, filename, **kwargs))
+    return Path(
+        hf_hub_download(
+            repo_id,
+            filename,
+            repo_type="dataset",
+            local_dir=cache_dir,
+            revision=revision,
+        )
+    )
 
 
 def delete_shard(path: str | Path) -> None:

@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import chess
+import chess.pgn
 import numpy as np
 
 from bdd import given, then, when
@@ -72,6 +73,7 @@ class TestChessPositionDataset:
             pgn_file = chess.pgn.read_game(io.StringIO(SAMPLE_PGN.decode("utf-8")))
 
         with when("a game id is derived twice from the same game"):
+            assert pgn_file is not None
             first = ChessPositionDataset._game_id(pgn_file)
             second = ChessPositionDataset._game_id(pgn_file)
 

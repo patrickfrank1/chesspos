@@ -60,7 +60,7 @@ class LatentBottleneck(nn.Module):
             )
             for _ in range(config.n_cross_segment_layers)
         )
-        self.segment_embedding = nn.Embedding(config.max_segments, config.d_model)
+        self.segment_embedding = nn.Embedding(config.n_segments, config.d_model)
         nn.init.normal_(self.segment_embedding.weight, mean=0.0, std=0.02)
         return
 

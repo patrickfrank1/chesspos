@@ -1,6 +1,7 @@
 import random
 import tempfile
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import chess
@@ -169,6 +170,7 @@ class TestPGNProcessor:
                 game = chess.pgn.read_game(f)
 
         with when("temporal windows of size 5 are extracted"):
+            assert game is not None
             windows = list(processor.extract_temporal_windows(game, window_size=5))
 
         with then("every window has exactly 5 positions"):
@@ -196,15 +198,16 @@ class TestGameSubsampling:
             processor = PGNProcessor()
 
         with when("tiers are matched for each game"):
-            matched = [
-                processor._match_tier(metadata).min_elo
-                for metadata in [
-                    GameMetadata(white_elo=2600, black_elo=2550),
-                    GameMetadata(white_elo=2000, black_elo=1950),
-                    GameMetadata(white_elo=1800, black_elo=1500),
-                    GameMetadata(white_elo=1500, black_elo=1200),
-                ]
-            ]
+            matched = []
+            for metadata in [
+                GameMetadata(white_elo=2600, black_elo=2550),
+                GameMetadata(white_elo=2000, black_elo=1950),
+                GameMetadata(white_elo=1800, black_elo=1500),
+                GameMetadata(white_elo=1500, black_elo=1200),
+            ]:
+                tier = processor._match_tier(metadata)
+                assert tier is not None
+                matched.append(tier.min_elo)
 
         with then("the strictest qualifying tier wins each match"):
             assert matched == [2200, 1900, 0, 0]
@@ -264,17 +267,23 @@ class TestGameSubsampling:
                 game = chess.pgn.read_game(f)
 
         with when("the game is extracted"):
+            assert game is not None
             record = processor.extract_game(game)
+            move_count = len(list(game.mainline_moves()))
 
         with then("one position per mainline move is recorded"):
             assert record is not None
-            assert len(record.positions) == len(list(game.mainline_moves()))
+            assert len(record.positions) == move_count
             assert len(record.positions) > 0
         return
 
     def test_tier_validation(self):
         with given("invalid tier parameters"):
-            invalid = [dict(min_elo=-1), dict(rate=0), dict(rate=1.5)]
+            invalid: list[dict[str, Any]] = [
+                dict(min_elo=-1),
+                dict(rate=0),
+                dict(rate=1.5),
+            ]
 
         with when("tiers are constructed from them"):
             caught = []

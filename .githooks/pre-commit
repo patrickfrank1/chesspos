@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Pre-commit hook: run ruff format + lint before a commit is created.
+# Pre-commit hook: run ruff format + lint and ty before a commit is created.
 set -e
 
 uv run ruff format .
 git add -u
 uv run ruff check .
+uv run ty check

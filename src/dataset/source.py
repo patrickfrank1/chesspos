@@ -68,6 +68,8 @@ class ArchivePlanner:
                 for url in self.config.archive_urls
             ]
         else:
+            if self.config.data_path is None:
+                raise ValueError("data_path is required when archive_urls is not set")
             root = Path(self.config.data_path)
             items = [
                 WorkItem(

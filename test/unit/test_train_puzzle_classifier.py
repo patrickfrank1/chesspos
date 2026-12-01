@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import chess
@@ -595,7 +596,7 @@ class TestFocalLossWiring:
             ]
             import src.run.train_puzzle_classifier as cli
 
-            captured: dict[str, object] = {}
+            captured: dict[str, Any] = {}
             original = cli.train_epoch
 
             def spy(*args, **kwargs):

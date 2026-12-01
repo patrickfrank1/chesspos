@@ -25,19 +25,24 @@ def collect_data_provenance(data_dir: Path) -> dict:
     """
     data_dir = Path(data_dir)
     shards = []
+    total_bytes = 0
+    total_games = 0
     for shard in sorted(data_dir.rglob("*.parquet")):
         rows = pq.ParquetFile(shard).metadata.num_rows
+        size = shard.stat().st_size
+        total_bytes += size
+        total_games += rows
         shards.append(
             {
                 "path": shard.relative_to(data_dir).as_posix(),
-                "size": shard.stat().st_size,
+                "size": size,
                 "games": rows,
             }
         )
     return {
         "shards": shards,
-        "total_bytes": sum(shard["size"] for shard in shards),
-        "total_games": sum(shard["games"] for shard in shards),
+        "total_bytes": total_bytes,
+        "total_games": total_games,
     }
 
 

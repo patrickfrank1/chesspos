@@ -1,7 +1,9 @@
 from pathlib import Path
+from typing import cast
 
 from ray.train import RunConfig, ScalingConfig
 from ray.train.torch import TorchTrainer
+from ray.train.v2.torch.torch_trainer import TorchTrainer as V2TorchTrainer
 
 from bdd import given, then, when
 from src.run import train_ray
@@ -76,10 +78,15 @@ class TestBuildRunConfig:
             config = make_config(checkpoints_to_keep=3)
 
         with when("the run config is built"):
+            # ray.train re-exports the v1 or v2 RunConfig behind is_v2_enabled(),
+            # so ty sees a union where only the v2 class has checkpoint_config
+            # entries of this shape.
             run_config = build_run_config(config)
 
         with then("the checkpoint config keeps 3 checkpoints"):
-            assert run_config.checkpoint_config.num_to_keep == 3
+            checkpoint_config = run_config.checkpoint_config
+            assert checkpoint_config is not None
+            assert checkpoint_config.num_to_keep == 3
         return
 
 
@@ -89,7 +96,9 @@ class TestBuildTrainer:
             config = make_config(num_training_workers=2, use_gpu=True)
 
         with when("the trainer is built"):
-            trainer = build_trainer(config)
+            # Same v1/v2 re-export union as RunConfig: only the v2 TorchTrainer
+            # exposes train_loop_per_worker/train_loop_config after construction.
+            trainer = cast(V2TorchTrainer, build_trainer(config))
 
         with then("it is a TorchTrainer wired to the config and the training loop"):
             assert isinstance(trainer, TorchTrainer)

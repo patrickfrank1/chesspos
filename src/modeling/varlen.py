@@ -15,7 +15,8 @@ import torch
 import torch.nn.functional as F
 
 try:  # pragma: no cover - exercised only on CUDA hosts with flash-attn
-    from flash_attn import flash_attn_varlen_func
+    # The dependency is the optional ``gpu`` extra, so it is absent in CPU envs.
+    from flash_attn import flash_attn_varlen_func  # ty: ignore[import-not-found]
 
     FLASH_AVAILABLE = True
 except ImportError:

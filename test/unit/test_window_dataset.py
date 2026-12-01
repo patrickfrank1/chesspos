@@ -1,3 +1,6 @@
+from pathlib import Path
+from typing import Any
+
 import chess
 import numpy as np
 import pyarrow as pa
@@ -66,8 +69,8 @@ def data_dir(tmp_path_factory):
     return directory
 
 
-def config(data_dir, **kwargs):
-    defaults = dict(
+def config(data_dir: Path, **kwargs: Any) -> WindowDatasetConfig:
+    defaults: dict[str, Any] = dict(
         data_dir=str(data_dir),
         max_seq_len=256,
         max_segments=32,

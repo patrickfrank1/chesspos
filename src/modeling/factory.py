@@ -27,7 +27,7 @@ def model_arch(config: dict[str, Any] | Any) -> str:
     return config.get("arch", ARCH_TRANSFORMER)
 
 
-def _known_fields(config_type: type) -> set[str]:
+def _known_fields(config_type: type[Any]) -> set[str]:
     return {field.name for field in fields(config_type)}
 
 

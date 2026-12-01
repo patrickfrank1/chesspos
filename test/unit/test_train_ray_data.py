@@ -1,9 +1,11 @@
+from typing import Any
+
 from bdd import given, then, when
 from src.training.ray_train import RayTrainingConfig, resolve_data_dirs
 
 
-def make_config(**overrides) -> RayTrainingConfig:
-    values = dict(data_repo=None, data_cache=None, data_limit_gb=None)
+def make_config(**overrides: Any) -> RayTrainingConfig:
+    values: dict[str, Any] = dict(data_repo=None, data_cache=None, data_limit_gb=None)
     values.update(overrides)
     return RayTrainingConfig(**values)
 

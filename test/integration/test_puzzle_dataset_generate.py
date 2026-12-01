@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import chess
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -67,7 +68,7 @@ def decode_positions(packed: list[int], n_positions: int) -> list[chess.Board]:
     boards = []
     for index in range(n_positions):
         start = 1 + index * (SEGMENT_LEN + 1)
-        segment = packed[start : start + SEGMENT_LEN]
+        segment = np.asarray(packed[start : start + SEGMENT_LEN], dtype=np.int16)
         boards.append(encoder.decode(segment))
     return boards
 

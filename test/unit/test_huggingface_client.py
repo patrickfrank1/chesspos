@@ -164,9 +164,6 @@ class TestHuggingFaceClient:
         with given("a client and a mocked HF Dataset factory"):
             with patch("src.dataset.huggingface_client.Dataset") as mock_dataset:
                 mock_ds_instance = MagicMock()
-                mock_ds_instance.push_to_hub.return_value = (
-                    "https://huggingface.co/datasets/test/repo"
-                )
                 mock_dataset.from_dict.return_value = mock_ds_instance
 
                 client = HuggingFaceClient(repo_name="test/repo")
@@ -178,8 +175,16 @@ class TestHuggingFaceClient:
                     }
                     url = client.push_batch(data, split="train", batch_number=1)
 
-        with then("the data is uploaded once and the hub url is returned"):
+        with then("the parquet batch is uploaded to the split directory"):
             mock_dataset.from_dict.assert_called_once()
-            mock_ds_instance.push_to_hub.assert_called_once()
-            assert url == "https://huggingface.co/datasets/test/repo"
+            mock_ds_instance.to_parquet.assert_called_once()
+            mock_hf_api.upload_file.assert_called_once()
+            upload = mock_hf_api.upload_file.call_args.kwargs
+            assert upload["path_in_repo"] == "train/batch_0001.parquet"
+            assert upload["repo_id"] == "test/repo"
+            assert upload["repo_type"] == "dataset"
+            assert url == (
+                "https://huggingface.co/datasets/test/repo/blob/main/"
+                "train/batch_0001.parquet"
+            )
         return

@@ -265,6 +265,7 @@ class TestDownloadSplitWithLimit:
             def fake_snapshot_download(
                 repo_id, repo_type=None, allow_patterns=None, **kwargs
             ):
+                assert allow_patterns is not None
                 recorded["repo_type"] = repo_type
                 recorded["allow_patterns"] = allow_patterns
                 for pattern in allow_patterns:

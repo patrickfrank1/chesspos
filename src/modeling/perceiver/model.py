@@ -57,10 +57,10 @@ class PerceiverIOModel(nn.Module):
 
     def _segment_capacity(self, segment_capacity: int | None) -> int:
         if segment_capacity is None:
-            return self.config.max_segments
+            return self.config.n_segments
         if segment_capacity <= 0:
             raise ValueError("segment_capacity must be positive")
-        return min(segment_capacity, self.config.max_segments)
+        return min(segment_capacity, self.config.n_segments)
 
     def _encode(
         self,
@@ -311,7 +311,7 @@ class PerceiverIOModel(nn.Module):
         if padding_mask is None:
             padding_mask = tokens.ne(PAD)
         return segment_selection_mask(
-            tokens, segment_ids, padding_mask, self.config.max_segments
+            tokens, segment_ids, padding_mask, self.config.n_segments
         )
 
     def pool_hidden(
@@ -324,7 +324,7 @@ class PerceiverIOModel(nn.Module):
         if padding_mask is None:
             padding_mask = tokens.ne(PAD)
         return pool_hidden(
-            hidden, tokens, segment_ids, padding_mask, self.config.max_segments
+            hidden, tokens, segment_ids, padding_mask, self.config.n_segments
         )
 
     def pool_content(
@@ -337,7 +337,7 @@ class PerceiverIOModel(nn.Module):
         if padding_mask is None:
             padding_mask = tokens.ne(PAD)
         return pool_content(
-            hidden, tokens, segment_ids, padding_mask, self.config.max_segments
+            hidden, tokens, segment_ids, padding_mask, self.config.n_segments
         )
 
     def pool_state(
@@ -350,7 +350,7 @@ class PerceiverIOModel(nn.Module):
         if padding_mask is None:
             padding_mask = tokens.ne(PAD)
         return pool_state(
-            hidden, tokens, segment_ids, padding_mask, self.config.max_segments
+            hidden, tokens, segment_ids, padding_mask, self.config.n_segments
         )
 
     def extra_repr(self) -> str:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import chess
 import numpy as np
@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 import torch.nn.functional as F
+from torch import nn
 
 from src.dataset.token_stream import (
     CASTLE_BASE,
@@ -18,6 +19,7 @@ from src.dataset.token_stream import (
     TURN_BLACK,
     TokenStreamEncoder,
 )
+from src.modeling.interfaces import EmbeddingEncoder
 from src.training.contrastive import build_contrastive_masks
 from src.training.objectives import (
     extract_alone_views_multi,
@@ -27,7 +29,6 @@ from src.training.objectives import (
 )
 
 if TYPE_CHECKING:
-    from src.modeling.transformer import MaskedStreamTransformer
     from src.training.objectives import AuxiliaryLossConfig
 
 _PIECE_VALUES = {
@@ -53,7 +54,7 @@ def _piece_distance(left: chess.Board, right: chess.Board) -> int:
 
 
 def collect_hard_negatives(
-    model: MaskedStreamTransformer,
+    model: nn.Module,
     batch: dict[str, torch.Tensor],
     config: AuxiliaryLossConfig,
     *,
@@ -67,6 +68,7 @@ def collect_hard_negatives(
     each paired with its hardest non-ignored negative. Views use the same
     clustered, opening-excluded selection as SupCon training.
     """
+    native = cast(EmbeddingEncoder, model)
     was_training = model.training
     model.eval()
     try:
@@ -81,7 +83,7 @@ def collect_hard_negatives(
                 enabled=tokens.device.type == "cuda",
             ),
         ):
-            _, segment_mask = model.embed(tokens, segment_ids, padding)
+            _, segment_mask = native.embed(tokens, segment_ids, padding)
             raw_start_index = batch.get("start_index")
             start_index = raw_start_index
             if start_index is None:
@@ -123,7 +125,7 @@ def collect_hard_negatives(
             )
             if view_rows.numel() == 0:
                 return []
-            content, _, _ = model.encode_views(
+            content, _, _ = native.encode_views(
                 alone_tokens, alone_segments, alone_padding
             )
             embeddings = F.normalize(content[:, 0].float(), dim=-1)
