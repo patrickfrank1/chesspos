@@ -1,22 +1,33 @@
 #!/usr/bin/env bash
-# Batch-size A/B after the epoch-selection study.
+# Batch-size A/B with the final fine-tuning dropout.
 #
-# Runs the same balanced critical-position recipe as the study, but with
-# BATCH_SIZE=64. The batch-256 control is the study's sacrifice arm, which uses
-# the same seed, validation subset and epoch plan. Compare per-epoch PR-AUC /
-# AUROC in both history.json files, and the full-validation metrics.json files.
+# Runs the same balanced critical-position recipe for each batch size in
+# BATCHES, on the same theme, seed, validation subset and epoch count. The
+# default compares batch 256 (control) with batch 64 (treatment) on sacrifice
+# for 5 epochs with dropout 0.1.
 set -euo pipefail
 
 cd /workspace/chesspos
 export PYTHONPATH=/workspace/chesspos
 export TORCHINDUCTOR_COMPILE_THREADS=1
 
-EPOCHS="${EPOCHS:?set EPOCHS to the chosen final training length (N + 1)}"
-THEMES="${THEMES:-sacrifice}" \
-EPOCHS="$EPOCHS" \
-BATCH_SIZE="${BATCH_SIZE:-64}" \
-OUT_ROOT="${OUT_ROOT:-data/models/theme_batch_ab/b64}" \
-VAL_LIMIT="${VAL_LIMIT:-200000}" \
-COMPILE="${COMPILE:-1}" \
-HF_BUCKET_PREFIX="${HF_BUCKET_PREFIX:-hf://buckets/patrickfrank1/chesspos-checkpoints/downstream/ae8x4_batch_ab/b64}" \
-bash scripts/run_theme_sweep.sh
+EPOCHS="${EPOCHS:-5}"
+BATCHES="${BATCHES:-256 64}"
+THEMES="${THEMES:-sacrifice}"
+DROPOUT="${DROPOUT:-0.1}"
+VAL_LIMIT="${VAL_LIMIT:-200000}"
+OUT_ROOT="${OUT_ROOT:-data/models/theme_batch_ab/dropout01}"
+HF_BUCKET_PREFIX="${HF_BUCKET_PREFIX:-hf://buckets/patrickfrank1/chesspos-checkpoints/downstream/ae8x4_batch_ab/dropout01}"
+
+for batch in $BATCHES; do
+    echo "=== batch ${batch} ==="
+    THEMES="$THEMES" \
+    EPOCHS="$EPOCHS" \
+    BATCH_SIZE="$batch" \
+    DROPOUT="$DROPOUT" \
+    OUT_ROOT="$OUT_ROOT/b$batch" \
+    VAL_LIMIT="$VAL_LIMIT" \
+    COMPILE=1 \
+    HF_BUCKET_PREFIX="$HF_BUCKET_PREFIX/b$batch" \
+    bash scripts/run_theme_sweep.sh
+done

@@ -5,6 +5,7 @@ import json
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
@@ -238,7 +239,7 @@ def make_loader(
 
 
 def train_epoch(
-    model: FrozenEncoderClassifier,
+    model: nn.Module,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
@@ -290,7 +291,7 @@ def train_epoch(
 
 @torch.no_grad()
 def evaluate(
-    model: FrozenEncoderClassifier,
+    model: nn.Module,
     loader: DataLoader,
     device: torch.device,
     amp: str = "none",
@@ -322,7 +323,9 @@ def evaluate(
 def save_checkpoint(
     path: Path,
     model: FrozenEncoderClassifier,
-    planner: RollingVariantPlanner,
+    planner: (
+        RollingVariantPlanner | SinglePositionPlanner | BalancedSinglePositionPlanner
+    ),
     epoch: int,
     metrics: dict[str, float],
     feature: str = "native",
@@ -519,9 +522,9 @@ def main() -> int:
     )
     if focal is not None:
         print(f"focal_gamma={focal.gamma:.4f} focal_alpha={focal.alpha:.4f}")
-    train_model = model
+    train_model: nn.Module = model
     if args.compile:
-        train_model = torch.compile(model, dynamic=True)
+        train_model = cast(nn.Module, torch.compile(model, dynamic=True))
         print("torch.compile enabled (dynamic=True)", flush=True)
     for epoch in range(start_epoch, args.epochs + 1):
         plan = planner.next_epoch()

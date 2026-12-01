@@ -9,8 +9,8 @@
 #
 # Env overrides: CHECKPOINT, DATA_DIR, OUT_ROOT, EPOCHS, BATCH_SIZE,
 # ENCODER_LR, HEAD_LR, NUM_WORKERS, EVAL_BATCH_SIZE, EVAL_WORKERS,
-# VAL_RATIO, VAL_LIMIT, EARLY_STOP_PATIENCE, LOG_EVERY, COMPILE,
-# THEMES_FILE, HF_BUCKET_PREFIX, THEMES.
+# VAL_RATIO, VAL_LIMIT, EARLY_STOP_PATIENCE, DROPOUT, ORDER_BY, LOG_EVERY,
+# COMPILE, THEMES_FILE, HF_BUCKET_PREFIX, THEMES.
 set -uo pipefail
 
 if [ -z "${HF_TOKEN:-}" ] && [ -f /root/.hf_token ]; then
@@ -31,6 +31,8 @@ EVAL_WORKERS="${EVAL_WORKERS:-8}"
 VAL_RATIO="${VAL_RATIO:-0.1}"
 VAL_LIMIT="${VAL_LIMIT:-}"
 EARLY_STOP_PATIENCE="${EARLY_STOP_PATIENCE:-}"
+DROPOUT="${DROPOUT:-0.0}"
+ORDER_BY="${ORDER_BY:-}"
 LOG_EVERY="${LOG_EVERY:-200}"
 COMPILE="${COMPILE:-1}"
 THEMES_FILE="${THEMES_FILE:-$OUT_ROOT/themes.txt}"
@@ -43,18 +45,30 @@ if [ -n "${THEMES:-}" ]; then
 elif [ -f "$THEMES_FILE" ]; then
     mapfile -t theme_list < "$THEMES_FILE"
 else
-    PYTHONPATH=. python3 - "$DATA_DIR" "$THEMES_FILE" <<'PY'
+    PYTHONPATH=. python3 - "$DATA_DIR" "$THEMES_FILE" "$ORDER_BY" <<'PY'
 import sys
 from pathlib import Path
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 data_dir, output = Path(sys.argv[1]), Path(sys.argv[2])
+order_by = sys.argv[3] if len(sys.argv) > 3 else ""
 paths = sorted(data_dir.glob("*.parquet"))
 if not paths:
     raise SystemExit(f"no parquet shards under {data_dir}")
 schema = pq.read_schema(paths[0])
 metadata = {"puzzle_id", "previous_position", "packed", "n_positions", "rating"}
 themes = [name for name in schema.names if name not in metadata]
+if order_by == "prevalence_asc":
+    counts = {theme: 0 for theme in themes}
+    for path in paths:
+        table = pq.read_table(path, columns=themes)
+        for theme in themes:
+            counts[theme] += int(pc.sum(table[theme]).as_py() or 0)
+    themes = sorted(themes, key=lambda theme: (counts[theme], theme))
+    print("theme positive counts:", ", ".join(f"{t}={counts[t]}" for t in themes[:5]))
+elif order_by:
+    raise SystemExit(f"unknown ORDER_BY={order_by!r}")
 output.parent.mkdir(parents=True, exist_ok=True)
 output.write_text("\n".join(themes) + "\n")
 print(f"wrote {len(themes)} themes to {output}")
@@ -106,6 +120,7 @@ for theme in "${theme_list[@]}"; do
         --encoder-lr "$ENCODER_LR" \
         --lr "$HEAD_LR" \
         --amp bf16 \
+        --dropout "$DROPOUT" \
         --log-every "$LOG_EVERY" \
         --balanced-single-position \
         --position-index 0 \
