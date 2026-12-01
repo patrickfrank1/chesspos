@@ -1,6 +1,6 @@
 # Puzzle-theme classifier sweep on the 8:4 autoencoder
 
-- **Status:** Running (started 2026-12-01)
+- **Status:** Epoch-selection study running (started 2026-12-01)
 - **Checkpoint:** `run_ae_d512l8d4_nodca_100k/best_step86000.pt`
   (26.44 M parameters, 8 encoder + 4 decoder blocks, 256-d latent)
 - **Categories:** all 73 Lichess puzzle themes in
@@ -26,7 +26,7 @@ are shared between themes.
 | Packing | `CLS + 67-token segment + SEP` (68 tokens) |
 | Loss | BCE on the 50/50 training plan |
 | Sampling | **every positive once per epoch**, plus an equal number of negatives drawn from a rolling permutation of the negative pool |
-| Epochs | up to 3 (best validation PR-AUC checkpoint kept) |
+| Epochs | selected by the 10-epoch study below; the full sweep then runs `N + 1` epochs (best validation PR-AUC checkpoint kept) |
 | Optimiser | AdamW, encoder LR `1e-5`, head LR `1e-3`, weight decay 0.01, grad clip 1.0 |
 | Batch | 256 |
 | Precision | bf16 autocast + FlashAttention varlen |
@@ -48,6 +48,26 @@ The trade-off is visible in the sacrifice pilot below: the lower-compute
 protocol reaches **0.4894 / 0.8725**, below the published 0.5694 / 0.8990.
 Numbers in this sweep are therefore internally comparable across themes but
 are not directly comparable to the earlier sacrifice runs.
+
+## Epoch-selection study
+
+Before committing to a global training length, five representative themes are
+trained for **10 epochs** with the same recipe:
+
+| theme | corpus prevalence | why |
+|---|---:|---|
+| `fork` | 12.81 % | high prevalence / large positive set |
+| `sacrifice` | 7.54 % | medium prevalence, published reference |
+| `backRankMate` | 3.38 % | low prevalence |
+| `smotheredMate` | 0.40 % | rare |
+| `underPromotion` | 0.018 % | very rare, smallest validation set |
+
+Each epoch validates on a fixed, class-stratified 200,000-sample subset of the
+616,181-puzzle validation set, so the study remains affordable. Per-epoch
+metrics are written to `history.json`. `scripts/analysis/choose_epochs.py`
+finds the first epoch after which the marginal PR-AUC and AUROC gains fall
+below 0.005 and 0.002 respectively, then recommends the 75th-percentile knee
+plus one epoch. The full 73-theme sweep will use that count.
 
 ## Rare themes
 
