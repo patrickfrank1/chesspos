@@ -12,6 +12,7 @@ the solver has to move.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from src.dataset.puzzle_variants import (
 from src.run.classify_position import load_classifier
 from src.run.train_puzzle_classifier import make_loader
 from src.training.autocast import autocast_context
+from src.training.calibration import calibration_bins, select_error_analysis
 from src.training.puzzle_metrics import binary_metrics
 
 
@@ -45,6 +47,14 @@ def parse_args() -> argparse.Namespace:
         "--metrics-output",
         default=None,
         help="Optional JSON path for the evaluation metrics",
+    )
+    parser.add_argument("--calibration-bins", type=int, default=10)
+    parser.add_argument("--hard-fraction", type=float, default=0.10)
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Decision threshold for the error tables (default: validation-optimal F1)",
     )
     parser.add_argument("--device", default=None)
     return parser.parse_args()
@@ -71,6 +81,39 @@ def predict(model, loader, device: torch.device, amp: str) -> tuple[np.ndarray, 
     )
 
 
+ANALYSIS_COLUMNS = [
+    "theme",
+    "puzzle_id",
+    "score",
+    "label",
+    "threshold",
+    "distance_to_half",
+    "kind",
+    "is_false_positive",
+    "is_false_negative",
+    "is_hardest_10pct",
+]
+
+
+def write_csv(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=ANALYSIS_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return
+
+
+def write_calibration(path: Path, calibration: dict) -> None:
+    columns = ["bin", "lower", "upper", "count", "mean_score", "positive_rate"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(calibration["bins"])
+    return
+
+
 def main() -> int:
     args = parse_args()
     device = torch.device(
@@ -93,10 +136,49 @@ def main() -> int:
     model = load_classifier(args.checkpoint, device)
     scores, labels, puzzle_ids = predict(model, loader, device, args.amp)
     metrics = binary_metrics(scores, labels)
+    threshold = args.threshold if args.threshold is not None else metrics["threshold"]
+    calibration = calibration_bins(scores, labels, n_bins=args.calibration_bins)
+    analysis = select_error_analysis(
+        scores,
+        labels,
+        puzzle_ids,
+        threshold=threshold,
+        hard_fraction=args.hard_fraction,
+    )
+    rows = analysis["rows"]
+    for row in rows:
+        row["theme"] = args.theme
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output, scores=scores, labels=labels, puzzle_ids=puzzle_ids)
+    write_calibration(output.parent / "calibration.csv", calibration)
+    (output.parent / "calibration.json").write_text(
+        json.dumps(calibration, indent=2) + "\n"
+    )
+    write_csv(output.parent / "analysis.csv", rows)
+    write_csv(
+        output.parent / "false_positives.csv",
+        sorted(
+            [row for row in rows if row["is_false_positive"]],
+            key=lambda row: row["score"],
+            reverse=True,
+        ),
+    )
+    write_csv(
+        output.parent / "false_negatives.csv",
+        sorted(
+            [row for row in rows if row["is_false_negative"]],
+            key=lambda row: row["score"],
+        ),
+    )
+    write_csv(
+        output.parent / "hardest_10pct.csv",
+        sorted(
+            [row for row in rows if row["is_hardest_10pct"]],
+            key=lambda row: row["distance_to_half"],
+        ),
+    )
     payload = {
         "theme": args.theme,
         "checkpoint": args.checkpoint,
@@ -105,6 +187,14 @@ def main() -> int:
         "positives": int(labels.sum()),
         "prevalence": float(labels.mean()) if labels.size else 0.0,
         "metrics": metrics,
+        "calibration": calibration,
+        "error_analysis": {
+            "threshold": analysis["threshold"],
+            "hard_fraction": analysis["hard_fraction"],
+            "hard_count": analysis["hard_count"],
+            "false_positive_count": analysis["false_positive_count"],
+            "false_negative_count": analysis["false_negative_count"],
+        },
     }
     if args.metrics_output is not None:
         metrics_path = Path(args.metrics_output)

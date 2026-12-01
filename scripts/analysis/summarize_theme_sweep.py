@@ -47,6 +47,8 @@ def load_records(root: Path) -> list[dict]:
         theme = payload.get("theme") or path.parent.name
         prevalence = float(payload.get("prevalence", 0.0))
         pr_auc = float(metrics.get("pr_auc", float("nan")))
+        calibration = payload.get("calibration", {})
+        errors = payload.get("error_analysis", {})
         records.append(
             {
                 "theme": theme,
@@ -61,6 +63,11 @@ def load_records(root: Path) -> list[dict]:
                 "recall": float(metrics.get("recall", float("nan"))),
                 "accuracy": float(metrics.get("accuracy", float("nan"))),
                 "threshold": float(metrics.get("threshold", float("nan"))),
+                "ece": float(calibration.get("ece", float("nan"))),
+                "brier": float(calibration.get("brier", float("nan"))),
+                "false_positives": int(errors.get("false_positive_count", 0)),
+                "false_negatives": int(errors.get("false_negative_count", 0)),
+                "hard_count": int(errors.get("hard_count", 0)),
                 "checkpoint": payload.get("checkpoint", ""),
             }
         )
@@ -85,6 +92,11 @@ def write_tables(records: list[dict], output_dir: Path) -> None:
         "recall",
         "accuracy",
         "threshold",
+        "ece",
+        "brier",
+        "false_positives",
+        "false_negatives",
+        "hard_count",
     ]
     output_dir.mkdir(parents=True, exist_ok=True)
     with (output_dir / "summary.csv").open("w", newline="") as handle:
@@ -96,14 +108,16 @@ def write_tables(records: list[dict], output_dir: Path) -> None:
     lines = [
         "# Puzzle-theme classifier sweep",
         "",
-        "| theme | prevalence | val positives | PR-AUC | PR-AUC / prevalence | AUROC | F1 |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| theme | prevalence | val positives | PR-AUC | PR-AUC / prevalence | AUROC | F1 | ECE | Brier | FP | FN |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in records:
         lines.append(
             f"| {row['theme']} | {row['prevalence']:.4%} | {row['positives']} | "
             f"{row['pr_auc']:.4f} | {row['pr_auc_lift']:.2f}x | "
-            f"{row['auroc']:.4f} | {row['f1']:.4f} |"
+            f"{row['auroc']:.4f} | {row['f1']:.4f} | "
+            f"{row['ece']:.4f} | {row['brier']:.4f} | "
+            f"{row['false_positives']} | {row['false_negatives']} |"
         )
     (output_dir / "summary.md").write_text("\n".join(lines) + "\n")
     (output_dir / "summary.json").write_text(

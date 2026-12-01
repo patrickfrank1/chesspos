@@ -1,6 +1,6 @@
 # Puzzle-theme classifier sweep on the 8:4 autoencoder
 
-- **Status:** Epoch-selection study running (started 2026-12-01)
+- **Status:** Batch-size A/B running; final 15-epoch fine-tune queued (started 2026-12-01)
 - **Checkpoint:** `run_ae_d512l8d4_nodca_100k/best_step86000.pt`
   (26.44 M parameters, 8 encoder + 4 decoder blocks, 256-d latent)
 - **Categories:** all 73 Lichess puzzle themes in
@@ -25,15 +25,17 @@ are shared between themes.
 | Input | one position per puzzle: `packed[0]`, the critical position where the solver must move |
 | Packing | `CLS + 67-token segment + SEP` (68 tokens) |
 | Loss | BCE on the 50/50 training plan |
+| Dropout | 0.1 in the classification head |
 | Sampling | **every positive once per epoch**, plus an equal number of negatives drawn from a rolling permutation of the negative pool |
-| Epochs | selected by the 10-epoch study below; the full sweep then runs `N + 1` epochs (best validation PR-AUC checkpoint kept) |
+| Epochs | up to 15, with early stopping after 2 epochs without a validation PR-AUC improvement |
 | Optimiser | AdamW, encoder LR `1e-5`, head LR `1e-3`, weight decay 0.01, grad clip 1.0 |
+| Ordering | themes trained rarest first, largest last |
 | Batch | 256 |
 | Precision | bf16 autocast + FlashAttention varlen |
 | Compile | `torch.compile(dynamic=True)` |
 | Split | hash-based 90/10 puzzle split (`sha1(puzzle_id)`), identical for every theme |
 | Validation | one critical position per held-out puzzle (616,181 samples), natural prevalence |
-| Metrics | PR-AUC (primary), AUROC, F1/precision/recall/accuracy at the validation-optimal threshold |
+| Metrics | PR-AUC (primary), AUROC, F1/precision/recall/accuracy at the validation-optimal threshold, ECE and Brier score |
 
 ### Why this sampling differs from the published sacrifice run
 
@@ -49,25 +51,23 @@ protocol reaches **0.4894 / 0.8725**, below the published 0.5694 / 0.8990.
 Numbers in this sweep are therefore internally comparable across themes but
 are not directly comparable to the earlier sacrifice runs.
 
-## Epoch-selection study
+## Epoch and batch selection
 
-Before committing to a global training length, five representative themes are
-trained for **10 epochs** with the same recipe:
+A 10-epoch study on five themes showed that the metrics were still improving
+at epoch 10, so the final run was extended to **up to 15 epochs** with dropout
+0.1 and early stopping. The study was stopped after `sacrifice` (10 epochs,
+PR-AUC **0.5644**, AUROC **0.8972**) and `fork` (8 epochs before the stop,
+PR-AUC **0.6777**, AUROC **0.9031**); the remaining themes were started later
+with the final recipe.
 
-| theme | corpus prevalence | why |
-|---|---:|---|
-| `fork` | 12.81 % | high prevalence / large positive set |
-| `sacrifice` | 7.54 % | medium prevalence, published reference |
-| `backRankMate` | 3.38 % | low prevalence |
-| `smotheredMate` | 0.40 % | rare |
-| `underPromotion` | 0.018 % | very rare, smallest validation set |
+A separate batch-size A/B compares batch **256** and batch **64** on
+`sacrifice`, 5 epochs each, both with dropout 0.1 and the same 200k validation
+subset. The chosen batch is used for the full sweep.
 
-Each epoch validates on a fixed, class-stratified 200,000-sample subset of the
-616,181-puzzle validation set, so the study remains affordable. Per-epoch
-metrics are written to `history.json`. `scripts/analysis/choose_epochs.py`
-finds the first epoch after which the marginal PR-AUC and AUROC gains fall
-below 0.005 and 0.002 respectively, then recommends the 75th-percentile knee
-plus one epoch. The full 73-theme sweep will use that count.
+The full sweep orders themes by ascending positive count, so the cheap rare
+classes finish first and the large ones (`endgame`, `short`, `middlegame`)
+run last. Early stopping uses patience 2 on validation PR-AUC, and `best.pt`
+is the best validation checkpoint regardless of when training stops.
 
 ## Rare themes
 
@@ -101,6 +101,9 @@ For every theme, `<root>/<theme>/` contains:
 - `scores.npz` — per-sample validation probabilities and labels
 - `curves.png` — combined PR and ROC figure
 - `pr_curve.png`, `auroc_curve.png` — standalone curves
+- `calibration.png`, `calibration.csv`, `calibration.json` — reliability curve, bins, ECE and Brier score
+- `analysis.csv` — union of false positives, false negatives and the hardest 10 % (closest to 0.5)
+- `false_positives.csv`, `false_negatives.csv`, `hardest_10pct.csv` — the three subsets separately
 - `eval.log`, `sync.log`
 
 The aggregate `summary/` directory contains `summary.csv`, `summary.md`,

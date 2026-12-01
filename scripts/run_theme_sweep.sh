@@ -165,6 +165,16 @@ for theme in "${theme_list[@]}"; do
         printf '%s\n' "$status" > "$out/plot.failed"
     fi
 
+    PYTHONPATH=. python3 scripts/analysis/plot_calibration.py \
+        --calibration "$out/calibration.json" \
+        --output "$out/calibration.png" \
+        --title "8:4 AE - $theme (critical position)" 2>&1 | tee -a "$out/eval.log"
+    status=${PIPESTATUS[0]}
+    if [ "$status" -ne 0 ]; then
+        echo "$(date -u +%FT%TZ) calibration plot failed for $theme (status $status)"
+        printf '%s\n' "$status" > "$out/calibration.failed"
+    fi
+
     elapsed=$(( $(date +%s) - start ))
     echo "$(date -u +%FT%TZ) finished $theme in ${elapsed}s"
 
