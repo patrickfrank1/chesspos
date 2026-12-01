@@ -794,6 +794,18 @@ class TestFineTuneOptions:
             assert all_parameters.unfreeze_last_block is False
         return
 
+    def test_parse_args_exposes_early_stop_patience(self):
+        with given("an early-stop patience on the command line"):
+            argv = ["train_puzzle_classifier.py", "--early-stop-patience", "2"]
+
+        with when("the arguments are parsed"):
+            with patch("sys.argv", argv):
+                args = parse_args()
+
+        with then("the trainer receives the patience"):
+            assert args.early_stop_patience == 2
+        return
+
     def test_parse_args_exposes_the_validation_limit(self):
         with given("a validation limit on the command line"):
             argv = ["train_puzzle_classifier.py", "--val-limit", "200000"]

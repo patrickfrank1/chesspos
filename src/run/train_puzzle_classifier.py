@@ -123,6 +123,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional class-stratified cap on the per-epoch validation plan",
     )
+    parser.add_argument(
+        "--early-stop-patience",
+        type=int,
+        default=None,
+        help="Stop after this many epochs without a validation PR-AUC improvement",
+    )
     input_mode = parser.add_mutually_exclusive_group()
     input_mode.add_argument(
         "--single-position",
@@ -453,6 +459,7 @@ def main() -> int:
     if history_path.exists():
         history = json.loads(history_path.read_text())
     best_pr_auc = -1.0
+    epochs_without_improvement = 0
     start_epoch = 1
     if args.resume is not None:
         resume = torch.load(args.resume, map_location="cpu", weights_only=False)
@@ -491,6 +498,13 @@ def main() -> int:
                 best_pr_auc,
                 float(previous_best.get("metrics", {}).get("pr_auc", -1.0)),
             )
+        best_history = -1.0
+        for record in history:
+            if float(record["pr_auc"]) > best_history:
+                best_history = float(record["pr_auc"])
+                epochs_without_improvement = 0
+            else:
+                epochs_without_improvement += 1
         print(f"resumed from {args.resume} at epoch {start_epoch - 1}", flush=True)
     val_positives = int((val_plan.label == 1).sum())
     val_negatives = int((val_plan.label == 0).sum())
@@ -574,6 +588,7 @@ def main() -> int:
         )
         if metrics["pr_auc"] > best_pr_auc:
             best_pr_auc = metrics["pr_auc"]
+            epochs_without_improvement = 0
             save_checkpoint(
                 output_dir / "best.pt",
                 model,
@@ -587,6 +602,18 @@ def main() -> int:
                 position_index=args.position_index,
             )
             print(f"saved best checkpoint to {output_dir / 'best.pt'}")
+        else:
+            epochs_without_improvement += 1
+        if (
+            args.early_stop_patience is not None
+            and epochs_without_improvement >= args.early_stop_patience
+            and epoch < args.epochs
+        ):
+            print(
+                f"early stop after epoch {epoch}: no PR-AUC improvement for "
+                f"{epochs_without_improvement} epoch(s)"
+            )
+            break
         if args.abort_if_chance and epoch < args.epochs:
             if is_at_chance(
                 metrics["auroc"],

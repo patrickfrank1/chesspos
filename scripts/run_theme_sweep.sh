@@ -9,8 +9,8 @@
 #
 # Env overrides: CHECKPOINT, DATA_DIR, OUT_ROOT, EPOCHS, BATCH_SIZE,
 # ENCODER_LR, HEAD_LR, NUM_WORKERS, EVAL_BATCH_SIZE, EVAL_WORKERS,
-# VAL_RATIO, VAL_LIMIT, LOG_EVERY, COMPILE, THEMES_FILE, HF_BUCKET_PREFIX,
-# THEMES.
+# VAL_RATIO, VAL_LIMIT, EARLY_STOP_PATIENCE, LOG_EVERY, COMPILE,
+# THEMES_FILE, HF_BUCKET_PREFIX, THEMES.
 set -uo pipefail
 
 if [ -z "${HF_TOKEN:-}" ] && [ -f /root/.hf_token ]; then
@@ -30,6 +30,7 @@ EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-512}"
 EVAL_WORKERS="${EVAL_WORKERS:-8}"
 VAL_RATIO="${VAL_RATIO:-0.1}"
 VAL_LIMIT="${VAL_LIMIT:-}"
+EARLY_STOP_PATIENCE="${EARLY_STOP_PATIENCE:-}"
 LOG_EVERY="${LOG_EVERY:-200}"
 COMPILE="${COMPILE:-1}"
 THEMES_FILE="${THEMES_FILE:-$OUT_ROOT/themes.txt}"
@@ -86,6 +87,10 @@ for theme in "${theme_list[@]}"; do
     if [ -n "$VAL_LIMIT" ]; then
         val_limit_args=(--val-limit "$VAL_LIMIT")
     fi
+    early_stop_args=()
+    if [ -n "$EARLY_STOP_PATIENCE" ]; then
+        early_stop_args=(--early-stop-patience "$EARLY_STOP_PATIENCE")
+    fi
 
     start=$(date +%s)
     PYTHONPATH=. python3 src/run/train_puzzle_classifier.py \
@@ -106,6 +111,7 @@ for theme in "${theme_list[@]}"; do
         --position-index 0 \
         "${compile_args[@]}" \
         "${val_limit_args[@]}" \
+        "${early_stop_args[@]}" \
         "${resume_args[@]}" 2>&1 | tee "$out/train.log"
     status=${PIPESTATUS[0]}
     if [ "$status" -ne 0 ]; then
