@@ -7,8 +7,14 @@ def calibration_bins(
     scores: np.ndarray | list[float],
     labels: np.ndarray | list[int],
     n_bins: int = 10,
+    strategy: str = "uniform",
 ) -> dict:
-    """Equal-width reliability bins, expected calibration error and Brier score."""
+    """Reliability bins, expected calibration error and Brier score.
+
+    ``strategy="uniform"`` uses equal-width probability bins (the default,
+    comparable across themes). ``strategy="quantile"`` uses equal-count bins,
+    which are more informative when the model is concentrated near zero.
+    """
     scores = np.asarray(scores, dtype=np.float64)
     labels = np.asarray(labels, dtype=np.float64)
     if scores.shape != labels.shape:
@@ -17,8 +23,13 @@ def calibration_bins(
         raise ValueError("cannot calibrate an empty set")
     if n_bins <= 0:
         raise ValueError("n_bins must be positive")
+    if strategy not in ("uniform", "quantile"):
+        raise ValueError("strategy must be 'uniform' or 'quantile'")
 
-    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    if strategy == "uniform":
+        edges = np.linspace(0.0, 1.0, n_bins + 1)
+    else:
+        edges = np.quantile(scores, np.linspace(0.0, 1.0, n_bins + 1))
     bin_ids = np.clip(np.digitize(scores, edges[1:-1]), 0, n_bins - 1)
     rows: list[dict] = []
     total = scores.size
@@ -116,3 +127,28 @@ def select_error_analysis(
         "false_negative_count": int(false_negative.sum()),
         "rows": rows,
     }
+
+
+def prior_correct(
+    scores: np.ndarray | list[float],
+    target_prevalence: float,
+    training_prevalence: float = 0.5,
+) -> np.ndarray:
+    """Shift balanced-training probabilities to a target prevalence.
+
+    The classifier is trained on a 50/50 sample, so its sigmoid is a posterior
+    for that training prior. Add the target-vs-training log-odds shift to
+    recover probabilities for the natural (or deployment) prevalence. Ranking
+    is unchanged.
+    """
+    if not 0 < target_prevalence < 1:
+        raise ValueError("target_prevalence must be in (0, 1)")
+    if not 0 < training_prevalence < 1:
+        raise ValueError("training_prevalence must be in (0, 1)")
+    scores = np.asarray(scores, dtype=np.float64)
+    clipped = np.clip(scores, 1e-12, 1 - 1e-12)
+    logits = np.log(clipped / (1.0 - clipped))
+    shift = np.log(target_prevalence / (1.0 - target_prevalence)) - np.log(
+        training_prevalence / (1.0 - training_prevalence)
+    )
+    return 1.0 / (1.0 + np.exp(-(logits + shift)))

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from bdd import given, then, when
-from src.training.calibration import calibration_bins, select_error_analysis
+from src.training.calibration import (
+    calibration_bins,
+    prior_correct,
+    select_error_analysis,
+)
 
 
 class TestCalibrationBins:
@@ -90,4 +94,45 @@ class TestErrorAnalysis:
             assert len(result["rows"]) == 1
             assert result["rows"][0]["is_false_positive"] is True
             assert result["rows"][0]["is_hardest_10pct"] is True
+        return
+
+
+class TestPriorCorrection:
+    def test_shifts_a_balanced_score_to_the_target_prevalence(self):
+        with given("a balanced model that scores a sample at 0.5"):
+            scores = [0.5]
+
+        with when("the target prevalence is one percent"):
+            corrected = prior_correct(scores, target_prevalence=0.01)
+
+        with then("the corrected score equals the target prevalence"):
+            assert abs(float(corrected[0]) - 0.01) < 1e-12
+        return
+
+    def test_is_identity_at_the_training_prior(self):
+        with given("raw scores and a target equal to the training prior"):
+            scores = [0.1, 0.5, 0.9]
+
+        with when("the correction is applied"):
+            corrected = prior_correct(
+                scores, target_prevalence=0.5, training_prevalence=0.5
+            )
+
+        with then("the scores are unchanged"):
+            assert abs(float(corrected[0]) - 0.1) < 1e-12
+            assert abs(float(corrected[1]) - 0.5) < 1e-12
+            assert abs(float(corrected[2]) - 0.9) < 1e-12
+        return
+
+    def test_quantile_bins_keep_every_sample(self):
+        with given("skewed scores concentrated near zero"):
+            scores = [0.001, 0.002, 0.003, 0.9, 0.95]
+            labels = [0, 0, 0, 1, 1]
+
+        with when("quantile bins are computed"):
+            result = calibration_bins(scores, labels, n_bins=5, strategy="quantile")
+
+        with then("every sample lands in a bin"):
+            assert len(result["bins"]) == 5
+            assert sum(row["count"] for row in result["bins"]) == 5
         return
