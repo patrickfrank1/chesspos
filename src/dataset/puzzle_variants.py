@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Iterator, Sequence
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from torch.utils.data import Dataset
@@ -678,13 +679,30 @@ def split_stream(stream: np.ndarray) -> list[np.ndarray]:
 
 
 def load_puzzle_records(
-    data_dir: str | Path, theme: str, limit: int | None = None
+    data_dir: str | Path,
+    theme: str,
+    limit: int | None = None,
+    restrict_theme: str | None = None,
 ) -> list[PuzzleRecord]:
+    """Load records for ``theme``, optionally restricted to a parent theme.
+
+    ``restrict_theme`` keeps only rows where the parent column is 1. This is
+    used for the mate hierarchy: children are trained and validated on puzzles
+    that already satisfy the parent ``mate`` label.
+    """
     records: list[PuzzleRecord] = []
     for path in sorted(Path(data_dir).rglob("*.parquet")):
-        table = pq.read_table(path, columns=["puzzle_id", "packed", theme])
+        columns = ["puzzle_id", "packed", theme]
+        if restrict_theme is not None and restrict_theme != theme:
+            columns.append(restrict_theme)
+        table = pq.read_table(path, columns=columns)
         if theme not in table.schema.names:
             raise ValueError(f"Column {theme!r} not found in {path}")
+        if restrict_theme is not None and restrict_theme != theme:
+            if restrict_theme not in table.schema.names:
+                raise ValueError(f"Column {restrict_theme!r} not found in {path}")
+            mask = table[restrict_theme].to_numpy(zero_copy_only=False) == 1
+            table = table.filter(pa.array(mask))
         puzzle_ids = table.column("puzzle_id").to_pylist()
         labels = table.column(theme).to_pylist()
         packed = table.column("packed").combine_chunks()

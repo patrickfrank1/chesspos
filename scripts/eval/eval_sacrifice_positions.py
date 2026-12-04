@@ -37,6 +37,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--data-dir", default="data/processed/puzzles")
     parser.add_argument("--theme", default="sacrifice")
+    parser.add_argument(
+        "--restrict-theme",
+        default=None,
+        help="Keep only rows where this parent theme column is 1",
+    )
     parser.add_argument("--position-index", type=int, default=0)
     parser.add_argument("--val-ratio", type=float, default=0.1)
     parser.add_argument("--batch-size", type=int, default=256)
@@ -119,7 +124,9 @@ def main() -> int:
     device = torch.device(
         args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     )
-    records = load_puzzle_records(args.data_dir, args.theme)
+    records = load_puzzle_records(
+        args.data_dir, args.theme, restrict_theme=args.restrict_theme
+    )
     val = [
         record
         for record in records
@@ -181,6 +188,7 @@ def main() -> int:
     )
     payload = {
         "theme": args.theme,
+        "restrict_theme": args.restrict_theme,
         "checkpoint": args.checkpoint,
         "position_index": args.position_index,
         "positions": int(scores.size),

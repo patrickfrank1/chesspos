@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from bdd import given, then, when
 from src.dataset.puzzle_variants import (
@@ -14,6 +16,7 @@ from src.dataset.puzzle_variants import (
     build_single_position_plan,
     collate_variants,
     iter_variants,
+    load_puzzle_records,
     pack_segments,
     split_for_puzzle,
     split_stream,
@@ -640,4 +643,30 @@ class TestSubsamplePlan:
 
         with then("the original plan is returned unchanged"):
             assert result is plan
+        return
+
+
+class TestRestrictedRecordLoading:
+    def test_restrict_theme_keeps_only_parent_positive_rows(self, tmp_path):
+        with given("a tiny shard with mate and smotheredMate labels"):
+            segment = np.array([10, 11, 12], dtype=np.int16)
+            packed = pack_segments([segment])[0].tolist()
+            table = pa.table(
+                {
+                    "puzzle_id": pa.array(["m1", "m2", "n1"], type=pa.string()),
+                    "packed": pa.array([packed] * 3, type=pa.list_(pa.int16())),
+                    "mate": pa.array([1, 1, 0], type=pa.int8()),
+                    "smotheredMate": pa.array([1, 0, 0], type=pa.int8()),
+                }
+            )
+            pq.write_table(table, tmp_path / "part.parquet")
+
+        with when("the child records are loaded with the mate restriction"):
+            records = load_puzzle_records(
+                tmp_path, "smotheredMate", restrict_theme="mate"
+            )
+
+        with then("only mate puzzles remain and the child label is preserved"):
+            assert [record.puzzle_id for record in records] == ["m1", "m2"]
+            assert [record.label for record in records] == [1, 0]
         return

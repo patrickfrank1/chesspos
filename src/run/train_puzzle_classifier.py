@@ -26,6 +26,7 @@ from src.dataset.puzzle_variants import (
     subsample_plan,
 )
 from src.modeling.factory import build_model, model_config_from_dict
+from src.modeling.transformer import MaskedStreamTransformer
 from src.modeling.frozen import FEATURE_RECIPES, embedding_dim
 from src.modeling.puzzle_classifier import (
     FrozenEncoderClassifier,
@@ -50,8 +51,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-dir", default="data/processed/puzzles")
     parser.add_argument("--theme", default="sacrifice")
     parser.add_argument(
+        "--restrict-theme",
+        default=None,
+        help="Keep only rows where this parent theme column is 1",
+    )
+    parser.add_argument(
         "--checkpoint",
         default="data/models/run_d512l8_20261021_streaming/best_step40000.pt",
+    )
+    parser.add_argument(
+        "--parent-checkpoint",
+        default=None,
+        help="Classifier checkpoint whose encoder initializes this run",
     )
     parser.add_argument("--output-dir", default="data/models/puzzle_classifier")
     parser.add_argument("--epochs", type=int, default=3)
@@ -174,6 +185,20 @@ def load_frozen_encoder(path: str, device: torch.device) -> nn.Module:
     config = model_config_from_dict(checkpoint["model_config"])
     encoder = build_model(config)
     encoder.load_state_dict(checkpoint["model_state"])
+    encoder.to(device).eval()
+    for parameter in encoder.parameters():
+        parameter.requires_grad = False
+    return encoder
+
+
+def load_parent_encoder(path: str, device: torch.device) -> nn.Module:
+    """Load the encoder from a classifier checkpoint (hierarchy children)."""
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    if "encoder_config" not in checkpoint or "encoder_state" not in checkpoint:
+        raise ValueError(f"{path} is not a classifier checkpoint")
+    config = model_config_from_dict(checkpoint["encoder_config"])
+    encoder = build_model(config)
+    encoder.load_state_dict(checkpoint["encoder_state"])
     encoder.to(device).eval()
     for parameter in encoder.parameters():
         parameter.requires_grad = False
@@ -333,6 +358,8 @@ def save_checkpoint(
     single_position: bool = False,
     balanced_single_position: bool = False,
     position_index: int = 0,
+    restrict_theme: str | None = None,
+    parent_checkpoint: str | None = None,
 ) -> None:
     torch.save(
         {
@@ -348,6 +375,8 @@ def save_checkpoint(
             "single_position": single_position,
             "balanced_single_position": balanced_single_position,
             "position_index": position_index,
+            "restrict_theme": restrict_theme,
+            "parent_checkpoint": parent_checkpoint,
             "epoch": epoch,
             "metrics": metrics,
         },
@@ -363,7 +392,12 @@ def main() -> int:
         args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     )
 
-    records = load_puzzle_records(args.data_dir, args.theme, limit=args.limit)
+    records = load_puzzle_records(
+        args.data_dir,
+        args.theme,
+        limit=args.limit,
+        restrict_theme=args.restrict_theme,
+    )
     train_records = [
         record
         for record in records
@@ -379,7 +413,10 @@ def main() -> int:
     if not val_records:
         raise ValueError("validation split is empty; increase --limit")
 
-    encoder = load_frozen_encoder(args.checkpoint, device)
+    if args.parent_checkpoint is not None:
+        encoder = load_parent_encoder(args.parent_checkpoint, device)
+    else:
+        encoder = load_frozen_encoder(args.checkpoint, device)
     head = PoolingClassifier(
         PoolingClassifierConfig(
             d_model=embedding_dim(encoder, args.feature),
@@ -389,7 +426,7 @@ def main() -> int:
         )
     ).to(device)
     model = FrozenEncoderClassifier(
-        encoder,
+        cast(MaskedStreamTransformer, encoder),
         head,
         feature=args.feature,
         unfreeze_last_block=args.unfreeze_last_block,
@@ -478,6 +515,10 @@ def main() -> int:
             raise ValueError(
                 "resume checkpoint was written with a different feature recipe"
             )
+        if resume.get("restrict_theme") != args.restrict_theme:
+            raise ValueError(
+                "resume checkpoint was written with a different restrict-theme"
+            )
         if (
             bool(resume.get("single_position", False)) != single_position_mode
             or bool(resume.get("balanced_single_position", False))
@@ -514,7 +555,8 @@ def main() -> int:
 
     print(
         f"records={len(records)} train={len(train_records)} val={len(val_records)} "
-        f"theme={args.theme} device={device} loss={args.loss} "
+        f"theme={args.theme} restrict_theme={args.restrict_theme} "
+        f"parent_checkpoint={args.parent_checkpoint} device={device} loss={args.loss} "
         f"pooling={args.pooling} feature={args.feature} "
         f"unfreeze_last_block={args.unfreeze_last_block} "
         f"unfreeze_all={args.unfreeze_all} "
@@ -588,6 +630,8 @@ def main() -> int:
             single_position=single_position_mode,
             balanced_single_position=args.balanced_single_position,
             position_index=args.position_index,
+            restrict_theme=args.restrict_theme,
+            parent_checkpoint=args.parent_checkpoint,
         )
         if metrics["pr_auc"] > best_pr_auc:
             best_pr_auc = metrics["pr_auc"]
@@ -603,6 +647,8 @@ def main() -> int:
                 single_position=single_position_mode,
                 balanced_single_position=args.balanced_single_position,
                 position_index=args.position_index,
+                restrict_theme=args.restrict_theme,
+                parent_checkpoint=args.parent_checkpoint,
             )
             print(f"saved best checkpoint to {output_dir / 'best.pt'}")
         else:

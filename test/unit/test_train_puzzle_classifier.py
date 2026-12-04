@@ -34,6 +34,7 @@ from src.run.classify_position import classify_fen, load_classifier
 from src.run.train_puzzle_classifier import (
     build_optimizer,
     build_validation_plan,
+    load_parent_encoder,
     parse_args,
     train_epoch,
 )
@@ -59,6 +60,34 @@ def make_training_parquet(path: Path) -> None:
             "puzzle_id": pa.array(puzzle_ids, type=pa.string()),
             "packed": pa.array(packed, type=pa.list_(pa.int16())),
             "sacrifice": pa.array(labels, type=pa.int8()),
+        }
+    )
+    pq.write_table(table, path)
+    return
+
+
+def make_mate_parquet(path: Path) -> None:
+    encoder = TokenStreamEncoder()
+    puzzle_ids = []
+    packed = []
+    mate = []
+    smothered = []
+    for index in range(200):
+        board = chess.Board()
+        segments = []
+        for uci in ("e2e4", "e7e5", "g1f3"):
+            board.push_uci(uci)
+            segments.append(encoder.encode(board))
+        puzzle_ids.append(f"mate-{index}")
+        packed.append(pack_stream(segments).tolist())
+        mate.append(1 if index % 2 == 0 else 0)
+        smothered.append(1 if index % 4 == 0 else 0)
+    table = pa.table(
+        {
+            "puzzle_id": pa.array(puzzle_ids, type=pa.string()),
+            "packed": pa.array(packed, type=pa.list_(pa.int16())),
+            "mate": pa.array(mate, type=pa.int8()),
+            "smotheredMate": pa.array(smothered, type=pa.int8()),
         }
     )
     pq.write_table(table, path)
@@ -1289,4 +1318,89 @@ class TestSinglePositionInput:
             with patch("sys.argv", resumed):
                 with pytest.raises(ValueError, match="different input mode"):
                     cli.main()
+        return
+
+
+class TestMateHierarchyInputs:
+    def test_parent_encoder_loads_the_classifier_encoder(self, tmp_path):
+        with given("a saved classifier checkpoint"):
+            save_classifier_checkpoint(tmp_path / "parent.pt")
+            saved = torch.load(
+                tmp_path / "parent.pt", map_location="cpu", weights_only=False
+            )
+
+        with when("the parent encoder is loaded"):
+            encoder = load_parent_encoder(
+                str(tmp_path / "parent.pt"), torch.device("cpu")
+            )
+
+        with then("the encoder weights match the parent checkpoint"):
+            loaded = encoder.state_dict()
+            for key, value in saved["encoder_state"].items():
+                assert torch.equal(loaded[key], value)
+        return
+
+    def test_training_records_restrict_theme_and_parent_source(self, tmp_path):
+        with given("a mate-only shard and a parent classifier"):
+            save_classifier_checkpoint(tmp_path / "parent.pt")
+            make_mate_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--theme",
+                "smotheredMate",
+                "--restrict-theme",
+                "mate",
+                "--parent-checkpoint",
+                str(tmp_path / "parent.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+                "--balanced-single-position",
+                "--position-index",
+                "0",
+            ]
+
+        with when("the child training entry point runs"):
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                exit_code = cli.main()
+
+        with then("the checkpoint records the parent restriction and source"):
+            assert exit_code == 0
+            checkpoint = torch.load(
+                tmp_path / "out" / "best.pt", map_location="cpu", weights_only=False
+            )
+            assert checkpoint["restrict_theme"] == "mate"
+            assert checkpoint["parent_checkpoint"] == str(tmp_path / "parent.pt")
+        return
+
+    def test_parse_args_exposes_hierarchy_options(self):
+        with given("restrict-theme and parent-checkpoint flags"):
+            argv = [
+                "train_puzzle_classifier.py",
+                "--restrict-theme",
+                "mate",
+                "--parent-checkpoint",
+                "parent.pt",
+            ]
+
+        with when("the arguments are parsed"):
+            with patch("sys.argv", argv):
+                args = parse_args()
+
+        with then("both values reach the trainer"):
+            assert args.restrict_theme == "mate"
+            assert args.parent_checkpoint == "parent.pt"
         return
