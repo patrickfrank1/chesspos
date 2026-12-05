@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Six 100k-step game-level probes on the 8:4 autoencoder bottleneck.
+# Six game-level probes on the 8:4 autoencoder bottleneck (20k-step cap).
 #
 # Targets: score (-1/0/+1), Elo pair, game length.
 # Inputs:  one position (fixed early ply) or a 16-position sequence.
@@ -15,7 +15,7 @@ fi
 
 CHECKPOINT="${CHECKPOINT:-data/models/ae_8x4/best_step86000.pt}"
 OUT_ROOT="${OUT_ROOT:-data/models/game_probes}"
-MAX_STEPS="${MAX_STEPS:-100000}"
+MAX_STEPS="${MAX_STEPS:-20000}"
 EVAL_EVERY="${EVAL_EVERY:-1000}"
 EARLY_STOP_PATIENCE="${EARLY_STOP_PATIENCE:-5}"
 EARLY_STOP_MIN_DELTA="${EARLY_STOP_MIN_DELTA:-0.0001}"

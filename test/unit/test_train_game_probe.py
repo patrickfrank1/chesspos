@@ -99,5 +99,5 @@ class TestParseArgs:
             )
 
         with then("evaluation is random and early stopping is enabled"):
-            assert summary == (None, None, 4, 100_000, 5)
+            assert summary == (None, None, 4, 20_000, 5)
         return

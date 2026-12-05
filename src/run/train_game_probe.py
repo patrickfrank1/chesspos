@@ -85,7 +85,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=4,
         help="Random validation/test positions sampled per game",
     )
-    parser.add_argument("--max-steps", type=int, default=100_000)
+    parser.add_argument("--max-steps", type=int, default=20_000)
     parser.add_argument("--eval-every", type=int, default=1_000)
     parser.add_argument(
         "--early-stop-patience",
