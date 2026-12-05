@@ -17,6 +17,8 @@ CHECKPOINT="${CHECKPOINT:-data/models/ae_8x4/best_step86000.pt}"
 OUT_ROOT="${OUT_ROOT:-data/models/game_probes}"
 MAX_STEPS="${MAX_STEPS:-100000}"
 EVAL_EVERY="${EVAL_EVERY:-1000}"
+EARLY_STOP_PATIENCE="${EARLY_STOP_PATIENCE:-5}"
+EARLY_STOP_MIN_DELTA="${EARLY_STOP_MIN_DELTA:-0.0001}"
 LIMIT="${LIMIT:-200000}"
 TEST_LIMIT="${TEST_LIMIT:-20000}"
 NUM_WORKERS="${NUM_WORKERS:-12}"
@@ -68,6 +70,8 @@ run_one() {
         --test-limit "$TEST_LIMIT" \
         --max-steps "$MAX_STEPS" \
         --eval-every "$EVAL_EVERY" \
+        --early-stop-patience "$EARLY_STOP_PATIENCE" \
+        --early-stop-min-delta "$EARLY_STOP_MIN_DELTA" \
         --batch-size "$batch" \
         --num-workers "$NUM_WORKERS" \
         --amp bf16 \

@@ -88,6 +88,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=100_000)
     parser.add_argument("--eval-every", type=int, default=1_000)
     parser.add_argument(
+        "--early-stop-patience",
+        type=int,
+        default=5,
+        help="Stop after this many evaluations without improvement; 0 disables",
+    )
+    parser.add_argument(
+        "--early-stop-min-delta",
+        type=float,
+        default=1e-4,
+        help="Minimum validation-loss improvement to reset the patience",
+    )
+    parser.add_argument(
         "--batch-size",
         type=int,
         default=None,
@@ -191,6 +203,21 @@ def loss_fn(predictions: torch.Tensor, targets: torch.Tensor, kind: str):
     if kind == "huber":
         return nn.functional.smooth_l1_loss(predictions, targets)
     raise ValueError(f"unknown loss {kind!r}")
+
+
+def update_early_stop(
+    best_val_loss: float,
+    evals_without_improvement: int,
+    val_loss: float,
+    min_delta: float,
+    patience: int,
+) -> tuple[bool, float, int]:
+    """Return ``(should_stop, best_val_loss, evals_without_improvement)``."""
+    if val_loss < best_val_loss - min_delta:
+        return False, val_loss, 0
+    evals_without_improvement += 1
+    should_stop = patience > 0 and evals_without_improvement >= patience
+    return should_stop, best_val_loss, evals_without_improvement
 
 
 def train_step(
@@ -320,6 +347,7 @@ def save_checkpoint(
     epoch: int,
     metrics: dict[str, float],
     best_val_loss: float,
+    evals_without_improvement: int,
     optimizer: torch.optim.Optimizer | None = None,
 ) -> None:
     payload: dict[str, object] = {
@@ -339,6 +367,7 @@ def save_checkpoint(
         "epoch": epoch,
         "metrics": metrics,
         "best_val_loss": best_val_loss,
+        "evals_without_improvement": evals_without_improvement,
     }
     if optimizer is not None:
         payload["optimizer_state"] = optimizer.state_dict()
@@ -423,10 +452,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     step = 0
     epoch = 0
     best_val_loss = float("inf")
+    evals_without_improvement = 0
     history: list[dict[str, object]] = []
     history_path = output_dir / "history.json"
     if history_path.exists():
         history = json.loads(history_path.read_text())
+        if history:
+            values = [float(entry["val_loss"]) for entry in history]
+            best_history = min(values)
+            last_best = max(
+                index
+                for index, value in enumerate(values)
+                if value <= best_history + 1e-12
+            )
+            evals_without_improvement = len(values) - 1 - last_best
     if args.resume is not None:
         resume = torch.load(args.resume, map_location="cpu", weights_only=False)
         if resume.get("target") != args.target or resume.get("window") != window:
@@ -438,6 +477,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         step = int(resume.get("step", 0))
         epoch = int(resume.get("epoch", 0))
         best_val_loss = float(resume.get("best_val_loss", float("inf")))
+        if history:
+            best_val_loss = min(
+                best_val_loss, min(float(entry["val_loss"]) for entry in history)
+            )
+        if "evals_without_improvement" in resume:
+            evals_without_improvement = int(resume["evals_without_improvement"])
         print(f"resumed from step {step}", flush=True)
 
     print(
@@ -449,7 +494,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     train_loss = 0.0
     train_steps = 0
-    while step < args.max_steps:
+    stopped_early = (
+        args.early_stop_patience > 0
+        and evals_without_improvement >= args.early_stop_patience
+    )
+    if stopped_early:
+        print(
+            "early stopping already satisfied by the saved history",
+            flush=True,
+        )
+    while step < args.max_steps and not stopped_early:
         epoch += 1
         plan = build_game_target_plan(
             train_records,
@@ -495,11 +549,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                     val_loss = 0.5 * (metrics["white_mse"] + metrics["black_mse"])
                 else:
                     val_loss = metrics["plies_mse"]
+                improved = val_loss < best_val_loss - args.early_stop_min_delta
+                should_stop, best_val_loss, evals_without_improvement = (
+                    update_early_stop(
+                        best_val_loss,
+                        evals_without_improvement,
+                        val_loss,
+                        args.early_stop_min_delta,
+                        args.early_stop_patience,
+                    )
+                )
                 entry = {
                     "step": step,
                     "epoch": epoch,
                     "train_loss": train_loss / max(1, train_steps),
                     "val_loss": val_loss,
+                    "evals_without_improvement": evals_without_improvement,
                     "metrics": metrics,
                 }
                 history.append(entry)
@@ -517,10 +582,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     epoch,
                     metrics,
                     best_val_loss,
+                    evals_without_improvement,
                     optimizer,
                 )
-                if val_loss < best_val_loss:
-                    best_val_loss = val_loss
+                if improved:
                     save_checkpoint(
                         output_dir / "best.pt",
                         model,
@@ -534,6 +599,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         epoch,
                         metrics,
                         best_val_loss,
+                        0,
                     )
                     np.savez_compressed(
                         output_dir / "val_predictions.npz",
@@ -541,6 +607,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 print(
                     f"step={step} val_loss={val_loss:.4f} "
+                    f"best={best_val_loss:.4f} "
+                    f"patience={evals_without_improvement}/"
+                    f"{args.early_stop_patience} "
                     + " ".join(
                         f"{key}={value:.4f}"
                         for key, value in metrics.items()
@@ -559,8 +628,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 train_loss = 0.0
                 train_steps = 0
+                if should_stop:
+                    stopped_early = True
+                    print(
+                        f"early stop at step {step}: no improvement for "
+                        f"{evals_without_improvement} evaluations",
+                        flush=True,
+                    )
+                    break
             if step >= args.max_steps:
                 break
+        if stopped_early:
+            break
 
     payload = {
         "target": args.target,
@@ -575,6 +654,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "target_std": std.tolist(),
         "history": history,
         "best_val_loss": best_val_loss,
+        "early_stopped": stopped_early,
+        "final_step": step,
+        "evals_without_improvement": evals_without_improvement,
     }
     (output_dir / "metrics.json").write_text(json.dumps(payload, indent=2) + "\n")
 
