@@ -80,12 +80,12 @@ run_one() {
         "${resume_args[@]}" 2>&1 | tee -a "$out/train.log"
 }
 
-# Position probes first (cheaper), then the sequence probes.
+# Score first, then Elo, then length; position before sequence per target.
 run_one score position
-run_one elo position
-run_one length position
 run_one score sequence
+run_one elo position
 run_one elo sequence
+run_one length position
 run_one length sequence
 
 echo "$(date -u +%FT%TZ) all game probes complete"
