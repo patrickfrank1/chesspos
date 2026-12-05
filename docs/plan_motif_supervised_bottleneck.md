@@ -49,7 +49,7 @@ noise beyond definitional ambiguity, and no external dependency.
 | D3 | Encodings | Binary for binary and binarised long-tail motifs; regression for counts; CE for categoricals (§5) |
 | D4 | Feature scope | **Core + extended** from the start; experimental tier excluded (§3) |
 | D5 | Label computation | Decide behind a measured **cost gate**: on the fly in the dataset worker vs. a precomputed sidecar (§7) |
-| D6 | Held-out motifs | Reserve **10 motifs**, never supervised, for a generalisation probe (§9) |
+| D6 | Held-out motifs | Reserve **10 motifs** — 5 with clear definitions and 5 with subtle definitions — covering every motif family, never supervised, for a generalisation probe (§9) |
 | D7 | Compute | 6M screening sweep, then 20M main run × 3 seeds, reusing the `run_ae_20m_100k` shards and step count (§11) |
 | D8 | Existing heads | Fold `material`, `piece_count`, `phase` into the motif schema; keep `turn`, `castle`, `ep` as separate state heads |
 | D9 | Metadata targets | Add `result`, `white_elo`, `black_elo`, `total_game_plies` as **game-level** targets inside the auxiliary budget (§6) |
@@ -86,7 +86,7 @@ rows such as `piece_inventory`).
 | MAT-03 | piece_count | C's non-pawn pieces | C | ★ |
 | MAT-04 | pawn_count | C's pawns | C | ★ |
 | MAT-05 | piece_inventory | 6 counts P,N,B,R,Q,K for C | C×6 | ★ |
-| MAT-06 | bishop_pair | C has ≥2 bishops | B | ★ |
+| MAT-06 | bishop_pair **H** | C has ≥2 bishops | B | ★ |
 | MAT-07 | bishop_count | C's bishops | C | ★ |
 | MAT-08 | bishop_square_colours | C bishops on light/dark squares | C×2 | ○ |
 | MAT-09 | opposite_bishops (G) | One bishop each, different square colours | B | ○ |
@@ -152,13 +152,13 @@ rows such as `piece_inventory`).
 | PAW-04 | has_doubled_pawn | PAW-03 > 0 | B | ★ |
 | PAW-05 | tripled_pawn | Any file with ≥3 C pawns | B | ○ |
 | PAW-06 | backward_pawn_count **H** | Pawns behind all C pawns on adjacent files, not pawn-defended, advance square attacked by an enemy pawn | C | ○ |
-| PAW-07 | passed_pawn_count | No enemy pawn on its file or adjacent files ahead | C | ★ |
+| PAW-07 | passed_pawn_count **H** | No enemy pawn on its file or adjacent files ahead | C | ★ |
 | PAW-08 | passed_pawn_rank | Most advanced passed pawn's rel rank (0 if none) | R | ★ |
 | PAW-09 | passed_pawn_protected | Passed pawns defended by a C pawn | C | ○ |
 | PAW-10 | passed_pawn_blocked | Passed pawns with an enemy piece directly ahead | C | ○ |
-| PAW-11 | candidate_passed_count **H** | Not passed, but C support ≥ enemy blockers on the file/adjacent | C | ○ |
+| PAW-11 | candidate_passed_count | Not passed, but C support ≥ enemy blockers on the file/adjacent | C | ○ |
 | PAW-12 | connected_pawn_count | Pawns with a C pawn on an adjacent file at same/adjacent rank | C | ○ |
-| PAW-13 | pawn_chain_count **H** | Number of maximal diagonal C pawn chains | C | ○ |
+| PAW-13 | pawn_chain_count | Number of maximal diagonal C pawn chains | C | ○ |
 | PAW-14 | longest_pawn_chain | Pawns in the longest diagonal chain | C | ★ |
 | PAW-15 | pawns_in_chains | C pawns belonging to a chain of length ≥2 | C | ○ |
 | PAW-16 | pawn_islands | Number of maximal runs of adjacent files containing C pawns | C | ★ |
@@ -248,7 +248,7 @@ rows such as `piece_inventory`).
 | LIN-18 | pins | C pieces pinned to a more valuable piece | C | ★ |
 | LIN-19 | pins_to_king | C pieces absolutely pinned | C | ★ |
 | LIN-20 | pins_to_queen | C pieces relatively pinned | C | ○ |
-| LIN-21 | skewers **H** | C sliders skewering ≥2 enemy pieces | C | ○ |
+| LIN-21 | skewers | C sliders skewering ≥2 enemy pieces | C | ○ |
 | LIN-22 | xray_attacks **H** | C sliders attacking through one enemy piece to another | C | ○ |
 | LIN-23 | line_to_enemy_king | C sliders with a clear/one-blocker line to the enemy king | C | ○ |
 | LIN-24 | discovered_check_potential | Moving a C piece would give a discovered check | B | ○ |
@@ -289,7 +289,7 @@ rows such as `piece_inventory`).
 | ID | Motif | Definition | Type | Tier |
 |---|---|---|---|---|
 | SPA-01 | centre_control | d4/e4/d5/e5 squares attacked by C | C | ★ |
-| SPA-02 | centre_occupancy | C pieces on the 4 central squares | C | ★ |
+| SPA-02 | centre_occupancy **H** | C pieces on the 4 central squares | C | ★ |
 | SPA-03 | centre_pawn_count | C pawns on the 4 central squares | C | ★ |
 | SPA-04 | space | Enemy-half squares attacked by C, excluding C-occupied | C | ★ |
 | SPA-05 | space_advantage (G) | C space − enemy space | N | ○ |
@@ -300,7 +300,7 @@ rows such as `piece_inventory`).
 | SPA-10 | kingside_attackers | C pieces attacking squares around the enemy king | C | ○ |
 | SPA-11 | distance_king_to_centre | Chebyshev distance from C king to the nearest central square | C | ○ |
 | SPA-12 | distance_queen_to_enemy_king | Chebyshev distance C queen → enemy king | C | ○ |
-| SPA-13 | compactness **H** | Mean pairwise distance among C pieces | N | ○ |
+| SPA-13 | compactness | Mean pairwise distance among C pieces | N | ○ |
 | SPA-14 | rank_distribution | C piece counts per rank | C×8 | ○ |
 
 ### H. Game state (existing heads retained)
@@ -311,7 +311,7 @@ rows such as `piece_inventory`).
 | STA-02 | castling_rights (G) | KQkq bitmask | K | ★ |
 | STA-03 | en_passant (G) | En-passant target square | K | ★ |
 | STA-04 | phase (G) | Opening / middlegame / endgame by piece count | K | ★ |
-| STA-05 | in_check (G) | Side to move is in check | B | ★ |
+| STA-05 | in_check (G) **H** | Side to move is in check | B | ★ |
 | STA-06 | checkmate (G) | Side to move is checkmated | B | ○ |
 | STA-07 | stalemate (G) | Side to move is stalemated | B | ○ |
 | STA-08 | insufficient_material (G) | No legal mating material | B | ○ |
@@ -328,9 +328,9 @@ rows such as `piece_inventory`).
 | END-02 | pawnless (G) | No pawns | B | ○ |
 | END-03 | only_kings (G) | Only the two kings | B | ○ |
 | END-04 | minor_endgame (G) | Only minors + pawns | B | ○ |
-| END-05 | rook_endgame (G) | Rooks present, no queens | B | ○ |
+| END-05 | rook_endgame (G) **H** | Rooks present, no queens | B | ○ |
 | END-06 | queen_endgame (G) | Queens present, reduced material | B | ○ |
-| END-07 | opposite_bishops_endgame **H** | One bishop each on different colours, no other pieces | B | ○ |
+| END-07 | opposite_bishops_endgame | One bishop each on different colours, no other pieces | B | ○ |
 | END-08 | passed_pawn_race (G) | Both sides have a passed pawn | B | ○ |
 | END-09 | king_activity | C king mobility + centrality | C | ○ |
 | END-10 | pawn_race_tempo (G) | Side to move's passed pawn is closer to promotion | B | ○ |
@@ -341,17 +341,38 @@ linear combinations of the above and add noise without new information.
 
 ### Held-out motifs (H)
 
-The ten `H` rows above were chosen across families:
+The ten `H` rows above are computed and stored but **excluded from the loss**.
+The set is split into five motifs with unambiguous definitions (controls) and
+five with deliberately subtle definitions (the real transfer test), and it
+covers every motif family so the probe measures a diverse signal:
 
-`KIN-30 back_rank_weak`, `PAW-06 backward_pawn_count`,
-`PAW-11 candidate_passed_count`, `PAW-13 pawn_chain_count`,
-`ACT-25 bishop_long_diagonal`, `LIN-21 skewers`, `LIN-22 xray_attacks`,
-`TAC-17 overloaded_defenders`, `SPA-13 compactness`,
-`END-07 opposite_bishops_endgame`.
+| Family | Clear held-out motif | Subtle held-out motif |
+|---|---|---|
+| Material | `MAT-06 bishop_pair` | |
+| King safety | | `KIN-30 back_rank_weak` |
+| Pawn structure | `PAW-07 passed_pawn_count` | `PAW-06 backward_pawn_count` |
+| Activity | | `ACT-25 bishop_long_diagonal` |
+| Lines | | `LIN-22 xray_attacks` |
+| Tactics | | `TAC-17 overloaded_defenders` |
+| Space | `SPA-02 centre_occupancy` | |
+| State | `STA-05 in_check` | |
+| Endgame | `END-05 rook_endgame` | |
 
-They are computed and stored but **excluded from the loss**. They are the
-generalisation test: does supervising the other ~340 channels teach the latent
-to encode these ten?
+- **Clear five** (`MAT-06`, `PAW-07`, `SPA-02`, `STA-05`, `END-05`): standard
+  definitions and base rates high enough for stable AUC. They are controls: if
+  the latent cannot recover them without supervision, the motif objective is
+  not shaping the representation.
+- **Subtle five** (`KIN-30`, `PAW-06`, `ACT-25`, `LIN-22`, `TAC-17`): each
+  needs a multi-step definition (luft and back-rank exposure, backward-pawn
+  geometry, enemy-ward diagonals, through-attacks, defender overload). They are
+  the motifs most likely to transfer only if the latent organises chess
+  structure rather than memorising supervised channels.
+- Pawn structure deliberately contributes two held-out motifs: the clear
+  `PAW-07` and the subtle `PAW-06` share a family but not a definition, giving
+  a within-family contrast.
+
+They are the generalisation test: does supervising the other channels teach the
+latent to encode these ten?
 
 ---
 
@@ -633,8 +654,10 @@ src/modeling/autoencoder/motif_readout.py  # P1/P2 readouts (if kept separate)
 - Same probe protocol, but only on the ten `H` motifs.
 - A positive result means the motif objective taught transferable chess
   structure, not just the specific labels.
-- Correlated held-out motifs (e.g. `pawn_chain_count`) are expected to transfer
-  easily; the less correlated ones (e.g. `skewers`) are the real test.
+- The five clear motifs are controls; the five subtle motifs are the transfer
+  test. The within-family pair (`PAW-07` passed pawns vs `PAW-06` backward
+  pawns) shows whether the latent captures the shared geometry or only the
+  supervised variant.
 
 ### 9.4 Downstream
 
@@ -731,7 +754,7 @@ reviewed before implementation.
 
 | Phase | Deliverable | Exit criterion |
 |---|---|---|
-| 0 | This plan; catalogue review | Motif list and 10 held-out motifs signed off |
+| 0 | This plan; catalogue review | Motif list and 10 held-out motifs (5 clear + 5 subtle, every family) signed off |
 | 1 | `MotifSchema` + reference extractor | Golden-board tests pass; schema hash stable |
 | 2 | Fast extractor + parity tests | Fast path matches reference on ≥1M random positions |
 | 3 | Gate G0 benchmark | On-the-fly or sidecar decision recorded with numbers |
@@ -774,6 +797,28 @@ Still open (to settle before Phase 2):
 - **Open file:** no pawn of either colour. **Semi-open for C:** no C pawn, at
   least one enemy pawn.
 - **Passed pawn:** no enemy pawn on its file or adjacent files ahead of it.
+- **Backward pawn:** a pawn on a half-open file with at least one friendly pawn
+  on an adjacent file that is more advanced, behind all such neighbours, not
+  defended by a friendly pawn, and whose advance square is attacked by an enemy
+  pawn. At least one adjacent friendly pawn is required; the condition is not
+  vacuously true for an isolated pawn.
+- **Back-rank weakness:** the king is on its own back rank, there is no luft
+  pawn (a friendly pawn on the king's wing advanced off the second rank, e.g.
+  `h3` for White), and an enemy rook or queen has a clear line to the king
+  along that back rank.
+- **Long diagonal:** a bishop on `a1–h8` or `h1–a8` whose forward ray toward the
+  enemy back rank contains no friendly piece. The first blocker, if any, may be
+  an enemy piece (the bishop attacks it).
+- **X-ray attack:** a slider attacks an enemy piece and, looking through that
+  piece, also attacks a second enemy piece on the same ray. A friendly
+  intermediate piece is a battery/defence, not an x-ray.
+- **Overloaded defender:** a friendly piece that defends at least two friendly
+  pieces which are each attacked by the enemy. Count the defending pieces, not
+  the defender–victim pairs.
+- **Centre squares:** `d4`, `e4`, `d5`, `e5` in absolute coordinates; relative
+  "central pawns" (`PAW-19`) are `d4`/`e4` from the owner's side.
+- **Rook endgame:** at least one rook on the board and no queens; other pieces
+  may be present.
 - **Isolated pawn:** no friendly pawn on either adjacent file.
 - **Doubled pawns:** per file, `max(0, count − 1)`, summed.
 - **Outpost:** a square on rel ranks 4–6 defended by a friendly pawn and not
