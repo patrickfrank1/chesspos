@@ -410,6 +410,105 @@ def plot_results(
     plt.close(fig)
 
 
+def write_summary_markdown(
+    path: Path,
+    summary_rows: list[dict[str, object]],
+    purity_rows: list[dict[str, object]],
+    rank_rows: list[dict[str, object]],
+    themes: list[str],
+) -> None:
+    ks = sorted({int(row["k"]) for row in summary_rows})
+    lines = [
+        "# Prototype nearest-neighbour evaluation",
+        "",
+        f"- themes: {len(themes)}",
+        f"- prototype sizes: {', '.join(str(k) for k in ks)}",
+        "",
+        "## Classification",
+        "",
+        "| k | mean PR-AUC | median PR-AUC | mean AUROC | top-1 match |",
+        "|---:|---:|---:|---:|---:|",
+    ]
+    for k in ks:
+        rows = [row for row in summary_rows if int(row["k"]) == k]
+        pr = np.asarray([float(row["pr_auc_mean"]) for row in rows])
+        auroc = np.asarray([float(row["auroc_mean"]) for row in rows])
+        ranks = [row for row in rank_rows if int(row["k"]) == k]
+        top1 = (
+            float(np.mean([float(row["top1_match"]) for row in ranks]))
+            if ranks
+            else 0.0
+        )
+        lines.append(
+            f"| {k} | {pr.mean():.4f} | {np.median(pr):.4f} | "
+            f"{auroc.mean():.4f} | {top1:.4f} |"
+        )
+
+    max_k = max(ks)
+    max_rows = sorted(
+        [row for row in summary_rows if int(row["k"]) == max_k],
+        key=lambda row: float(row["pr_auc_mean"]),
+        reverse=True,
+    )
+    lines.extend(
+        [
+            "",
+            f"## Strongest themes at k={max_k}",
+            "",
+            "| theme | PR-AUC | AUROC | prevalence | flat PR-AUC |",
+            "|---|---:|---:|---:|---:|",
+        ]
+    )
+    for row in max_rows[:10]:
+        lines.append(
+            f"| {row['theme']} | {float(row['pr_auc_mean']):.4f} | "
+            f"{float(row['auroc_mean']):.4f} | "
+            f"{float(row['prevalence']) * 100:.3f}% | "
+            f"{row.get('flat_pr_auc', '') or ''} |"
+        )
+    lines.extend(
+        [
+            "",
+            f"## Weakest themes at k={max_k}",
+            "",
+            "| theme | PR-AUC | AUROC | prevalence | flat PR-AUC |",
+            "|---|---:|---:|---:|---:|",
+        ]
+    )
+    for row in max_rows[-10:]:
+        lines.append(
+            f"| {row['theme']} | {float(row['pr_auc_mean']):.4f} | "
+            f"{float(row['auroc_mean']):.4f} | "
+            f"{float(row['prevalence']) * 100:.3f}% | "
+            f"{row.get('flat_pr_auc', '') or ''} |"
+        )
+
+    if purity_rows:
+        lines.extend(
+            [
+                "",
+                "## Neighbourhood purity",
+                "",
+                "| k | precision@10 | precision@50 | precision@100 |",
+                "|---:|---:|---:|---:|",
+            ]
+        )
+        for k in ks:
+            values = []
+            for n_neighbours in (10, 50, 100):
+                points = [
+                    float(row["precision_at_k"])
+                    for row in purity_rows
+                    if int(row["k"]) == k and int(row["n_neighbours"]) == n_neighbours
+                ]
+                values.append(float(np.mean(points)) if points else 0.0)
+            lines.append(
+                f"| {k} | {values[0]:.4f} | {values[1]:.4f} | {values[2]:.4f} |"
+            )
+
+    path.write_text("\n".join(lines) + "\n")
+
+
 def main() -> int:
     args = parse_args()
     embeddings_dir = Path(args.embeddings_dir)
@@ -518,10 +617,8 @@ def main() -> int:
                 )
 
     write_csv(output_dir / "summary.csv", classification)
-    write_csv(
-        output_dir / "summary_by_k.csv",
-        aggregate_across_seeds(classification),
-    )
+    summary_by_k = aggregate_across_seeds(classification)
+    write_csv(output_dir / "summary_by_k.csv", summary_by_k)
     write_csv(output_dir / "rank_metrics.csv", rank_rows)
     write_csv(output_dir / "neighbour_purity.csv", purity)
 
@@ -539,10 +636,12 @@ def main() -> int:
         )
     write_csv(output_dir / "stability.csv", stability_rows)
 
-    plot_results(
-        output_dir,
-        aggregate_across_seeds(classification),
+    plot_results(output_dir, summary_by_k, purity, themes)
+    write_summary_markdown(
+        output_dir / "summary.md",
+        summary_by_k,
         purity,
+        rank_rows,
         themes,
     )
     print(f"wrote prototype evaluation to {output_dir}", flush=True)

@@ -1,6 +1,6 @@
 # Prototype nearest-neighbour theme classifier from bottleneck embeddings
 
-- **Status:** planned — decisions locked; implementation next
+- **Status:** implementation complete; full-corpus extraction running (2026-12-05)
 - **Date:** 2026-12-05
 - **Depends on:** the 73-theme sweep and the 8:4 checkpoint in
   [theme_classifier_sweep_2026-12-01.md](theme_classifier_sweep_2026-12-01.md)
@@ -349,19 +349,24 @@ The full pool is therefore the confirmed choice.
 
 ## 12. Deliverables and code layout
 
-Library code (tested):
+Library code (implemented and tested):
 
 ```text
 src/evaluation/prototype_nn.py
   sample_theme_positives(...)
   build_prototype(...)
   score_prototypes(...)
-  neighbour_purity(...)
+  top_k_neighbours(...)
+  neighbour_stats(...)
+  jaccard_similarity(...)
   bootstrap_ci(...)
   prototype_stability(...)
+  prototype_rank_metrics(...)
 ```
 
-Scripts (thin CLIs):
+Tests: `test/unit/test_prototype_nn.py` (33 tests, all passing).
+
+Scripts (implemented):
 
 ```text
 scripts/analysis/extract_critical_embeddings.py
@@ -370,6 +375,16 @@ scripts/analysis/evaluate_prototype_nn.py
 scripts/analysis/cluster_and_overlay.py
 scripts/run_prototype_nn.sh
 ```
+
+Run the whole experiment with:
+
+```bash
+PYTHONPATH=. bash scripts/run_prototype_nn.sh
+```
+
+or run the four stages separately; the launcher exposes `CHECKPOINT`, `ROOT`,
+`KS`, `SEEDS`, `BATCH_SIZE`, `NEIGHBOUR_KS`, `CLUSTER_KS` and `PLOT_SAMPLE` as
+environment overrides.
 
 Artifacts:
 
