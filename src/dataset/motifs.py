@@ -1917,6 +1917,9 @@ class _MotifComputer:
             ]
             if len(targets) >= 2:
                 double_attacks += 1
+        for target in self.pieces(enemy):
+            if len(self.attackers_of(target, colour)) >= 2:
+                double_attacks += 1
         discovered = 0
         for square in self.pieces(colour):
             piece = self.piece(square)

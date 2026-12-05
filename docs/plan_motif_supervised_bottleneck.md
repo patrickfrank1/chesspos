@@ -1,6 +1,6 @@
 # Plan: motif-supervised bottleneck autoencoder
 
-- **Status:** Draft for review — catalogue needs sign-off before implementation
+- **Status:** Phase 1 implemented — `MotifSchema` + reference extractor, tests green
 - **Date:** 2026-12-05
 - **Branch:** `feature/motif-supervised-bottleneck`
 - **Scope:** Add deterministic per-position chess-motif prediction as a second
@@ -824,6 +824,10 @@ Still open (to settle before Phase 2):
   "central pawns" (`PAW-19`) are `d4`/`e4` from the owner's side.
 - **Rook endgame:** at least one rook on the board and no queens; other pieces
   may be present.
+- **Phase:** non-king piece count; `>=24` opening, `>=14` middlegame, otherwise
+  endgame.
+- **Categorical/ordinal channels:** one class-id channel per colour; the
+  schema's cardinality is the number of classes used by the CE loss.
 - **Isolated pawn:** no friendly pawn on either adjacent file.
 - **Doubled pawns:** per file, `max(0, count − 1)`, summed.
 - **Outpost:** a square on rel ranks 4–6 defended by a friendly pawn and not
