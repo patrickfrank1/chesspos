@@ -6,12 +6,14 @@ before the implementation and intentionally fail until
 ``src/dataset/motifs.py`` exists.
 """
 
+import random
+
 import chess
 import numpy as np
 import pytest
 
 from bdd import given, then, when
-from src.dataset.token_stream import EP_BASE, ep_square_token
+from src.dataset.token_stream import EP_BASE, TokenStreamEncoder, ep_square_token
 from src.dataset.motifs import (
     ENDGAME_KQK,
     ENDGAME_MINOR,
@@ -26,6 +28,7 @@ from src.dataset.motifs import (
     MotifSchema,
     MotifScope,
     extract_features,
+    extract_features_from_segment,
 )
 
 START_FEN = chess.STARTING_FEN
@@ -851,6 +854,61 @@ class TestHeldOutMotifs:
         with then("only the queenless rook position is flagged"):
             assert rook_value == 1
             assert opening_value == 0
+        return
+
+
+class TestSegmentPath:
+    def test_segment_path_matches_board_path_on_golden_boards(self, schema):
+        with given("the golden boards"):
+            encoder = TokenStreamEncoder()
+            boards = [
+                board(START_FEN),
+                board(CASTLED_FEN),
+                board(PAWN_FEN),
+                board(KQK_FEN),
+                board(MATE_FEN),
+                board(EN_PASSANT_FEN),
+                board(PIN_FEN),
+                board(FORK_FEN),
+            ]
+
+        with when("each board is extracted from its segment and from the board"):
+            for item in boards:
+                segment = encoder.encode(item)
+                from_segment = extract_features_from_segment(segment, schema)
+                from_board = extract_features(item, schema)
+
+                with then("the two paths agree exactly"):
+                    np.testing.assert_array_equal(from_segment, from_board)
+        return
+
+    def test_segment_path_matches_board_path_on_random_games(self, schema):
+        with given("random legal positions from several games"):
+            encoder = TokenStreamEncoder()
+            rng = random.Random(20261205)
+            positions = []
+            for _ in range(10):
+                item = chess.Board()
+                for _ in range(60):
+                    moves = list(item.legal_moves)
+                    if not moves:
+                        break
+                    item.push(rng.choice(moves))
+                    positions.append(item.copy())
+
+        with when("each segment and board pair is extracted"):
+            checked = 0
+            for item in positions:
+                segment = encoder.encode(item)
+                from_segment = extract_features_from_segment(segment, schema)
+                from_board = extract_features(item, schema)
+
+                with then("the two paths agree exactly"):
+                    np.testing.assert_array_equal(from_segment, from_board)
+                    checked += 1
+
+        with then("a non-trivial number of positions was covered"):
+            assert checked > 100
         return
 
 

@@ -15,13 +15,20 @@ import hashlib
 import json
 from dataclasses import dataclass
 from enum import Enum
+from functools import cached_property
 from itertools import combinations
 from typing import Any
 
 import chess
 import numpy as np
 
-from src.dataset.token_stream import CASTLE_BASE, EP_BASE, castle_token, ep_token
+from src.dataset.token_stream import (
+    CASTLE_BASE,
+    EP_BASE,
+    TokenStreamEncoder,
+    castle_token,
+    ep_token,
+)
 
 # ---------------------------------------------------------------------------
 # Encoding constants shared with the tests, heads and downstream probes.
@@ -471,12 +478,12 @@ class MotifSchema:
         """Return the frozen v1 schema."""
         return cls(version=1, motifs=MOTIFS)
 
-    @property
+    @cached_property
     def motifs_by_id(self) -> dict[str, MotifSpec]:
         """Map motif id to its catalogue row."""
         return {motif.id: motif for motif in self.motifs}
 
-    @property
+    @cached_property
     def channels(self) -> tuple[MotifChannel, ...]:
         """All flat channels in deterministic order."""
         channels: list[MotifChannel] = []
@@ -515,17 +522,17 @@ class MotifSchema:
                     )
         return tuple(channels)
 
-    @property
+    @cached_property
     def n_features(self) -> int:
         """Total number of flat channels."""
         return sum(motif.channels for motif in self.motifs)
 
-    @property
+    @cached_property
     def feature_names(self) -> tuple[str, ...]:
         """Human-readable names aligned with the feature vector."""
         return tuple(channel.name for channel in self.channels)
 
-    @property
+    @cached_property
     def held_out_ids(self) -> frozenset[str]:
         """Motif ids reserved for the generalisation probe."""
         return frozenset(motif.id for motif in self.motifs if motif.held_out)
@@ -660,6 +667,8 @@ class _MotifComputer:
         self._pseudo_cache: dict[int, frozenset[int]] = {}
         self._pseudo_type_cache: dict[bool, dict[int, int]] = {}
         self._attacked_cache: dict[bool, frozenset[int]] = {}
+        self._pawn_attacks_cache: dict[bool, frozenset[int]] = {}
+        self._attackers_cache: dict[bool, dict[int, tuple[int, ...]]] = {}
         self._material_cache: dict[bool, int] = {}
         return
 
@@ -722,7 +731,11 @@ class _MotifComputer:
                 occupant = self.board.piece_at(target)
                 if occupant is not None and occupant.color != colour:
                     moves.add(target)
-                elif occupant is None and target == self.board.ep_square:
+                elif (
+                    occupant is None
+                    and target == self.board.ep_square
+                    and self.board.has_legal_en_passant()
+                ):
                     moves.add(target)
         else:
             own = set(chess.SquareSet(self.board.occupied_co[colour]))
@@ -753,12 +766,27 @@ class _MotifComputer:
             squares -= set(chess.SquareSet(self.board.occupied_co[colour]))
         return squares
 
+    def attackers_by_square(self, colour: bool) -> dict[int, tuple[int, ...]]:
+        if colour not in self._attackers_cache:
+            attackers: dict[int, list[int]] = {square: [] for square in chess.SQUARES}
+            for attacker in self._pieces[colour]:
+                for target in self.board.attacks(attacker):
+                    attackers[target].append(attacker)
+            self._attackers_cache[colour] = {
+                square: tuple(squares) for square, squares in attackers.items()
+            }
+        return self._attackers_cache[colour]
+
     def attackers_of(self, square: int, colour: bool) -> tuple[int, ...]:
-        return tuple(
-            attacker
-            for attacker in self._pieces[colour]
-            if square in self.board.attacks(attacker)
-        )
+        return self.attackers_by_square(colour)[square]
+
+    def pawn_attacks(self, colour: bool) -> frozenset[int]:
+        if colour not in self._pawn_attacks_cache:
+            squares = set()
+            for pawn in self.pawns(colour):
+                squares.update(self.board.attacks(pawn))
+            self._pawn_attacks_cache[colour] = frozenset(squares)
+        return self._pawn_attacks_cache[colour]
 
     def ray(self, square: int, df: int, dr: int) -> list[tuple[int, chess.Piece]]:
         pieces: list[tuple[int, chess.Piece]] = []
@@ -784,10 +812,10 @@ class _MotifComputer:
         return chess.square(chess.square_file(square), rank)
 
     def is_pawn_defended(self, square: int, colour: bool) -> bool:
-        return any(square in self.board.attacks(pawn) for pawn in self.pawns(colour))
+        return square in self.pawn_attacks(colour)
 
     def is_attacked_by_pawn(self, square: int, colour: bool) -> bool:
-        return any(square in self.board.attacks(pawn) for pawn in self.pawns(colour))
+        return square in self.pawn_attacks(colour)
 
     def is_passed(self, square: int, colour: bool) -> bool:
         file = chess.square_file(square)
@@ -1719,17 +1747,16 @@ class _MotifComputer:
             if self.is_outpost_square(square, colour)
             and self.board.piece_at(square) is None
         )
-        attacker_counts = {square: 0 for square in chess.SQUARES}
-        for square in self.pieces(colour):
-            for target in self.board.attacks(square):
-                attacker_counts[target] += 1
+        attacker_counts = {
+            square: len(attackers)
+            for square, attackers in self.attackers_by_square(colour).items()
+        }
         max_attackers = max(attacker_counts.values(), default=0)
-        defender_counts = [
-            len(self.attackers_of(square, colour)) for square in self.pieces(colour)
-        ]
+        defender_counts = [attacker_counts[square] for square in self.pieces(colour)]
         max_defenders = max(defender_counts, default=0)
+        enemy_attackers = self.attackers_by_square(enemy)
         max_net = max(
-            attacker_counts[square] - len(self.attackers_of(square, enemy))
+            attacker_counts[square] - len(enemy_attackers[square])
             for square in chess.SQUARES
         )
         two_plus = sum(1 for count in attacker_counts.values() if count >= 2)
@@ -2248,7 +2275,11 @@ class _MotifComputer:
             "STA-06": int(self.board.is_checkmate()),
             "STA-07": int(self.board.is_stalemate()),
             "STA-08": int(self.board.is_insufficient_material()),
-            "STA-09": int(self.board.is_game_over()),
+            "STA-09": int(
+                self.board.is_checkmate()
+                or self.board.is_stalemate()
+                or self.board.is_insufficient_material()
+            ),
             "END-01": self.endgame_type(),
             "END-02": int(pawns_count == 0),
             "END-03": int(total == 0),
@@ -2294,3 +2325,14 @@ def extract_features(
         raw = source[channel.motif_id]
         values[index] = float(np.asarray(raw).reshape(-1)[channel.component])
     return values
+
+
+_TOKEN_ENCODER = TokenStreamEncoder()
+
+
+def extract_features_from_segment(
+    segment: np.ndarray, schema: MotifSchema | None = None
+) -> np.ndarray:
+    """Compute the motif vector from one 67-token board segment."""
+    board = _TOKEN_ENCODER.decode(np.asarray(segment, dtype=np.int16))
+    return extract_features(board, schema)

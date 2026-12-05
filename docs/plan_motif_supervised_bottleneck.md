@@ -585,39 +585,45 @@ with `num_workers = 8`. A python-chess-based extractor is likely slower than
 that; the optimised token-based extractor may or may not reach it. Measure, do
 not guess.
 
-#### Measured reference baseline (Phase 1)
+#### Measured extraction baseline (Phase 1 + Phase 2)
 
 - Shard: `test/…/lichess_db_standard_rated_2021-01/batch_0000.parquet`
   (33,060 games, 2,519,620 positions).
-- Sample: 10,000 positions, uniformly sampled with seed `20261205`; boards
-  decoded first so the timing covers only `extract_features`.
-- Single-thread Python 3.11, one background pytest process active; the gap
-  below is far outside contention noise.
+- Sample: 10,000 positions, uniformly sampled with seed `20261205`.
+  The reference timing starts from decoded boards; the segment timing starts
+  from the 67-token segment and includes decode.
+- Single-thread Python 3.11, no competing benchmark.
+- Parity: segment path vs reference, **0 mismatches / 10,000 positions**.
 
-| Metric | Reference path |
-|---|---|
-| mean | 7.08 ms/position |
-| median | 7.48 ms/position |
-| p95 | 9.96 ms/position |
-| p99 | 10.77 ms/position |
-| max | 24.02 ms/position |
-| throughput | 141 positions/s |
-| pure computation (no flatten) | 5.99 ms mean / 6.47 ms median |
-| schema + flatten overhead | ~1.14 ms mean (~16%) |
+| Metric | Reference (`extract_features(board)`) | Segment (`extract_features_from_segment`) |
+|---|---|---|
+| mean | 4.61 ms/position | **3.52 ms/position** |
+| median | 4.19 ms/position | 3.71 ms/position |
+| p95 | 9.37 ms/position | 4.91 ms/position |
+| p99 | 10.81 ms/position | 6.73 ms/position |
+| throughput | 217 positions/s | 284 positions/s |
+| decode only | — | 0.034 ms/position |
+
+The first reference measurement was 7.08 ms; attack/pawn caches and schema
+caching brought the optimised reference to 4.61 ms. The segment path is
+**1.31× faster** than that optimised reference.
 
 Projection at 4,560 positions/step:
 
-| Mode | Time/step | Share of 0.6 s step |
+| Mode | Reference | Segment |
 |---|---|---|
-| single-thread | 32.3–34.1 s | ~5,400–5,700% |
-| 8 workers | 4.04–4.26 s | ~670–710% |
+| single-thread | 21.0 s/step | 16.1 s/step |
+| 8 workers | 2.63 s/step | 2.01 s/step |
+| share of 0.6 s step (8 workers) | 438% | 335% |
 
-**Gate G0 outcome for the reference path: fail.** The 15% budget is
-0.09 s/step, i.e. ~0.158 ms/position at 8 workers. The reference path is
-~45× over that target, and even its pure computation is ~38× over. Optimising
-the schema/flatten overhead cannot close the gap; the token-based fast path
-must be roughly 45× faster than the reference. Until it is measured, the
-precomputed sidecar is the expected default.
+**Gate G0 outcome: fail for the segment path.** The 15% budget is
+0.09 s/step, i.e. ~0.158 ms/position at 8 workers. The segment path is
+**~22× over** that target (the reference is ~29× over). Decode is only
+0.034 ms, so token parsing is not the bottleneck: the cost is spread across
+line motifs, pawn structure, tactics, activity, pins, and legal-move
+generation. A full bitboard rewrite would need a ~22× improvement to qualify
+and is not a realistic on-the-fly path. **Recommended default: precompute the
+sidecar.**
 
 ### Precomputed sidecar (fallback)
 
@@ -637,12 +643,19 @@ precomputed sidecar is the expected default.
 
 - Reference path: `extract_features(board: chess.Board) -> np.ndarray`, built on
   python-chess primitives and easy to audit.
-- Fast path: `extract_features_from_segment(segment) -> np.ndarray`, operating
-  on the 64 square tokens with precomputed attack tables. Legality-dependent
-  features (legal moves, mate, stalemate, en passant, promotions) may use a
-  `chess.Board` internally.
-- The fast path is validated against the reference path on millions of random
-  legal positions; any mismatch fails the build.
+- Segment path: `extract_features_from_segment(segment) -> np.ndarray` decodes
+  the 67-token segment and uses the same core with precomputed attack/pawn
+  tables and cached schema channels. Legality-dependent features (legal moves,
+  mate, stalemate, en passant, promotions) use a `chess.Board` internally.
+- Both paths use **legal-only en passant**, matching the token stream
+  (`EP_NONE` when no legal capture exists), and `game_over` is reconstructible
+  from the tokens (checkmate / stalemate / insufficient material only).
+- Parity: 0 mismatches on 10,000 test-shard positions and 3,197 fuzzed
+  positions. The original ≥1M-position parity gate is deferred unless
+  on-the-fly extraction is revisited; the current plan recommends the sidecar.
+- A fully table-driven bitboard core (no `chess.Board` for non-legality
+  features) is not implemented. The measured gap is ~22×, so it is only worth
+  doing if the sidecar is ruled out for another reason.
 
 ---
 
