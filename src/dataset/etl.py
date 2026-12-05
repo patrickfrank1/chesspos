@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, cast
 
 import chess
 import chess.pgn
@@ -184,7 +184,10 @@ class ChessPositionDataset:
 
             produced = 0
             batch_num = 0
-            stream = encoded.iter_batches(batch_size=batch_size, batch_format="pyarrow")
+            stream = cast(
+                Iterator[pa.Table],
+                encoded.iter_batches(batch_size=batch_size, batch_format="pyarrow"),
+            )
             for chunk in self._iter_deduped_chunks(stream, batch_size):
                 batch_num += 1
                 if batch_num < start_batch:

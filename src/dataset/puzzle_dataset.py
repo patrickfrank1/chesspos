@@ -10,6 +10,7 @@ import chess
 import pyarrow as pa
 import ray
 import ray.data
+from ray.data import SaveMode
 
 from src.dataset.token_stream import TokenStreamEncoder, pack_stream
 
@@ -129,7 +130,7 @@ class PuzzleDataset:
             dataset.write_parquet(
                 output_dir,
                 min_rows_per_file=self.config.shard_size,
-                mode="overwrite",
+                mode=SaveMode.OVERWRITE,
             )
         finally:
             ray.shutdown()

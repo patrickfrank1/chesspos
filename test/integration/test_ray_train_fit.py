@@ -1,6 +1,5 @@
 import random
 from pathlib import Path
-from typing import cast
 
 import chess
 import pyarrow as pa
@@ -8,7 +7,6 @@ import pyarrow.parquet as pq
 import pytest
 import ray
 from ray._private import ray_constants
-from ray.train import Result
 
 from bdd import given, then, when
 from src.dataset.token_stream import TokenStreamEncoder, pack_stream
@@ -84,10 +82,7 @@ class TestRayTrainFit:
             )
             try:
                 trainer = build_trainer(config)
-                # ``TorchTrainer.fit`` is typed as returning ``None`` by
-                # ray.train's public annotations even though it returns a
-                # ``Result``; cast to recover the real runtime type.
-                result = cast(Result, trainer.fit())
+                result = trainer.fit()
             finally:
                 ray.shutdown()
 
