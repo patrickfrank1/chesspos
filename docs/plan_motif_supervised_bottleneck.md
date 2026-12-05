@@ -580,9 +580,44 @@ Board motifs are deterministic functions of the 67-token segment. Two paths:
   **≤ 15%** of the measured GPU step time. Otherwise precompute.
 
 Expected step time from the existing run is ~0.6 s (816k padded slots/s at
-491k slots/step), so the on-the-fly budget is roughly **≤ 0.15 ms/position**.
-A python-chess-based extractor is likely slower than that; the optimised
-token-based extractor may or may not reach it. Measure, do not guess.
+491k slots/step), so the on-the-fly budget is roughly **≤ 0.15 ms/position**
+with `num_workers = 8`. A python-chess-based extractor is likely slower than
+that; the optimised token-based extractor may or may not reach it. Measure, do
+not guess.
+
+#### Measured reference baseline (Phase 1)
+
+- Shard: `test/…/lichess_db_standard_rated_2021-01/batch_0000.parquet`
+  (33,060 games, 2,519,620 positions).
+- Sample: 10,000 positions, uniformly sampled with seed `20261205`; boards
+  decoded first so the timing covers only `extract_features`.
+- Single-thread Python 3.11, one background pytest process active; the gap
+  below is far outside contention noise.
+
+| Metric | Reference path |
+|---|---|
+| mean | 7.08 ms/position |
+| median | 7.48 ms/position |
+| p95 | 9.96 ms/position |
+| p99 | 10.77 ms/position |
+| max | 24.02 ms/position |
+| throughput | 141 positions/s |
+| pure computation (no flatten) | 5.99 ms mean / 6.47 ms median |
+| schema + flatten overhead | ~1.14 ms mean (~16%) |
+
+Projection at 4,560 positions/step:
+
+| Mode | Time/step | Share of 0.6 s step |
+|---|---|---|
+| single-thread | 32.3–34.1 s | ~5,400–5,700% |
+| 8 workers | 4.04–4.26 s | ~670–710% |
+
+**Gate G0 outcome for the reference path: fail.** The 15% budget is
+0.09 s/step, i.e. ~0.158 ms/position at 8 workers. The reference path is
+~45× over that target, and even its pure computation is ~38× over. Optimising
+the schema/flatten overhead cannot close the gap; the token-based fast path
+must be roughly 45× faster than the reference. Until it is measured, the
+precomputed sidecar is the expected default.
 
 ### Precomputed sidecar (fallback)
 
