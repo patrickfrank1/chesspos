@@ -24,6 +24,7 @@ from src.evaluation.retrieval import effective_rank
 from src.modeling.factory import ModelConfig
 from src.modeling.interfaces import TrainableModel
 from src.modeling.masking import IGNORE_INDEX
+from src.training.window_dataset import move_batch_to_device
 
 
 def use_fused_adamw(device: torch.device) -> bool:
@@ -304,7 +305,7 @@ def evaluate(
     for i, batch in enumerate(loader):
         if i >= max_batches:
             break
-        batch = {k: v.to(device) for k, v in batch.items()}
+        batch = move_batch_to_device(batch, device)
         with torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=bf16
         ):
@@ -391,7 +392,7 @@ def reconstruction_breakdown(
     for index, batch in enumerate(loader):
         if index >= max_batches:
             break
-        batch = {key: value.to(device) for key, value in batch.items()}
+        batch = move_batch_to_device(batch, device)
         with torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=bf16
         ):
@@ -484,7 +485,7 @@ def latent_swap_delta(
     for index, batch in enumerate(loader):
         if index >= max_batches:
             break
-        batch = {key: value.to(device) for key, value in batch.items()}
+        batch = move_batch_to_device(batch, device)
         with torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=bf16
         ):
@@ -562,7 +563,7 @@ def token_effective_rank(
     for i, batch in enumerate(loader):
         if i >= max_batches:
             break
-        batch = {key: value.to(device) for key, value in batch.items()}
+        batch = move_batch_to_device(batch, device)
         with torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=bf16
         ):
