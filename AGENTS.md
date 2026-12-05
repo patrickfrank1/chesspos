@@ -13,7 +13,7 @@ downstream tasks (semantic search, evaluation, pattern classification).
 
 ### Language & tooling
 - **Python ≥ 3.11.8**, managed with **`uv`** (`uv.lock` is the source of truth).
-- **Ruff** for lint and formatting; **pytest** for tests.
+- **Ruff** for lint and formatting; **ty** for type checking; **pytest** for tests.
 - **YAML** config files for the dataset generator
   (`src/run/generate_hf_dataset.py --config …`).
 
@@ -121,11 +121,12 @@ entity-relationship diagram and runtime flow. Summary:
 5. **Verify locally** before pushing:
    - `uv sync --extra cpu` (torch is an extra, not a base dependency)
    - `uv run ruff format && uv run ruff check`
+   - `uv run ty check`
    - `uv run pytest`
    - If you add a new library, confirm it resolves in `uv.lock`.
-6. **Open a PR** into `main`. A CI pipeline lints (ruff format + check) and
-   runs pytest on every PR into `main` and on every push to `main`; PRs are
-   expected to be green before merge.
+6. **Open a PR** into `main`. A CI pipeline lints (ruff format + check),
+   type checks (ty) and runs pytest on every PR into `main` and on every push
+   to `main`; PRs are expected to be green before merge.
 7. **Squash-merge** completed features into `main`.
 
 ## Using Context7 for Dependency Documentation

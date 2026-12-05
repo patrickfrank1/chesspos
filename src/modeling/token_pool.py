@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 from torch import nn
@@ -82,7 +83,7 @@ class TokenPool(nn.Module):
             sums.scatter_add_(1, expanded, hidden * valid.unsqueeze(-1))
             pooled = sums / counts.clamp_min(1.0).unsqueeze(-1)
         else:
-            query = self.query.to(hidden.dtype)
+            query = cast(torch.nn.Parameter, self.query).to(hidden.dtype)
             # The softmax normalisation runs in fp32 so that the segment max
             # and the exponentials stay stable even when the trunk returns
             # bf16 (autocast) or fp32 (promoted layer norm) tensors.

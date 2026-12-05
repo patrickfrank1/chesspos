@@ -38,6 +38,9 @@ jobs:
       - name: Ruff lint
         run: uv run ruff check .
 
+      - name: Ty type check
+        run: uv run ty check
+
       - name: Pytest (unit)
         run: uv run pytest -m "not integration" -ra -n auto --dist loadgroup
 

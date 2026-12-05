@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 from bdd import given, then, when
@@ -25,6 +27,13 @@ def make_batch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
     padding_mask = tokens.ne(PAD)
     hidden = torch.randn(2, 9, 4)
     return hidden, tokens, segment_ids, padding_mask
+
+
+def query_parameter(pool: TokenPool) -> torch.nn.Parameter:
+    """Return the attention query, asserting the pool runs in attention mode."""
+    query = pool.query
+    assert query is not None
+    return query
 
 
 class TestMeanPooling:
@@ -93,7 +102,7 @@ class TestAttentionPooling:
             hidden, tokens, segment_ids, padding_mask = make_batch()
             pool = TokenPool(TokenPoolConfig(d_model=4, mode="attention"))
             with torch.no_grad():
-                pool.query.normal_()
+                query_parameter(pool).normal_()
 
         with when("a padded position and a separator are changed"):
             perturbed_hidden = hidden.clone()
@@ -116,7 +125,7 @@ class TestAttentionPooling:
             padding_mask = torch.ones(1, 3, dtype=torch.bool)
             pool = TokenPool(TokenPoolConfig(d_model=2, mode="attention"))
             with torch.no_grad():
-                pool.query.copy_(torch.tensor([1.0, 0.0]))
+                query_parameter(pool).copy_(torch.tensor([1.0, 0.0]))
 
         with when("the segment is pooled"):
             embeddings, _ = pool(hidden, tokens, segment_ids, padding_mask)
@@ -136,15 +145,16 @@ class TestAttentionPooling:
             embeddings.sum().backward()
 
         with then("the query has a gradient"):
-            assert pool.query.grad is not None
-            assert pool.query.grad.abs().sum() > 0
+            query = query_parameter(pool)
+            assert query.grad is not None
+            assert query.grad.abs().sum() > 0
         return
 
 
 class TestConfig:
     def test_rejects_unknown_modes_and_filters(self):
         with given("invalid configurations"):
-            cases = [
+            cases: list[dict[str, Any]] = [
                 dict(d_model=4, mode="max"),
                 dict(d_model=4, token_filter="state"),
                 dict(d_model=0),

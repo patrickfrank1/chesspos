@@ -23,7 +23,7 @@ import threading
 import time
 import urllib.request
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -754,7 +754,7 @@ class ArchivePipeline:
         return
 
     @contextmanager
-    def _open_pgn_stream(self, item: WorkItem) -> Iterator[BinaryIO]:
+    def _open_pgn_stream(self, item: WorkItem) -> Generator[BinaryIO, None, None]:
         """Yield a decompressed PGN byte stream for the work item.
 
         A prefetched local copy (``item.path`` set by ``_process``) is read
@@ -763,11 +763,15 @@ class ArchivePipeline:
         while the stream is consumed.
         """
         if item.provider == "lichess" and not item.path:
+            if item.url is None:
+                raise ValueError(f"work item {item.archive_id} has no archive URL")
             raw: BinaryIO = urllib.request.urlopen(item.url)
-            name = item.url or ""
+            name = item.url
         else:
+            if item.path is None:
+                raise ValueError(f"work item {item.archive_id} has no local path")
             raw = open(item.path, "rb")  # noqa: SIM115 - closed in finally
-            name = item.path or ""
+            name = item.path
         try:
             if name.endswith(".zst"):
                 yield zstandard.ZstdDecompressor().stream_reader(raw)

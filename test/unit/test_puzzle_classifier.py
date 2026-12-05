@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import cast
+
 import chess
 import numpy as np
 import pytest
@@ -22,7 +24,11 @@ from src.modeling.puzzle_classifier import (
     PoolingClassifier,
     PoolingClassifierConfig,
 )
-from src.modeling.transformer import MaskedStreamTransformer, TransformerConfig
+from src.modeling.transformer import (
+    MaskedStreamTransformer,
+    TransformerBlock,
+    TransformerConfig,
+)
 
 
 def tiny_encoder(
@@ -279,8 +285,9 @@ class TestFineTuning:
         with then("the first block and embeddings receive gradients"):
             assert all(p.requires_grad for p in model.encoder.parameters())
             assert model.encoder.training is True
-            assert encoder.blocks[0].qkv.weight.grad is not None
-            assert encoder.blocks[0].qkv.weight.grad.abs().sum() > 0
+            block = cast(TransformerBlock, encoder.blocks[0])
+            assert block.qkv.weight.grad is not None
+            assert block.qkv.weight.grad.abs().sum() > 0
         return
 
     def test_eval_mode_restores_the_frozen_behaviour_of_the_encoder(self):
@@ -338,6 +345,7 @@ class TestTwoLayerHead:
         with then(
             "the projection feeds d_model in and the classifier reads hidden_dim"
         ):
+            assert head.projection is not None
             assert head.projection.in_features == 4
             assert head.projection.out_features == 3
             assert head.classifier.in_features == 3
@@ -355,6 +363,7 @@ class TestTwoLayerHead:
             logits = head(embeddings, mask)
 
         with then("the output is classifier(gelu(projection(mean)))"):
+            assert head.projection is not None
             pooled = embeddings.mean(dim=1)
             hidden = torch_functional.gelu(head.projection(pooled))
             expected = head.classifier(hidden).squeeze(-1)
@@ -417,6 +426,7 @@ class TestTwoLayerHead:
             logits.sum().backward()
 
         with then("both head layers have gradients"):
+            assert model.head.projection is not None
             assert model.head.projection.weight.grad is not None
             assert model.head.classifier.weight.grad is not None
         return
@@ -486,6 +496,7 @@ class TestAttentionPooling:
             query = head.query
 
         with then("it is a trainable d_model vector initialized to uniform attention"):
+            assert query is not None
             assert query.shape == (8,)
             assert query.requires_grad is True
             assert torch.count_nonzero(query).item() == 0
@@ -506,7 +517,9 @@ class TestAttentionPooling:
             logits.sum().backward()
 
         with then("the query and head parameters have gradients"):
+            assert model.head.query is not None
             assert model.head.query.grad is not None
+            assert model.head.projection is not None
             assert model.head.projection.weight.grad is not None
             assert model.head.classifier.weight.grad is not None
         return
@@ -581,7 +594,9 @@ class TestAutoencoderBottleneck:
             head = PoolingClassifier(
                 PoolingClassifierConfig(d_model=embedding_dim(encoder, "native"))
             )
-            model = FrozenEncoderClassifier(encoder, head, feature="native")
+            model = FrozenEncoderClassifier(
+                cast(MaskedStreamTransformer, encoder), head, feature="native"
+            )
             tokens, segment_ids, padding_mask = batch_from_boards()
 
         with when("the frozen classifier runs a training step"):
@@ -643,7 +658,11 @@ class TestPerPositionRecipe:
             head = PoolingClassifier(
                 PoolingClassifierConfig(d_model=embedding_dim(encoder, "native"))
             )
-            model = FrozenEncoderClassifier(encoder, head, feature="native_positions")
+            model = FrozenEncoderClassifier(
+                cast(MaskedStreamTransformer, encoder),
+                head,
+                feature="native_positions",
+            )
             tokens, segment_ids, padding_mask = batch_from_boards()
 
         with when("the classifier runs a training step"):
@@ -666,7 +685,7 @@ class TestAutoencoderFineTuning:
                 PoolingClassifierConfig(d_model=embedding_dim(encoder, "native"))
             )
             model = FrozenEncoderClassifier(
-                encoder,
+                cast(MaskedStreamTransformer, encoder),
                 head,
                 feature="native_positions",
                 unfreeze_all=True,
@@ -700,10 +719,10 @@ class TestPerPositionMixedLengths:
             short, _ = pack_segments([first])
             long, _ = pack_segments([first, second])
             width = len(long)
-            tokens = np.full((2, width), PAD, dtype=np.int64)
-            tokens[0, : len(short)] = short
-            tokens[1, : len(long)] = long
-            tokens = torch.from_numpy(tokens)
+            tokens_np = np.full((2, width), PAD, dtype=np.int64)
+            tokens_np[0, : len(short)] = short
+            tokens_np[1, : len(long)] = long
+            tokens = torch.from_numpy(tokens_np)
             segment_ids = torch.cumsum(tokens == SEP, dim=1)
             padding = tokens != PAD
 

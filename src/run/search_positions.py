@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Sequence
 
 import chess
+import chess.pgn
 
 from src.dataset.token_stream import TokenStreamEncoder
 from src.search.codec import decode_board

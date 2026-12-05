@@ -171,9 +171,9 @@ class TestToTable:
     def test_schema_has_typed_columns_and_all_theme_columns(self):
         with given("one parsed puzzle and a three-theme vocabulary"):
             record = PuzzleDataset.parse_puzzle(dict(START_ROW), THEMES)
-            assert record is not None
 
         with when("the record is converted to an Arrow table"):
+            assert record is not None
             table = PuzzleDataset.to_table([record], THEMES)
 
         with then("the schema uses compact types and named theme columns"):

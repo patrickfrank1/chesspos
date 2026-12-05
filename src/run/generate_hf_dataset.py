@@ -288,7 +288,7 @@ def main() -> int:
             archive_urls=archive_urls,
             chunk_target_mb=chunk_target_mb,
         )
-        pipeline = ArchivePipeline(
+        archive_pipeline = ArchivePipeline(
             dataset_config=dataset_config,
             preprocessing_config=preprocessing_config,
             source_config=source_config,
@@ -315,7 +315,7 @@ def main() -> int:
             if output_dir:
                 print(f"Writing parquet shards to: {output_dir}")
 
-        result = pipeline.run(dry_run=dry_run, output_dir=output_dir)
+        result = archive_pipeline.run(dry_run=dry_run, output_dir=output_dir)
         for archive_id in result.processed:
             print(f"Processed archive: {archive_id}")
         for archive_id in result.skipped:
@@ -370,6 +370,8 @@ def main() -> int:
 
     if create_card and not dry_run:
         card = dataset.create_dataset_card()
+        if dataset.hf_client is None:
+            raise RuntimeError("HuggingFace client is not initialised")
         dataset.hf_client.push_dataset_card(card)
         print("Dataset card pushed to HuggingFace Hub")
 

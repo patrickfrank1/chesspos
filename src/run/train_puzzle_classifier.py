@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
@@ -21,6 +22,7 @@ from src.dataset.puzzle_variants import (
 )
 from src.modeling.factory import build_model, model_config_from_dict
 from src.modeling.frozen import embedding_dim
+from src.modeling.transformer import MaskedStreamTransformer
 from src.modeling.puzzle_classifier import (
     FrozenEncoderClassifier,
     PoolingClassifier,
@@ -112,7 +114,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_frozen_encoder(path: str, device: torch.device) -> nn.Module:
+def load_frozen_encoder(path: str, device: torch.device) -> MaskedStreamTransformer:
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     config = model_config_from_dict(checkpoint["model_config"])
     encoder = build_model(config)
@@ -120,7 +122,7 @@ def load_frozen_encoder(path: str, device: torch.device) -> nn.Module:
     encoder.to(device).eval()
     for parameter in encoder.parameters():
         parameter.requires_grad = False
-    return encoder
+    return cast(MaskedStreamTransformer, encoder)
 
 
 def build_optimizer(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import torch
 from torch import nn
 
@@ -19,6 +21,8 @@ class PerceiverDecoder(nn.Module):
     only state latents. The decoder's self-attention preserves that separation:
     content queries attend content queries, state queries attend every slot.
     """
+
+    slot_embedding: nn.Embedding
 
     def __init__(self, config: PerceiverIOConfig, slot_embedding: nn.Embedding) -> None:
         super().__init__()
@@ -63,7 +67,8 @@ class PerceiverDecoder(nn.Module):
         flat = decoded.reshape(batch * n_segments, SEGMENT_LEN, d_model)
         key_mask = token_valid.reshape(batch * n_segments, SEGMENT_LEN)
         for block in self.blocks:
-            flat = block(
+            typed_block = cast(TransformerLayer, block)
+            flat = typed_block(
                 flat,
                 key_padding_mask=key_mask,
                 attn_mask=self.isolation_mask,

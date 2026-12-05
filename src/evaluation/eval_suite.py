@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
+from torch import nn
 
 from src.dataset.token_stream import (
     CASTLE_BASE,
@@ -16,8 +18,8 @@ from src.dataset.token_stream import (
     TokenStreamEncoder,
 )
 from src.evaluation.core.embeddings import embed_tokens
+from src.modeling.interfaces import TrainableModel
 from src.modeling.masking import IGNORE_INDEX, MaskingConfig
-from src.modeling.transformer import MaskedStreamTransformer
 from src.training.window_dataset import (
     WindowDataset,
     WindowDatasetConfig,
@@ -57,7 +59,7 @@ def token_prior(games: list[list[np.ndarray]]) -> np.ndarray:
 
 @torch.no_grad()
 def mlm_breakdown(
-    model: MaskedStreamTransformer,
+    model: nn.Module,
     games: list[list[np.ndarray]],
     device: torch.device,
     *,
@@ -111,7 +113,11 @@ def mlm_breakdown(
                     targets=batch["targets"],
                 )
                 valid = batch["targets"].ne(IGNORE_INDEX)
-                predictions = model.head(output["hidden_states"][valid]).argmax(-1)
+                predictions = (
+                    cast(TrainableModel, model)
+                    .head(output["hidden_states"][valid])
+                    .argmax(-1)
+                )
             correct = predictions == batch["targets"][valid]
             targets = batch["targets"][valid]
             low, high = SLOT_CONTENT_BOUNDS
@@ -155,7 +161,7 @@ def sample_segments(
 
 
 def embed_segments(
-    model: MaskedStreamTransformer,
+    model: nn.Module,
     segments: list[np.ndarray],
     device: torch.device,
     batch_size: int = 256,
@@ -336,7 +342,7 @@ def random_second_child(board, rng: np.random.Generator):
 
 @torch.no_grad()
 def counterfactual_stats(
-    model: MaskedStreamTransformer,
+    model: nn.Module,
     segments: list[np.ndarray],
     embeds: torch.Tensor,
     boards: list,
@@ -559,7 +565,7 @@ def plot_phase_projection(
 
 @torch.no_grad()
 def full_eval(
-    model: MaskedStreamTransformer,
+    model: nn.Module,
     val_games: list[list[np.ndarray]],
     device: torch.device,
     *,

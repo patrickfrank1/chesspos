@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import cast
 
 import chess
 import chess.pgn
@@ -16,6 +17,7 @@ from src.modeling.puzzle_classifier import (
     PoolingClassifierConfig,
 )
 from src.modeling.factory import build_model, model_config_from_dict
+from src.modeling.transformer import MaskedStreamTransformer
 
 
 def parse_args() -> argparse.Namespace:
@@ -40,7 +42,10 @@ def parse_args() -> argparse.Namespace:
 
 def load_classifier(path: str, device: torch.device) -> FrozenEncoderClassifier:
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    encoder = build_model(model_config_from_dict(checkpoint["encoder_config"]))
+    encoder = cast(
+        MaskedStreamTransformer,
+        build_model(model_config_from_dict(checkpoint["encoder_config"])),
+    )
     encoder.load_state_dict(checkpoint["encoder_state"])
     head = PoolingClassifier(PoolingClassifierConfig(**checkpoint["head_config"]))
     head.load_state_dict(checkpoint["head_state"])

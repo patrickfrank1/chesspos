@@ -1,13 +1,16 @@
 import math
+from typing import cast
 
 import pytest
 import torch
 from torch import nn
 from torch.optim.lr_scheduler import LambdaLR
+from torch.utils.data import DataLoader
 
 from bdd import given, then, when
 from src.dataset.token_stream import CLS, EMPTY, MASK, PIECE_BASE, SEP
 from src.modeling.masking import IGNORE_INDEX
+from src.modeling.transformer import MaskedStreamTransformer
 from src.training.loop import (
     NceCollapseGuard,
     apply_compile,
@@ -73,6 +76,29 @@ def one_hot_hidden(predictions: list[int], vocab: int = VOCAB_SIZE) -> torch.Ten
     return hidden
 
 
+def evaluate_batches(
+    model: FakeModel,
+    batches: list[dict[str, torch.Tensor]],
+    *,
+    max_batches: int,
+    bf16: bool,
+    full_reconstruction: bool = False,
+) -> tuple[float, float]:
+    """Run ``evaluate`` on the stub model over an in-memory list of batches.
+
+    ``evaluate`` is typed for the production ``MaskedStreamTransformer`` and a
+    ``DataLoader``; the test double and plain list are intentional substitutes.
+    """
+    return evaluate(
+        cast(MaskedStreamTransformer, model),
+        cast(DataLoader, batches),
+        torch.device("cpu"),
+        max_batches=max_batches,
+        bf16=bf16,
+        full_reconstruction=full_reconstruction,
+    )
+
+
 class TestEvaluate:
     def test_accuracy_counts_masked_positions_only(self):
         with given("two masked positions, one predicted correctly and one not"):
@@ -84,10 +110,9 @@ class TestEvaluate:
             )
 
         with when("evaluate runs over a single batch"):
-            _, accuracy = evaluate(
+            _, accuracy = evaluate_batches(
                 model,
                 [batch],
-                torch.device("cpu"),
                 max_batches=1,
                 bf16=False,
                 full_reconstruction=True,
@@ -107,9 +132,7 @@ class TestEvaluate:
             )
 
         with when("evaluate runs without full reconstruction"):
-            loss, _ = evaluate(
-                model, [batch], torch.device("cpu"), max_batches=1, bf16=False
-            )
+            loss, _ = evaluate_batches(model, [batch], max_batches=1, bf16=False)
 
         with then("the model's own masked-token loss is returned"):
             assert loss == 999.0
@@ -127,10 +150,9 @@ class TestEvaluateContentLoss:
             )
 
         with when("evaluate computes the unweighted reconstruction loss"):
-            loss, _ = evaluate(
+            loss, _ = evaluate_batches(
                 model,
                 [batch],
-                torch.device("cpu"),
                 max_batches=1,
                 bf16=False,
                 full_reconstruction=True,
@@ -150,10 +172,9 @@ class TestEvaluateContentLoss:
             )
 
         with when("evaluate computes the unweighted reconstruction loss"):
-            loss, _ = evaluate(
+            loss, _ = evaluate_batches(
                 model,
                 [batch],
-                torch.device("cpu"),
                 max_batches=1,
                 bf16=False,
                 full_reconstruction=True,

@@ -13,15 +13,17 @@ import os
 import subprocess
 from dataclasses import asdict
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import torch
+from torch import nn
 from torch.utils.data import DataLoader
 
 from src.dataset.token_stream import CLS, MASK, PAD, SEP
 from src.evaluation.retrieval import effective_rank
+from src.modeling.factory import ModelConfig
+from src.modeling.interfaces import TrainableModel
 from src.modeling.masking import IGNORE_INDEX
-from src.modeling.transformer import MaskedStreamTransformer, TransformerConfig
 
 
 def use_fused_adamw(device: torch.device) -> bool:
@@ -37,7 +39,8 @@ def apply_compile(model: torch.nn.Module, enabled: bool) -> torch.nn.Module:
     """
     if not enabled:
         return model
-    return torch.compile(model, dynamic=True)
+    # torch.compile returns an OptimizedModule; the stubs only model a Callable.
+    return cast(nn.Module, torch.compile(model, dynamic=True))
 
 
 def make_logger(path: str | None):
@@ -235,8 +238,8 @@ def periodic_checkpoint_plan(
 
 def save_checkpoint(
     path: Path,
-    model: MaskedStreamTransformer,
-    model_config: TransformerConfig,
+    model: nn.Module,
+    model_config: ModelConfig,
     step: int,
     extra: dict,
 ) -> None:
@@ -265,7 +268,7 @@ def content_token_mask(gold: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
 
 @torch.no_grad()
 def evaluate(
-    model: MaskedStreamTransformer,
+    model: nn.Module,
     loader: DataLoader,
     device: torch.device,
     max_batches: int,
@@ -313,7 +316,7 @@ def evaluate(
         if full_reconstruction:
             logits = output.get("logits")
             if logits is None:
-                logits = model.head(output["hidden_states"])
+                logits = cast(TrainableModel, model).head(output["hidden_states"])
             if content.any():
                 loss_total += torch.nn.functional.cross_entropy(
                     logits[content].float(), gold[content], reduction="sum"
@@ -323,7 +326,8 @@ def evaluate(
         else:
             loss_total += output["loss"].item()
             loss_count += 1
-            predictions = model.head(output["hidden_states"][masked]).argmax(-1)
+            head = cast(TrainableModel, model).head
+            predictions = head(output["hidden_states"][masked]).argmax(-1)
         correct += (predictions == batch["targets"][masked]).sum().item()
         total += int(masked.sum().item())
     model.train()
@@ -531,7 +535,7 @@ def effective_rank_from_hidden(
 
 @torch.no_grad()
 def token_effective_rank(
-    model: MaskedStreamTransformer,
+    model: nn.Module,
     loader: DataLoader,
     device: torch.device,
     max_batches: int,

@@ -25,7 +25,7 @@ class SegmentTokenEncoder(nn.Module):
         self.embedding = SegmentEmbedding(
             config.vocab_size,
             config.d_model,
-            config.max_segments,
+            config.n_segments,
             config.segment_len,
         )
         self.blocks = nn.ModuleList(

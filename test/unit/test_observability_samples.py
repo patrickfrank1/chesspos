@@ -209,6 +209,10 @@ def test_load_test_samples_selects_contiguous_positions(tmp_path):
 
     with then("the selected plies form one contiguous run"):
         assert len(samples) == 3
-        plies = sorted(sample.ply for sample in samples)
+        plies = []
+        for sample in samples:
+            assert sample.ply is not None
+            plies.append(sample.ply)
+        plies.sort()
         assert plies == list(range(plies[0], plies[0] + 3))
     return

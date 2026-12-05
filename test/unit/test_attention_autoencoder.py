@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from typing import Any
 
 import chess
 import numpy as np
@@ -30,7 +31,7 @@ from src.training.window_dataset import WindowDataset, WindowDatasetConfig
 
 
 def tiny_config(**overrides) -> AttentionAutoencoderConfig:
-    values = {
+    values: dict[str, Any] = {
         "vocab_size": VOCAB_SIZE,
         "d_model": 16,
         "n_heads": 2,

@@ -77,14 +77,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     else:
         data_dir = Path(args.data_dir)
-    store_class = PartitionedPositionStore if partition_by else LancePositionStore
-    store = store_class(
-        output,
-        dim=embedder.dim,
-        create=not args.append,
-        overwrite=args.overwrite,
-        table_name=args.table,
-    )
+    store: PartitionedPositionStore | LancePositionStore
+    if partition_by:
+        store = PartitionedPositionStore(
+            output,
+            dim=embedder.dim,
+            create=not args.append,
+            overwrite=args.overwrite,
+            table_name=args.table,
+        )
+    else:
+        store = LancePositionStore(
+            output,
+            dim=embedder.dim,
+            create=not args.append,
+            overwrite=args.overwrite,
+            table_name=args.table,
+        )
     stats = build_from_dir(
         store=store,
         embedder=embedder,
@@ -113,16 +122,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     previous_dated = (
         previous.date_coverage * previous_rows if previous is not None else 0.0
     )
-    total_games = (
-        store.games_count()
-        if hasattr(store, "games_count")
-        else (previous.games if previous is not None else 0) + stats.games
-    )
-    partitions = (
-        {name: int(info.get("rows", 0)) for name, info in store.partitions.items()}
-        if hasattr(store, "partitions")
-        else None
-    )
+    if isinstance(store, PartitionedPositionStore):
+        total_games = store.games_count()
+        partitions = {
+            name: int(info.get("rows", 0)) for name, info in store.partitions.items()
+        }
+    else:
+        total_games = (previous.games if previous is not None else 0) + stats.games
+        partitions = None
     manifest = IndexManifest(
         index_version=1,
         checkpoint=args.checkpoint,

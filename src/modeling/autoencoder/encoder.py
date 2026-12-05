@@ -22,7 +22,7 @@ class PackedSegmentEmbedding(nn.Module):
     def __init__(self, config: AttentionAutoencoderConfig) -> None:
         super().__init__()
         self.token_embedding = nn.Embedding(config.vocab_size, config.d_model)
-        self.segment_embedding = nn.Embedding(config.max_segments + 1, config.d_model)
+        self.segment_embedding = nn.Embedding(config.n_segments + 1, config.d_model)
         self.slot_embedding = nn.Embedding(config.segment_len + 1, config.d_model)
         return
 

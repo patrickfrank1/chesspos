@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 import chess
 import numpy as np
 
@@ -24,8 +26,8 @@ def packed_stream(n_boards: int = 5) -> np.ndarray:
     return pack_stream(segments)
 
 
-def rectangle_config(**kwargs) -> MaskingConfig:
-    defaults = dict(
+def rectangle_config(**kwargs: Any) -> MaskingConfig:
+    defaults: dict[str, Any] = dict(
         p_random=0.0,
         p_board=0.0,
         p_span=0.0,
@@ -119,8 +121,8 @@ class TestRectangleMasking:
 
 
 class TestSkipGramMasking:
-    def skip_gram_config(self, **kwargs) -> MaskingConfig:
-        defaults = dict(
+    def skip_gram_config(self, **kwargs: Any) -> MaskingConfig:
+        defaults: dict[str, Any] = dict(
             p_random=0.0,
             p_board=0.0,
             p_span=0.0,

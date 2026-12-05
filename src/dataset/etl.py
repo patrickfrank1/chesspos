@@ -377,6 +377,8 @@ for sample in dataset:
     game_id = sample["game_id"]
 '''
 
+        if self.hf_client is None:
+            raise RuntimeError("HuggingFace client is not initialised")
         return self.hf_client.create_dataset_card(
             description="Chess position dataset for ML training",
             features=features,

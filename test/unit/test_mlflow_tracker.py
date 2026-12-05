@@ -8,10 +8,11 @@ from src.training.mlflow_tracker import MLflowTracker, resolve_tracking_uri
 def fake_mlflow(monkeypatch):
     """Stub the mlflow module inside mlflow_tracker; records calls."""
     import types
+    from typing import Any
 
     calls: list[tuple] = []
 
-    module = types.ModuleType("mlflow")
+    module: Any = types.ModuleType("mlflow")
     module.log_params = lambda params: calls.append(("log_params", params))
     module.log_metrics = lambda metrics, step=None: calls.append(
         ("log_metrics", metrics, step)

@@ -715,7 +715,12 @@ def compute_training_loss(
         total = total + config.visible_identity_weight * scale * visible_identity
 
     if config.use_supcon and config.nce_weight > 0:
-        if alone_targets is None or alone_tokens is None:
+        if (
+            alone_targets is None
+            or alone_tokens is None
+            or view_rows is None
+            or view_targets is None
+        ):
             raise ValueError("SupCon requires alone views")
         rows_tensor = view_rows.detach().cpu()
         targets_tensor = view_targets.detach().cpu()

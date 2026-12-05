@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from typing import Any
 
 import chess
 import numpy as np
@@ -27,7 +28,7 @@ from src.training.objectives import AuxiliaryLossConfig, compute_training_loss
 
 
 def tiny_perceiver_config(**overrides) -> PerceiverIOConfig:
-    values = {
+    values: dict[str, Any] = {
         "vocab_size": VOCAB_SIZE,
         "d_model": 16,
         "n_heads": 2,

@@ -28,6 +28,7 @@ class TestSourceConfig:
             config.__post_init__()
 
         with then("the url source is accepted"):
+            assert config.archive_urls is not None
             assert len(config.archive_urls) == 2
             assert config.data_path is None
         return

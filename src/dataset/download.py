@@ -19,4 +19,6 @@ def download_file(url: str, dest: Path, attempts: int = _ATTEMPTS) -> Path:
         except OSError as exc:
             last_error = exc
             time.sleep(2**attempt)
+    if last_error is None:  # pragma: no cover - attempts >= 1
+        raise RuntimeError(f"could not download {url} to {dest}")
     raise last_error

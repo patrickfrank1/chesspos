@@ -189,7 +189,10 @@ def build_temporal_ranking_cases(
     for query in queries:
         query = int(query)
         query_sample = samples[query]
-        same_game = [index for index in groups[query_sample.game_id] if index != query]
+        game_id = query_sample.game_id
+        if game_id is None:
+            continue
+        same_game = [index for index in groups[game_id] if index != query]
         if not same_game:
             continue
         if query_sample.ply is not None:
@@ -632,15 +635,15 @@ def surrogate_ranking_examples(
 ) -> dict[str, dict[str, dict[str, dict[str, list[dict]]]]]:
     full_z = standardize_columns(surrogate_matrix(samples))
     values = normalize(embeddings)
-    result: dict[str, dict[str, dict[str, list[dict]]]] = {}
+    result: dict[str, dict[str, dict[str, dict[str, list[dict]]]]] = {}
     for task in tasks:
         labels = surrogate_class_labels(samples, task)
         loo_z = standardize_columns(matching_matrix(samples, exclude_key=task.key))
-        task_result: dict[str, dict[str, list[dict]]] = {}
+        task_result: dict[str, dict[str, dict[str, list[dict]]]] = {}
         for class_label in task.classes:
             if not np.any(labels == class_label):
                 continue
-            class_result: dict[str, list[dict]] = {}
+            class_result: dict[str, dict[str, list[dict]]] = {}
             for mode in modes:
                 cases = build_class_ranking_cases(
                     samples,

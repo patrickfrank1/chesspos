@@ -98,7 +98,12 @@ def auxiliary_head_losses(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Weighted multi-task losses for the content and state probes."""
     components: dict[str, torch.Tensor] = {}
-    total = content.sum() * 0.0 if content is not None else state.sum() * 0.0
+    if content is not None:
+        total = content.sum() * 0.0
+    elif state is not None:
+        total = state.sum() * 0.0
+    else:
+        total = torch.zeros(())
 
     content_weights = ("material", "piece_count", "phase")
     if any(weights.get(name, 0.0) > 0 for name in content_weights) and content is None:

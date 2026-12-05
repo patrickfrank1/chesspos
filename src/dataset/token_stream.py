@@ -81,7 +81,7 @@ def parse_castle_token(token: int) -> str:
 
 
 def ep_token(board: chess.Board) -> int:
-    if not board.has_legal_en_passant():
+    if not board.has_legal_en_passant() or board.ep_square is None:
         return EP_NONE
     return ep_square_token(board.ep_square)
 

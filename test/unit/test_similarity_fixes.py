@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from typing import Any, cast
+
 import chess
 import numpy as np
 import pytest
 import pyarrow.parquet as pq
 import torch
 import torch.nn.functional as F
+from torch import nn
 
 from bdd import given, then, when
 from src.dataset.token_stream import (
@@ -23,6 +26,7 @@ from src.dataset.token_stream import (
 from src.modeling.masking import IGNORE_INDEX
 from src.modeling.transformer import (
     MaskedStreamTransformer,
+    TransformerBlock,
     TransformerConfig,
     content_isolation_mask,
     slot_indices,
@@ -166,7 +170,8 @@ class TestContentStatePooling:
                     + model.slot_embedding(slot_indices(tokens, segment_ids))
                 )
                 attn_mask = content_isolation_mask(tokens, segment_ids, padding)
-                for block in model.blocks:
+                for raw_block in model.blocks:
+                    block = cast(TransformerBlock, raw_block)
                     hidden = block.forward_padded(hidden, padding, attn_mask)
                 reference = model.ln_final(hidden)
                 expected_content, _ = model.pool_content(
@@ -219,7 +224,8 @@ class TestContentStatePooling:
                     + model.slot_embedding(slot_indices(tokens, segment_ids))
                 )
                 attn_mask = content_isolation_mask(tokens, segment_ids, padding)
-                for block in model.blocks:
+                for raw_block in model.blocks:
+                    block = cast(TransformerBlock, raw_block)
                     hidden = block.forward_padded(hidden, padding, attn_mask)
                 reference = model.ln_final(hidden)
                 expected_content, _ = model.pool_content(
@@ -262,13 +268,14 @@ class TestContentStatePooling:
             padding[1, : row_b.shape[0]] = True
             model = tiny_model().eval()
             seen_rows: list[int] = []
-            original = model.blocks[0].forward_isolated
+            block = cast(TransformerBlock, model.blocks[0])
+            original = block.forward_isolated
 
             def spy(x, *args, **kwargs):
                 seen_rows.append(x.shape[0])
                 return original(x, *args, **kwargs)
 
-            model.blocks[0].forward_isolated = spy
+            setattr(block, "forward_isolated", spy)
 
         with when("the combined views are encoded"):
             model.encode_views(tokens, segment_ids, padding)
@@ -486,7 +493,7 @@ class TestHardNegatives:
         with given("two non-opening windows from different games"):
             tokens_a, _, _ = packed_segments(three_boards())
             tokens_b, _, _ = packed_segments(three_boards())
-            samples = []
+            samples: list[dict[str, Any]] = []
             for game_id, tokens in enumerate((tokens_a, tokens_b)):
                 tokens_np = tokens[0].numpy()
                 samples.append(
@@ -538,7 +545,7 @@ class TestHardNegatives:
         with given("two opening windows and a non-SupCon objective"):
             tokens_a, _, _ = packed_segments(three_boards())
             tokens_b, _, _ = packed_segments(three_boards())
-            samples = []
+            samples: list[dict[str, Any]] = []
             for game_id, tokens in enumerate((tokens_a, tokens_b)):
                 tokens_np = tokens[0].numpy()
                 samples.append(
@@ -906,7 +913,11 @@ class TestStateHeadIsolation:
             assert "aux_turn" in components
             trunk_grad = model.token_embedding.weight.grad
             assert trunk_grad is None or not bool(trunk_grad.abs().sum() > 0)
-            head_grad = model.aux_heads.state["turn"].weight.grad
+            aux_heads = model.aux_heads
+            assert aux_heads is not None
+            turn_head = aux_heads.state["turn"]
+            assert isinstance(turn_head, nn.Linear)
+            head_grad = turn_head.weight.grad
             assert head_grad is not None
             assert bool(head_grad.abs().sum() > 0)
         return

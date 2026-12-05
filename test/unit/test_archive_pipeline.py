@@ -6,6 +6,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -50,7 +51,8 @@ def make_pipeline(
             repo_name="test/chesspos-test",
             batch_size=batch_size,
             train_ratio=0.8,
-            data_path=data_path,
+            # DatasetConfig is typed for a local path but accepts None with archives.
+            data_path=cast(str, data_path),
         ),
         preprocessing_config=PreprocessingConfig(
             worker_count=worker_count,
@@ -85,6 +87,13 @@ def parquet_bytes(table: pa.Table) -> bytes:
     buf = io.BytesIO()
     pq.write_table(table, buf)
     return buf.getvalue()
+
+
+def parse_event_id(payload: bytes) -> bytes:
+    """Return the ``[Event "..."]`` tag value from a single-game chunk."""
+    match = re.search(rb'\[Event "(.*)"\]', payload)
+    assert match is not None
+    return match.group(1)
 
 
 class TestBuildBatches:
@@ -293,7 +302,7 @@ class TestBatchUploader:
         self, existing_meta_json=None, flush_interval_seconds=900.0, clock=None
     ):
         api = MagicMock()
-        kwargs = {"hf_api": api, "repo_id": "test/repo"}
+        kwargs: dict[str, Any] = {"hf_api": api, "repo_id": "test/repo"}
         if flush_interval_seconds is not None:
             kwargs["flush_interval_seconds"] = flush_interval_seconds
         if clock is not None:
@@ -1105,7 +1114,7 @@ class _FakeExtractor:
     def result(self, handle: bytes) -> list[dict]:
         self.resolve_order.append(handle)
         self._outstanding -= 1
-        event = re.search(rb'\[Event "(.*)"\]', handle).group(1).decode()
+        event = parse_event_id(handle).decode()
         return [{"game_id": f"gid-{event}"}]
 
 
@@ -1317,6 +1326,7 @@ class TestArchiveCheckpoint:
                                 )
 
         with then("every batch the checkpoint counts is already on the hub"):
+            assert pipeline.checkpoint_dir is not None
             state = ArchiveCheckpoint.load(
                 pipeline.checkpoint_dir, "a", pipeline._checkpoint_signature()
             )
@@ -1351,10 +1361,7 @@ class TestChunkPipeline:
             )
 
         with then("chunks are submitted and consumed in production order"):
-            events = [
-                re.search(rb'\[Event "(G\d)"\]', data).group(1)
-                for data in extractor.submit_order
-            ]
+            events = [parse_event_id(data) for data in extractor.submit_order]
             assert events == [b"G0", b"G1", b"G2"]
             assert [i for i, _ in consumed] == [0, 1, 2]
             assert [rows[0]["game_id"] for _, rows in consumed] == [
@@ -1383,10 +1390,7 @@ class TestChunkPipeline:
 
         with then("only chunks from the resume index onwards are extracted"):
             assert consumed == [2]
-            events = [
-                re.search(rb'\[Event "(.*)"\]', payload).group(1)
-                for payload in extractor.submit_order
-            ]
+            events = [parse_event_id(payload) for payload in extractor.submit_order]
             assert events == [b"G2"]
         return
 

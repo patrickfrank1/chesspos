@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 import chess
 import numpy as np
 import pytest
@@ -77,7 +79,7 @@ def three_segment_batch(start_index: int) -> dict[str, torch.Tensor]:
 
 
 def supcon_config(**overrides) -> AuxiliaryLossConfig:
-    values = {
+    values: dict[str, Any] = {
         "mlm_weight": 1.0,
         "inv_weight": 0.0,
         "var_weight": 0.0,
@@ -183,7 +185,7 @@ class TestSupConMasksWithoutOpeningIgnore:
             mask = torch.ones(1, 60, dtype=torch.bool)
             start = torch.tensor([0])
             targets = clustered(mask, start, count=8, temporal_radius=3)
-            plies = [start.item() + target for target in targets[0]]
+            plies = [int(start.item()) + target for target in targets[0]]
 
         with when("the contrastive masks are built"):
             positive, ignore = build_contrastive_masks(

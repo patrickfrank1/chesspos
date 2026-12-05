@@ -162,8 +162,8 @@ def _collect_theme_examples(
     themes: Sequence[str],
     config: EvaluationConfig,
     modes: Sequence[str],
-) -> dict[str, dict[str, list[dict]]]:
-    examples: dict[str, dict[str, list[dict]]] = {}
+) -> dict[str, dict[str, dict[str, list[dict]]]]:
+    examples: dict[str, dict[str, dict[str, list[dict]]]] = {}
     for mode in modes:
         rows = theme_ranking_examples(
             embeddings,
@@ -240,7 +240,7 @@ def run_evaluation(config: EvaluationConfig) -> dict:
         index for index, sample in enumerate(samples) if sample.source == "test"
     ]
     test_metrics = None
-    test_examples: dict[str, list[dict]] = {}
+    test_examples: dict[str, dict[str, list[dict]]] = {}
     if test_indices:
         test_samples = [samples[index] for index in test_indices]
         test_metrics = temporal_ranking_metrics(
@@ -272,7 +272,7 @@ def run_evaluation(config: EvaluationConfig) -> dict:
         index for index, sample in enumerate(samples) if sample.source == "puzzle"
     ]
     motif_metrics = None
-    motif_examples: dict[str, dict[str, list[dict]]] = {}
+    motif_examples: dict[str, dict[str, dict[str, list[dict]]]] = {}
     themes: list[str] = []
     if puzzle_indices:
         puzzle_samples = [samples[index] for index in puzzle_indices]

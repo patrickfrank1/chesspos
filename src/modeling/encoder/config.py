@@ -28,3 +28,10 @@ class EncoderConfig:
             self.max_seq_len, self.max_segments, self.segment_len
         )
         return
+
+    @property
+    def n_segments(self) -> int:
+        """Segment capacity, resolved from ``max_seq_len`` in ``__post_init__``."""
+        if self.max_segments is None:
+            raise ValueError("max_segments was not resolved")
+        return self.max_segments

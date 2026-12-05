@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -45,8 +46,8 @@ def write_stream_shard(directory, name, seeds, n_boards=3, board_len=8):
     return directory / name
 
 
-def make_config(directory, **overrides):
-    defaults = dict(
+def make_config(directory: Path, **overrides: Any) -> WindowDatasetConfig:
+    defaults: dict[str, Any] = dict(
         data_dir=str(directory),
         max_seq_len=4096,
         max_segments=128,
@@ -418,7 +419,13 @@ class TestStreamingUnigramCounts:
                 lambda repo_id, split, revision=None: listing,
             )
 
-            def fake_fetch(repo_id, filename, cache_dir=None, revision=None):
+            def fake_fetch(
+                repo_id: str,
+                filename: str,
+                cache_dir: str | None = None,
+                revision: str | None = None,
+            ) -> Path:
+                assert cache_dir is not None
                 fetched.append(filename)
                 name = filename.rsplit("/", 1)[-1]
                 target = Path(cache_dir) / name
@@ -463,7 +470,13 @@ class TestStreamingUnigramCounts:
                 lambda repo_id, split, revision=None: list(listing),
             )
 
-            def fake_fetch(repo_id, filename, cache_dir=None, revision=None):
+            def fake_fetch(
+                repo_id: str,
+                filename: str,
+                cache_dir: str | None = None,
+                revision: str | None = None,
+            ) -> Path:
+                assert cache_dir is not None
                 fetched.append(filename)
                 name = filename.rsplit("/", 1)[-1]
                 target = Path(cache_dir) / name

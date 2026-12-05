@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
@@ -542,7 +543,7 @@ def view_helpers(
     encode_views = getattr(raw_model, "encode_views", None)
     content_hidden_fn = None
     if args.visible_identity_weight > 0:
-        content_hidden = raw_model.content_hidden_states
+        content_hidden = cast(Callable, raw_model.content_hidden_states)
         content_hidden_fn = (
             torch.compile(content_hidden, dynamic=True)
             if args.compile
@@ -879,10 +880,8 @@ def main() -> None:
         )
     )
     if getattr(args, "stream_shards", False):
-        log(
-            f"train shards={len(train_dataset.shards)} (lazy fetch) "
-            f"val games={len(val_dataset)}"
-        )
+        shards = getattr(train_dataset, "shards", [])
+        log(f"train shards={len(shards)} (lazy fetch) val games={len(val_dataset)}")
     else:
         log(f"train games={len(train_dataset)} val games={len(val_dataset)}")
 
@@ -1212,7 +1211,7 @@ def main() -> None:
                     device,
                     args.eval_batches,
                     bf16,
-                    token_weights=weights,
+                    token_weights=None if weights is None else weights.tolist(),
                 )
                 log(
                     f"step={step} "

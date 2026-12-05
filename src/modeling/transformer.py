@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 import torch.nn.functional as F
@@ -95,6 +96,13 @@ class TransformerConfig:
     def __post_init__(self) -> None:
         self.max_segments = resolve_max_segments(self.max_seq_len, self.max_segments)
         return
+
+    @property
+    def n_segments(self) -> int:
+        """Segment capacity, resolved from ``max_seq_len`` in ``__post_init__``."""
+        if self.max_segments is None:
+            raise ValueError("max_segments was not resolved")
+        return self.max_segments
 
 
 class TransformerBlock(nn.Module):
@@ -238,7 +246,7 @@ class MaskedStreamTransformer(nn.Module):
         super().__init__()
         self.config = config
         self.token_embedding = nn.Embedding(config.vocab_size, config.d_model)
-        self.segment_embedding = nn.Embedding(config.max_segments + 1, config.d_model)
+        self.segment_embedding = nn.Embedding(config.n_segments + 1, config.d_model)
         self.slot_embedding = nn.Embedding(SEGMENT_LEN + 1, config.d_model)
         self.blocks = nn.ModuleList(
             TransformerBlock(config) for _ in range(config.n_layers)
@@ -307,7 +315,7 @@ class MaskedStreamTransformer(nn.Module):
         x = flatten_valid(x, valid)
         content_mask = valid & (tokens >= EMPTY) & (tokens < TURN_WHITE)
         state_mask = valid & ~content_mask
-        num_groups = self.config.max_segments + 1
+        num_groups = self.config.n_segments + 1
         max_content = N_SLOTS
         max_full = SEGMENT_LEN + 1
         cu_content, max_content = group_cu_seqlens(
@@ -331,7 +339,8 @@ class MaskedStreamTransformer(nn.Module):
         content_flat = torch.masked_select(content_mask, valid)
         state_flat = torch.masked_select(state_mask, valid)
         for block in self.blocks:
-            x = block.forward_isolated(
+            typed_block = cast(TransformerBlock, block)
+            x = typed_block.forward_isolated(
                 x,
                 content_flat,
                 state_flat,
@@ -478,9 +487,9 @@ class MaskedStreamTransformer(nn.Module):
         if padding_mask is None:
             padding_mask = tokens.ne(0)
         valid = padding_mask & (tokens >= EMPTY) & (tokens < TURN_WHITE)
-        valid = valid & segment_ids.lt(self.config.max_segments)
+        valid = valid & segment_ids.lt(self.config.n_segments)
         batch = tokens.shape[0]
-        n_segments = self.config.max_segments
+        n_segments = self.config.n_segments
         counts = torch.zeros(
             batch, n_segments, device=tokens.device, dtype=torch.float32
         )
@@ -503,10 +512,10 @@ class MaskedStreamTransformer(nn.Module):
             valid = valid & tokens.ne(token)
         if token_filter is not None:
             valid = valid & token_filter
-        valid = valid & segment_ids.lt(self.config.max_segments)
+        valid = valid & segment_ids.lt(self.config.n_segments)
 
         batch, _, d_model = hidden.shape
-        n_segments = self.config.max_segments
+        n_segments = self.config.n_segments
         sums = torch.zeros(batch, n_segments, d_model, device=hidden.device)
         counts = torch.zeros(batch, n_segments, device=hidden.device)
         index = segment_ids.clamp(0, n_segments - 1)

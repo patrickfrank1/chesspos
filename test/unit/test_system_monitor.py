@@ -64,6 +64,7 @@ class TestGpuSnapshot:
             snapshot = gpu_snapshot()
 
         with then("vram usage and gpu utilization are reported"):
+            assert snapshot is not None
             assert snapshot["vram_used_gb"] == 6.0
             assert snapshot["vram_alloc_gb"] == 1.0
             assert snapshot["vram_total_gb"] == 8.0
@@ -144,6 +145,7 @@ class TestFormatSystemSnapshot:
             snapshot = gpu_snapshot()
 
         with then("utilization is recovered from nvidia-smi"):
+            assert snapshot is not None
             assert snapshot["gpu_util_pct"] == 97.0
             assert snapshot["vram_total_gb"] == 8.0
         return
@@ -172,6 +174,7 @@ class TestFormatSystemSnapshot:
             snapshot = gpu_snapshot()
 
         with then("the snapshot is valid but has no utilization key"):
+            assert snapshot is not None
             assert "gpu_util_pct" not in snapshot
             assert snapshot["vram_total_gb"] == 8.0
         return
