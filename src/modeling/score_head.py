@@ -18,6 +18,7 @@ from src.modeling.token_pool import TokenPool, TokenPoolConfig
 from src.modeling.transformer import MaskedStreamTransformer
 
 POOLING_MODES = ("mean", "attention")
+OUTPUT_ACTIVATIONS = ("tanh", "linear")
 
 
 @dataclass
@@ -27,6 +28,8 @@ class ScoreHeadConfig:
     dropout: float = 0.0
     pooling: str = "mean"
     state_features: int = 0
+    output_dim: int = 1
+    output_activation: str = "tanh"
 
     def __post_init__(self) -> None:
         if self.d_model <= 0:
@@ -39,6 +42,10 @@ class ScoreHeadConfig:
             raise ValueError(f"pooling must be one of {POOLING_MODES}")
         if self.state_features < 0:
             raise ValueError("state_features must be non-negative")
+        if self.output_dim < 1:
+            raise ValueError("output_dim must be positive")
+        if self.output_activation not in OUTPUT_ACTIVATIONS:
+            raise ValueError(f"output_activation must be one of {OUTPUT_ACTIVATIONS}")
         return
 
 
@@ -57,10 +64,10 @@ class ScoreHead(nn.Module):
         in_features = config.d_model + config.state_features
         if config.hidden_dim is None:
             self.projection = None
-            self.classifier = nn.Linear(in_features, 1)
+            self.classifier = nn.Linear(in_features, config.output_dim)
         else:
             self.projection = nn.Linear(in_features, config.hidden_dim)
-            self.classifier = nn.Linear(config.hidden_dim, 1)
+            self.classifier = nn.Linear(config.hidden_dim, config.output_dim)
         # Start near a draw instead of inside the tanh saturation region.
         nn.init.normal_(self.classifier.weight, std=0.01)
         nn.init.zeros_(self.classifier.bias)
@@ -109,7 +116,12 @@ class ScoreHead(nn.Module):
             hidden = torch.cat([hidden, features.to(hidden.dtype)], dim=-1)
         if self.projection is not None:
             hidden = self.dropout(self.activation(self.projection(hidden)))
-        return torch.tanh(self.classifier(hidden).squeeze(-1))
+        logits = self.classifier(hidden)
+        if self.config.output_dim == 1:
+            logits = logits.squeeze(-1)
+        if self.config.output_activation == "tanh":
+            return torch.tanh(logits)
+        return logits
 
 
 class FrozenEncoderScore(nn.Module):

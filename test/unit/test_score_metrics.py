@@ -7,6 +7,7 @@ from bdd import given, then, when
 from src.training.score_metrics import (
     calibration_bins,
     expected_calibration_error,
+    regression_metrics,
     score_metrics,
 )
 
@@ -158,4 +159,37 @@ class TestCalibration:
 
         with then("a ValueError is raised"):
             assert isinstance(error, ValueError)
+        return
+
+
+class TestRegressionMetrics:
+    def test_perfect_predictions_have_zero_error(self):
+        with given("predictions that exactly match the targets"):
+            predictions = np.array([10.0, 20.0, 30.0], dtype=np.float64)
+            targets = predictions.copy()
+
+        with when("the regression metrics are computed"):
+            metrics = regression_metrics(predictions, targets)
+
+        with then("the error is zero and R2 is one"):
+            assert metrics["mse"] == 0.0
+            assert metrics["mae"] == 0.0
+            assert metrics["rmse"] == 0.0
+            assert metrics["r2"] == 1.0
+            assert metrics["pearson"] == 1.0
+            assert metrics["n"] == 3
+        return
+
+    def test_constant_prediction_has_no_explained_variance(self):
+        with given("a constant prediction at the target mean"):
+            predictions = np.full(4, 12.5, dtype=np.float64)
+            targets = np.array([5.0, 10.0, 15.0, 20.0], dtype=np.float64)
+
+        with when("the regression metrics are computed"):
+            metrics = regression_metrics(predictions, targets)
+
+        with then("R2 is zero and the error matches the target variance"):
+            assert metrics["r2"] == 0.0
+            assert metrics["mae"] == 5.0
+            assert metrics["rmse"] == pytest.approx(np.sqrt(31.25))
         return

@@ -178,6 +178,48 @@ class TestScoreHead:
         return
 
 
+class TestMultiOutputScoreHead:
+    def test_linear_head_returns_the_requested_output_dimension(self):
+        with given("a two-output linear head"):
+            head = ScoreHead(
+                ScoreHeadConfig(
+                    d_model=4,
+                    output_dim=2,
+                    output_activation="linear",
+                )
+            )
+            embeddings = torch.randn(3, 1, 4)
+
+        with when("the head runs"):
+            outputs = head(embeddings)
+
+        with then("the output has one column per target"):
+            assert outputs.shape == (3, 2)
+        return
+
+    def test_linear_activation_is_not_bounded(self):
+        with given("a linear head with a large classifier weight"):
+            head = ScoreHead(
+                ScoreHeadConfig(
+                    d_model=1,
+                    hidden_dim=None,
+                    output_dim=1,
+                    output_activation="linear",
+                )
+            )
+            with torch.no_grad():
+                head.classifier.weight.fill_(100.0)
+                head.classifier.bias.zero_()
+            embeddings = torch.ones(2, 1, 1)
+
+        with when("the head runs"):
+            outputs = head(embeddings)
+
+        with then("the predictions exceed the tanh range"):
+            assert torch.all(outputs > 1.0)
+        return
+
+
 class TestFrozenEncoderScore:
     def test_encoder_is_frozen_and_head_trains(self):
         with given("a toy encoder wrapped for score regression"):
