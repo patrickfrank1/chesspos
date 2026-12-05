@@ -233,7 +233,10 @@ def neighbour_rows(
     seed: int,
     neighbour_ks: list[int],
     chunk: int,
-) -> tuple[list[dict[str, object]], dict[tuple[int, str], list[np.ndarray]]]:
+) -> tuple[
+    list[dict[str, object]],
+    dict[tuple[int, int, str], list[np.ndarray]],
+]:
     n_themes = len(themes)
     max_neighbours = max(neighbour_ks)
     if pool_rows.size <= max_neighbours:
@@ -271,7 +274,7 @@ def neighbour_rows(
 
     labels_pool = labels[pool_rows]
     rows: list[dict[str, object]] = []
-    stability_sets: dict[tuple[int, str], list[np.ndarray]] = defaultdict(list)
+    stability_sets: dict[tuple[int, int, str], list[np.ndarray]] = defaultdict(list)
     for n_neighbours in neighbour_ks:
         neighbours_global = top_indices[:, :n_neighbours]
         neighbours_local = global_to_local[neighbours_global]
@@ -297,7 +300,7 @@ def neighbour_rows(
                     "purity": stats.purity,
                 }
             )
-            stability_sets[(n_neighbours, theme)].append(
+            stability_sets[(k, n_neighbours, theme)].append(
                 neighbours_global[theme_index].copy()
             )
     return rows, stability_sets
@@ -457,7 +460,7 @@ def main() -> int:
     classification: list[dict[str, object]] = []
     rank_rows: list[dict[str, object]] = []
     purity: list[dict[str, object]] = []
-    stability: dict[tuple[int, str], list[np.ndarray]] = defaultdict(list)
+    stability: dict[tuple[int, int, str], list[np.ndarray]] = defaultdict(list)
 
     for k in ks:
         for seed in range(n_seeds):
@@ -523,10 +526,11 @@ def main() -> int:
     write_csv(output_dir / "neighbour_purity.csv", purity)
 
     stability_rows: list[dict[str, object]] = []
-    for (n_neighbours, theme), sets in sorted(stability.items()):
+    for (k, n_neighbours, theme), sets in sorted(stability.items()):
         stability_rows.append(
             {
                 "theme": theme,
+                "k": k,
                 "n_neighbours": n_neighbours,
                 "stability": (
                     prototype_stability(sets) if len(sets) >= 2 else float("nan")
