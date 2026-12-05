@@ -1,6 +1,6 @@
 # Prototype nearest-neighbour theme classifier from bottleneck embeddings
 
-- **Status:** planned — no code run yet
+- **Status:** planned — decisions locked; implementation next
 - **Date:** 2026-12-05
 - **Depends on:** the 73-theme sweep and the 8:4 checkpoint in
   [theme_classifier_sweep_2026-12-01.md](theme_classifier_sweep_2026-12-01.md)
@@ -74,10 +74,11 @@ retrieval** experiment (embed a pool with theme `t`'s encoder, retrieve theme
 `t`), but it costs 73 separate embedding passes and answers a different
 question.
 
-**Recommendation:** run Option A as the main experiment. Optionally add a
-small Option B arm on 3–5 themes (one broad, one tactical, one rare mate) to see
-whether fine-tuning makes a theme's own neighbourhood tighter. Do not mix the
-two spaces in one plot or one metric.
+**Decision (confirmed): Option A.** Use the shared `best_step86000.pt` encoder
+for the main experiment. Do not mix the fine-tuned per-theme spaces in one plot
+or one metric. The optional Option B arm is deferred; it can be added later on
+3–5 representative themes if the shared-space result leaves a question about
+fine-tuning.
 
 ## 5. Data and splits
 
@@ -97,6 +98,10 @@ two spaces in one plot or one metric.
 - Rare-theme guard: `underPromotion` has 1,133 positives (~1,020 train) and
   `balestraMate` 1,364 (~1,228 train), so `k = 500` is feasible for every theme.
   Record `k_effective` anyway and report the sampling fraction `k / n_train`.
+- **Analysis pool (confirmed): the full 6,157,341 critical positions.** The
+  clustering timing sweep in §11 shows the full pool takes well under the
+  10-minute budget; the only cost is the 3.15 GB float16 embedding cache, which
+  fits in the current free space. Keep a 1 M fallback if disk pressure appears.
 
 ## 6. Embedding extraction
 
@@ -112,8 +117,9 @@ embedding    = model.embed(tokens, segment_ids, padding_mask)[0][:, 0]   # [B, 2
 embedding    = embedding / ||embedding||                                    # cosine space
 ```
 
-The measured throughput on the A4000 is **≈ 2,700 positions/s** (batch 512,
-8 workers, bf16). Full corpus ≈ **38 min**; a 1 M sample ≈ **6 min**.
+Measured throughput on the A4000 is **≈ 7,550 positions/s** with batch 1024 and
+12 workers (bf16). Full corpus ≈ **14 min**; a 1 M sample ≈ **2 min**. (The
+earlier 2,700 positions/s figure used batch 512 and 8 workers.)
 
 Storage (float16):
 
@@ -134,9 +140,11 @@ data/models/theme_prototypes/embeddings/
   manifest.json              # checkpoint hash, counts, dtype, throughput
 ```
 
-Recommended default: embed **all val positions + a 1 M train subsample**
-(≈ 0.8 GB), which fits the box comfortably. Embed the full 6.15 M only after
-freeing disk or writing the cache to the bucket.
+Confirmed default: embed the **full 6.15 M corpus** into a pre-allocated float16
+memory map (3.15 GB), writing shard by shard so peak memory stays low. The
+current box has 6.6 GB free, which fits the cache with ~3.4 GB headroom; no
+deletion is required. If disk pressure appears during extraction, fall back to
+1 M train + full val (0.8 GB).
 
 ## 7. Prototype construction
 
@@ -231,21 +239,26 @@ ranking even when the strict purity test fails; keep both.
 
 ### 8.3 Clustering and overlay
 
-Analysis pool: a **1 M stratified sample** of critical positions (natural
-prevalence, with all val positives for themes that would otherwise be too rare
-to appear). If disk permits, repeat on the full 6.15 M as a scale check.
+Analysis pool: the **full 6,157,341 critical positions** (confirmed by the
+timing sweep). Natural prevalence is preserved; rare themes are covered because
+every position is included.
 
 - L2-normalise, then `MiniBatchKMeans` with `k = 73` and `k = 256`
-  (`n_init = 10`, batch 4096); optionally HDBSCAN on a 100 k UMAP embedding for
-  density clusters.
+  (`batch_size = 8192`, `n_init = 3`, five effective passes,
+  `max_iter = ceil(5 n / 8192)`). Measured on the full pool: **53 s** for
+  `k = 73` and **86 s** for `k = 256` (see §11). Optionally HDBSCAN on the
+  200 k UMAP sample for density clusters.
 - Metrics: per-theme cluster purity/enrichment, binary NMI/ARI averaged over
   themes, and a cluster × theme contingency heatmap.
 - Overlay: assign each prototype to its nearest cluster and report the theme
   composition of that cluster. A good prototype should land in a cluster
   enriched for its own theme.
-- 2D visualisation: UMAP (or PCA/t-SNE if UMAP is unavailable) on a 100–200 k
-  sample, coloured by dominant theme, with prototypes marked. Separate panels
-  for broad themes, tactical motifs, and mate subtypes.
+- 2D visualisation: PCA on the full pool (fast) and UMAP on a fixed **200 k**
+  sample if `umap-learn` is installed, otherwise t-SNE on 50 k. Colour by
+  dominant theme and mark the prototypes. Separate panels for broad themes,
+  tactical motifs, and mate subtypes. The 10-minute budget applies to the
+  clustering; the 2D projection is a separate visualisation step and is always
+  run on a bounded sample.
 - Also run a **balanced** sample (equal positives per theme, capped) to test
   whether rare themes form separable clusters when not swamped by the broad
   classes.
@@ -297,17 +310,42 @@ problem (neighbours are right but the mean is a poor scorer).
 
 - GPU: the same RTX A4000 (16 GB) is enough. Embedding is the only GPU step;
   scoring, clustering, and UMAP are CPU.
-- Disk: the box has **6.6 GB free**. The recommended 1 M train + full val cache
-  is ≈ 0.8 GB. The full 6.15 M cache is 3.15 GB and fits only after cleanup
-  (`theme_pilot` 207 MB, `theme_batch_ab` 203 MB, `theme_batch_ab_lowdata`
-  868 MB, plus optional `last.pt` removal). Ask before deleting.
+- Embedding: measured **7,550 positions/s** (batch 1024, 12 workers, bf16).
+  Full 6.15 M corpus ≈ **14 min**; 1 M ≈ **2 min**.
+- Disk: the box has **6.6 GB free**. The full-corpus float16 cache is
+  **3.15 GB**, leaving ~3.4 GB headroom, so no cleanup is required. If disk
+  pressure appears, fall back to 1 M train + full val (0.8 GB). The already
+  synced `theme_pilot` (207 MB), `theme_batch_ab` (203 MB) and
+  `theme_batch_ab_lowdata` (868 MB) can be deleted locally first, but do not
+  delete them without asking.
 - Dependencies already available: `numpy`, `torch`, `pyarrow`, `scikit-learn`
   (1.7.2 on the box), `scipy`, `matplotlib`, `pandas`.
 - Optional: `umap-learn` for the 2D plots. If we do not want a new dependency,
-  use PCA or `sklearn.manifold.TSNE` on a 50 k sample.
+  use PCA on the full pool or `sklearn.manifold.TSNE` on a 50 k sample.
 - No FAISS needed for the prototype queries: 73 × N cosine is a small matmul.
   FAISS is only useful if we later build a full k-NN graph over millions of
   points.
+
+### Clustering timing sweep (2026-12-05)
+
+`MiniBatchKMeans(batch_size=8192, n_init=3, max_iter=ceil(5n/8192))` on
+L2-normalised 256-d embeddings, `OMP_NUM_THREADS=16`, on the A4000 box:
+
+| n | k=73 time | k=256 time |
+|---:|---:|---:|
+| 150 k | 15.2 s | 46.3 s |
+| 500 k | 15.3 s | 47.4 s |
+| 1 M | 18.4 s | 48.1 s |
+| 2 M | 24.1 s | 53.8 s |
+| 4 M | 32.6 s | 67.6 s |
+| **6.15 M** | **53.1 s** | **85.7 s** |
+
+Linear fits: `k=73` → `t ≈ 6.11e-6 n + 12.5` (R² 0.973), `k=256` →
+`t ≈ 6.51e-6 n + 43.4` (R² 0.981). At the 600 s budget the fits extrapolate to
+**≈ 96 M** points for `k=73` and **≈ 85 M** for `k=256`. The actual corpus is
+6.15 M, so clustering uses only ~9 % (`k=73`) or ~14 % (`k=256`) of the budget.
+**Clustering is not the constraint; embedding time and the 3.15 GB cache are.**
+The full pool is therefore the confirmed choice.
 
 ## 12. Deliverables and code layout
 
@@ -399,18 +437,22 @@ themes and asserts that all expected files are written.
 | Rare themes have few val positives → wide CIs | bootstrap CIs; report `k_effective`; do not over-read small differences |
 | Embedding anisotropy / norm variation | L2-normalise; optionally whiten or PCA-whiten as a control |
 | Clustering is dominated by broad themes | run natural-prevalence and balanced samples separately |
-| Full 6.15 M cache does not fit on disk | default to 1 M train + full val; full run after cleanup |
+| Full 6.15 M cache is 3.15 GB; it fits in the 6.6 GB free but leaves limited headroom | stream to a preallocated float16 memmap; fall back to 1 M train + full val (0.8 GB) if disk pressure appears |
 | Base AE saw val positions during self-supervised pretraining | note it; it is not a label leak, and the fine-tuned baselines share the same pretraining |
 
-## 15. Decisions to confirm before implementation
+## 15. Decisions (confirmed 2026-12-05)
 
-1. **Encoder space:** shared `best_step86000.pt` (recommended) or each theme's
-   fine-tuned `best.pt`? Cross-theme clustering only works with the shared one.
-2. **Analysis pool size:** 1 M stratified sample (recommended) or the full
-   6.15 M after cleanup?
-3. **Extra baselines:** include the frozen linear probe and the medoid/k-NN
-   variants (recommended), or keep the run minimal?
-4. **UMAP:** install `umap-learn` on the box for the overlay plots, or use
-   PCA/t-SNE only?
-5. **Secondary per-theme fine-tuned arm:** run it on 3–5 representative themes,
-   or skip it for this round?
+1. **Encoder space — shared foundation checkpoint.** Use
+   `data/models/ae_8x4/best_step86000.pt` for every theme. The per-theme
+   fine-tuned arm is deferred.
+2. **Analysis pool — full 6,157,341 critical positions.** The timing sweep
+   shows clustering the full pool takes 53 s (`k=73`) / 86 s (`k=256`), well
+   under the 10-minute budget. The 3.15 GB cache fits in the 6.6 GB free disk.
+   Keep 1 M as a fallback if disk pressure appears.
+3. **Baselines — full set.** Mean prototype, `k=1` exemplar, medoid, k-NN vote,
+   frozen linear probe, prevalence floor, and the fine-tuned sweep baseline.
+4. **UMAP — optional.** Install `umap-learn` on the box if convenient;
+   otherwise use PCA on the full pool and t-SNE on 50 k. The 2D projection is
+   always on a bounded sample and is separate from the clustering budget.
+5. **Secondary per-theme fine-tuned arm — deferred.** Revisit only if the
+   shared-space result needs a fine-tuning comparison.
