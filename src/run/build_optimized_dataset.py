@@ -1,0 +1,355 @@
+"""CLI and Ray driver for the optimized motif-feature dataset ETL.
+
+Run the pilot locally::
+
+    uv run python -m src.run.build_optimized_dataset \
+        --config configs/motif_feature_etl_pilot.yaml --local
+
+Submit a split to the Ray cluster per ``docs/plan_motif_feature_etl.md``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol, Sequence
+
+import yaml
+
+from src.dataset.optimized_dataset import (
+    TREES,
+    MotifEtlConfig,
+    ShardPlan,
+    plan_shards,
+    process_source_shard,
+    update_manifest,
+)
+
+
+def load_yaml_config(path: str | Path) -> dict[str, Any]:
+    """Load a YAML config file into a plain mapping."""
+    with open(path, encoding="utf-8") as handle:
+        payload = yaml.safe_load(handle)
+    if payload is None:
+        return {}
+    if not isinstance(payload, dict):
+        raise ValueError(f"expected a mapping in {path}")
+    return payload
+
+
+def config_from_dict(data: Mapping[str, Any]) -> MotifEtlConfig:
+    """Build an ETL config from a YAML/JSON mapping (strict on unknown keys)."""
+    return MotifEtlConfig.from_dict(data)
+
+
+def _marker_is_valid(
+    marker: Mapping[str, Any] | None,
+    tree: str,
+    config: MotifEtlConfig,
+) -> bool:
+    if marker is None:
+        return False
+    if marker.get("tree") != tree:
+        return False
+    if marker.get("source_revision") != config.source_revision:
+        return False
+    if marker.get("max_positions") != config.max_positions:
+        return False
+    if tree == "tokens":
+        return marker.get("token_layout") == config.token_layout
+    return marker.get("schema_hash") == config.schema_hash
+
+
+def completed_trees(
+    plan: ShardPlan,
+    marker_loader: Callable[[str], Mapping[str, Any] | None],
+    config: MotifEtlConfig,
+) -> tuple[str, ...]:
+    """Return the trees that still need to be built for a shard."""
+    completed = set()
+    for tree, path in (
+        ("tokens", plan.token_marker),
+        ("features", plan.feature_marker),
+    ):
+        if _marker_is_valid(marker_loader(path), tree, config):
+            completed.add(tree)
+    return tuple(tree for tree in TREES if tree not in completed)
+
+
+@dataclass
+class PlanOutcome:
+    """Summary of one driver invocation."""
+
+    processed: list[dict[str, Any]] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    failed: dict[str, str] = field(default_factory=dict)
+
+
+class ShardExecutor(Protocol):
+    """Minimal asynchronous executor used by :func:`run_plan`."""
+
+    def submit(self, plan: ShardPlan, trees: Sequence[str]) -> Any: ...
+
+    def wait(
+        self, handles: Sequence[Any], num_returns: int = 1, timeout=None
+    ) -> tuple[list[Any], list[Any]]: ...
+
+    def result(self, handle: Any) -> dict[str, Any]: ...
+
+
+class LocalExecutor:
+    """Sequential in-process executor (used by the pilot and tests)."""
+
+    def __init__(self, config: MotifEtlConfig) -> None:
+        self.config = config
+        self.pending: list[tuple[ShardPlan, tuple[str, ...]]] = []
+        return
+
+    def submit(self, plan: ShardPlan, trees: Sequence[str]) -> Any:
+        handle = (plan, tuple(trees))
+        self.pending.append(handle)
+        return handle
+
+    def wait(self, handles, num_returns: int = 1, timeout=None):
+        ready = self.pending[:num_returns]
+        self.pending = self.pending[num_returns:]
+        return ready, list(self.pending)
+
+    def result(self, handle) -> dict[str, Any]:
+        plan, trees = handle
+        return process_source_shard(self.config, plan.path, trees=tuple(trees))
+
+
+class RayExecutor:
+    """Executor backed by ``ray.remote`` shard tasks."""
+
+    def __init__(self, config: MotifEtlConfig) -> None:
+        import ray
+
+        self._config = config
+        self._ray = ray
+        task: Any = ray.remote(
+            num_cpus=1,
+            memory=config.task_memory_bytes,
+            max_retries=config.max_retries,
+        )(process_source_shard)
+        self._task = task
+        return
+
+    def submit(self, plan: ShardPlan, trees: Sequence[str]) -> Any:
+        return self._task.remote(self._config, plan.path, trees=tuple(trees))
+
+    def wait(self, handles, num_returns: int = 1, timeout=None):
+        return self._ray.wait(list(handles), num_returns=num_returns, timeout=timeout)
+
+    def result(self, handle) -> dict[str, Any]:
+        return self._ray.get(handle)
+
+
+def run_plan(
+    plans: Sequence[ShardPlan],
+    *,
+    executor: ShardExecutor,
+    marker_loader: Callable[[str], Mapping[str, Any] | None],
+    config: MotifEtlConfig,
+    log: Callable[[str], None] | None = None,
+) -> PlanOutcome:
+    """Run every plan with a bounded in-flight window and retries."""
+    log = log or (lambda message: None)
+    outcome = PlanOutcome()
+    pending: list[tuple[ShardPlan, tuple[str, ...], int]] = []
+    for plan in plans:
+        trees = completed_trees(plan, marker_loader, config)
+        if not trees:
+            outcome.skipped.append(plan.path)
+            log(f"skip complete shard: {plan.path}")
+            continue
+        pending.append((plan, trees, 0))
+
+    in_flight: list[Any] = []
+    handles: dict[Any, tuple[ShardPlan, tuple[str, ...], int]] = {}
+    while pending or in_flight:
+        while pending and len(in_flight) < config.concurrency:
+            plan, trees, attempt = pending.pop(0)
+            handle = executor.submit(plan, trees)
+            handles[handle] = (plan, trees, attempt)
+            in_flight.append(handle)
+        if not in_flight:
+            continue
+        ready, in_flight = executor.wait(in_flight, num_returns=1)
+        for handle in ready:
+            plan, trees, attempt = handles.pop(handle)
+            try:
+                result = executor.result(handle)
+            except Exception as error:  # noqa: BLE001 - surfaced in the summary
+                message = f"{type(error).__name__}: {error}"
+                remaining = completed_trees(plan, marker_loader, config)
+                if remaining and attempt < config.max_retries:
+                    log(
+                        f"retry {plan.path} (attempt {attempt + 2}/"
+                        f"{config.max_retries + 1}) after {message}"
+                    )
+                    pending.append((plan, remaining, attempt + 1))
+                    continue
+                outcome.failed[plan.path] = message
+                update_manifest(
+                    config.manifest_path,
+                    config,
+                    plan.path,
+                    {"status": "failed", "error": message},
+                )
+                log(f"failed {plan.path}: {message}")
+                continue
+            entry = dict(result)
+            entry["status"] = "complete"
+            update_manifest(config.manifest_path, config, plan.path, entry)
+            outcome.processed.append(result)
+            log(
+                f"done {plan.path}: {result['rows']} games, "
+                f"{result['positions']} positions, "
+                f"{result.get('ms_per_position', 0.0):.3f} ms/position"
+            )
+    return outcome
+
+
+def _make_marker_loader(
+    config: MotifEtlConfig,
+) -> Callable[[str], Mapping[str, Any] | None]:
+    if not config.upload:
+        root = Path(config.output_dir)
+
+        def load_local(path: str) -> Mapping[str, Any] | None:
+            try:
+                with open(root / path, encoding="utf-8") as handle:
+                    return json.load(handle)
+            except FileNotFoundError:
+                return None
+
+        return load_local
+
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.utils import EntryNotFoundError, RepositoryNotFoundError
+
+    def load_remote(path: str) -> Mapping[str, Any] | None:
+        try:
+            local = hf_hub_download(
+                config.optimized_repo,
+                path,
+                repo_type="dataset",
+            )
+        except (EntryNotFoundError, RepositoryNotFoundError):
+            return None
+        with open(local, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    return load_remote
+
+
+def _list_source_shards(config: MotifEtlConfig) -> list[tuple[str, int]]:
+    from src.training.hf_data import list_split_shards
+
+    shards: list[tuple[str, int]] = []
+    for split in config.splits:
+        shards.extend(
+            list_split_shards(
+                config.source_repo, split, revision=config.source_revision
+            )
+        )
+    return sorted(shards, key=lambda shard: shard[0])
+
+
+def _select_shards(
+    shards: list[tuple[str, int]], config: MotifEtlConfig
+) -> list[tuple[str, int]]:
+    selected = shards
+    if config.shard_prefixes:
+        selected = [
+            shard
+            for shard in selected
+            if any(shard[0].startswith(prefix) for prefix in config.shard_prefixes)
+        ]
+        if not selected:
+            raise ValueError(
+                f"no source shards match shard_prefixes {config.shard_prefixes}"
+            )
+    if config.pilot_shard is not None:
+        selected = [shard for shard in selected if shard[0] == config.pilot_shard]
+        if not selected:
+            raise ValueError(
+                f"pilot shard not found in the source listing: {config.pilot_shard}"
+            )
+    if config.max_shards is not None:
+        selected = selected[: config.max_shards]
+    return selected
+
+
+def run(
+    config: MotifEtlConfig,
+    *,
+    local: bool = False,
+    log: Callable[[str], None] = print,
+) -> PlanOutcome:
+    """Plan, execute and summarise one ETL invocation."""
+    shards = _select_shards(_list_source_shards(config), config)
+    plans = plan_shards(shards, config)
+    log(
+        f"planned {len(plans)} shard(s) from {config.source_repo}@"
+        f"{config.source_revision[:12]} into {config.optimized_repo}"
+    )
+    executor: ShardExecutor
+    if local or not config.use_ray:
+        executor = LocalExecutor(config)
+    else:
+        executor = RayExecutor(config)
+    outcome = run_plan(
+        plans,
+        executor=executor,
+        marker_loader=_make_marker_loader(config),
+        config=config,
+        log=log,
+    )
+    log(
+        f"summary: {len(outcome.processed)} processed, "
+        f"{len(outcome.skipped)} skipped, {len(outcome.failed)} failed"
+    )
+    for shard, message in outcome.failed.items():
+        log(f"failed: {shard}: {message}")
+    return outcome
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build the optimized token + motif-feature dataset from "
+            "patrickfrank1/chess-positions"
+        )
+    )
+    parser.add_argument(
+        "--config",
+        required=True,
+        help="Path to the YAML ETL config",
+    )
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help="Run the shard tasks in-process instead of submitting to Ray",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    config_path = Path(args.config)
+    if not config_path.exists():
+        print(f"Config file not found: {args.config}", file=sys.stderr)
+        return 1
+    config = config_from_dict(load_yaml_config(config_path))
+    outcome = run(config, local=args.local)
+    return 1 if outcome.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,30 @@
+# 2023 slice: every train and test shard whose source is a 2023 month.
+# Run with the Ray cluster per docs/plan_motif_feature_etl.md §6.
+#
+# Paths are absolute because Ray runs the driver inside a packaged working-dir
+# sandbox (data/ is excluded); absolute paths keep the cache, parts, and
+# manifest on the persistent repo disk.
+
+source_repo: "patrickfrank1/chess-positions"
+source_revision: "d6e84d428b85aa4fdb0d7febb8d006aeb5993cc6"
+optimized_repo: "patrickfrank1/chess-positions-with-features"
+
+splits: [train, test]
+shard_prefixes:
+  - "train/lichess_db_standard_rated_2023-"
+  - "test/lichess_db_standard_rated_2023-"
+
+games_per_batch: 2000
+concurrency: 15
+task_memory_bytes: 600000000
+max_retries: 2
+zstd_level: 9
+token_layout: "uint8_packed_v1"
+
+upload: true
+use_ray: true
+
+cache_dir: "/home/patrick/coding/chesspos/data/motif-etl/cache"
+work_dir: "/home/patrick/coding/chesspos/data/motif-etl/work"
+output_dir: "/home/patrick/coding/chesspos/data/motif-etl/output"
+manifest_path: "/home/patrick/coding/chesspos/data/motif_feature_manifest.json"

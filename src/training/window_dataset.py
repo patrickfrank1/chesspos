@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +16,12 @@ import pyarrow.parquet as pq
 import torch
 from torch.utils.data import Dataset, IterableDataset
 
+from src.dataset.motif_features import (
+    MotifFeatureCodec,
+    decode_tokens,
+)
+from src.dataset.motifs import MotifSchema
+from src.dataset.optimized_dataset import feature_path_from_token_path
 from src.dataset.token_stream import (
     CASTLE_BASE,
     CLS,
@@ -59,9 +65,29 @@ class WindowDatasetConfig:
     remote_revision: str | None = None
     remote_cache_dir: str = "data/hf-shards"
     remote_delete: bool = True
+    optimized_repo: str | None = None
+    optimized_dir: str = ""
+    optimized_cache_dir: str = "data/hf-optimized"
+    optimized_delete: bool = True
+    optimized_batch_size: int = 2048
+    source_revision: str | None = None
+    motif_schema_hash: str | None = None
 
     def __post_init__(self) -> None:
         self.max_segments = resolve_max_segments(self.max_seq_len, self.max_segments)
+        if self.optimized_dir and self.optimized_repo is not None:
+            raise ValueError("optimized_dir and optimized_repo are mutually exclusive")
+        if self.optimized_dir or self.optimized_repo is not None:
+            if not self.source_revision:
+                raise ValueError(
+                    "optimized mode requires source_revision for the token tree"
+                )
+            if not self.motif_schema_hash:
+                raise ValueError(
+                    "optimized mode requires motif_schema_hash for the feature tree"
+                )
+        if self.optimized_batch_size <= 0:
+            raise ValueError("optimized_batch_size must be positive")
         return
 
     @property
@@ -85,6 +111,33 @@ class WindowSample(TypedDict):
     weights: NotRequired[np.ndarray]
     game_id: NotRequired[int]
     start_index: NotRequired[int]
+    motifs: NotRequired[np.ndarray]
+    metadata: NotRequired[dict[str, int]]
+
+
+@dataclass
+class OptimizedGame:
+    """One game decoded from the optimized token + feature trees."""
+
+    segments: list[np.ndarray]
+    feature_blob: bytes
+    metadata: dict[str, int]
+
+
+def optimized_mode(config: WindowDatasetConfig) -> bool:
+    """True when the config reads the optimized dataset."""
+    return bool(config.optimized_dir) or config.optimized_repo is not None
+
+
+def optimized_codec(config: WindowDatasetConfig) -> MotifFeatureCodec:
+    """Resolve and validate the motif codec for an optimized config."""
+    codec = MotifFeatureCodec(MotifSchema.default())
+    if config.motif_schema_hash != codec.schema_hash:
+        raise ValueError(
+            "motif_schema_hash does not match MotifSchema.default(): "
+            f"{config.motif_schema_hash} != {codec.schema_hash}"
+        )
+    return codec
 
 
 def worker_skip_windows(
@@ -143,10 +196,11 @@ def build_mode_pattern(masking: MaskingConfig, period: int = 50) -> list[str]:
     return pattern
 
 
-def unigram_counts(games: list[list[np.ndarray]]) -> np.ndarray:
+def unigram_counts(games: Sequence[Any]) -> np.ndarray:
     counts = np.zeros(VOCAB_SIZE, dtype=np.int64)
     for game in games:
-        for segment in game:
+        segments = game.segments if isinstance(game, OptimizedGame) else game
+        for segment in segments:
             counts += np.bincount(segment, minlength=VOCAB_SIZE)
     return counts
 
@@ -205,10 +259,15 @@ class WindowDataset(Dataset):
     def __init__(self, config: WindowDatasetConfig):
         self.config = config
         self.mode_pattern = build_mode_pattern(config.masking)
+        self.codec = optimized_codec(config) if optimized_mode(config) else None
+        self.games: list[Any]
         if config.games is not None:
             self.games = config.games
             return
-        self.games: list[list[np.ndarray]] = []
+        if optimized_mode(config):
+            self.games = _load_optimized_games(config)
+            return
+        self.games = []
         for path in sorted(Path(config.data_dir).rglob("*.parquet")):
             self.games.extend(_load_game_segments(path))
         return
@@ -223,7 +282,14 @@ class WindowDataset(Dataset):
         mode = config.force_mode
         if mode is None and config.balanced_modes:
             mode = self.mode_pattern[index % len(self.mode_pattern)]
-        return _build_window(self.games[index], config, rng, mode, game_id=index)
+        return _build_window_for_game(
+            self.games[index],
+            config,
+            rng,
+            mode,
+            game_id=index,
+            codec=self.codec,
+        )
 
 
 def _sample_segments(
@@ -338,6 +404,10 @@ def _build_window(
     rng: np.random.Generator,
     mode: str | None,
     game_id: int = 0,
+    *,
+    feature_blob: bytes | None = None,
+    metadata: Mapping[str, int] | None = None,
+    codec: MotifFeatureCodec | None = None,
 ) -> WindowSample:
     """Sample, pack, and mask one window from a game's segments."""
     if mode in ("board", "span", "skip_gram"):
@@ -367,13 +437,42 @@ def _build_window(
             weights = _full_reconstruction_weights(
                 tokens, tokens, config.unigram_weights
             )
-    return {
+    sample: WindowSample = {
         "tokens": masked,
         "targets": targets,
         "weights": weights,
         "game_id": game_id,
         "start_index": start,
     }
+    if feature_blob is not None and codec is not None:
+        sample["motifs"] = codec.decode_range(feature_blob, start, len(segments))
+    if metadata is not None:
+        sample["metadata"] = dict(metadata)
+    return sample
+
+
+def _build_window_for_game(
+    game: OptimizedGame | list[np.ndarray],
+    config: WindowDatasetConfig,
+    rng: np.random.Generator,
+    mode: str | None,
+    game_id: int = 0,
+    *,
+    codec: MotifFeatureCodec | None = None,
+) -> WindowSample:
+    """Build a window from either an optimized record or plain segments."""
+    if isinstance(game, OptimizedGame):
+        return _build_window(
+            game.segments,
+            config,
+            rng,
+            mode,
+            game_id=game_id,
+            feature_blob=game.feature_blob,
+            metadata=game.metadata,
+            codec=codec,
+        )
+    return _build_window(game, config, rng, mode, game_id=game_id)
 
 
 @dataclass
@@ -411,6 +510,224 @@ def _load_shard_games(path: Path) -> ShardGames:
         column.flatten().to_numpy(zero_copy_only=False).astype(np.int16, copy=False)
     )
     return ShardGames(values, offsets)
+
+
+TOKEN_COLUMNS = [
+    "game_id",
+    "n_positions",
+    "tokens",
+    "white_elo",
+    "black_elo",
+    "result",
+    "row_index",
+]
+FEATURE_COLUMNS = [
+    "game_id",
+    "n_positions",
+    "features",
+    "row_index",
+    "white_elo",
+    "black_elo",
+    "result",
+]
+
+
+def _local_optimized_pairs(config: WindowDatasetConfig) -> list[tuple[Path, Path]]:
+    """List local token shards and their matching feature shards."""
+    root = Path(config.optimized_dir)
+    token_root = root / "tokens" / str(config.source_revision)
+    token_shards = sorted(token_root.rglob("*.parquet"))
+    if not token_shards:
+        raise ValueError(f"no optimized token shards under {token_root}")
+    pairs: list[tuple[Path, Path]] = []
+    for token in token_shards:
+        relative = token.relative_to(root).as_posix()
+        feature = root / feature_path_from_token_path(
+            relative, str(config.motif_schema_hash)
+        )
+        if not feature.is_file():
+            raise FileNotFoundError(
+                f"optimized feature shard is missing for {relative}: {feature}"
+            )
+        pairs.append((token, feature))
+    return pairs
+
+
+def _remote_optimized_paths(config: WindowDatasetConfig) -> list[tuple[str, str]]:
+    """List remote token shards and derive their feature-tree paths."""
+    from src.training.hf_data import list_split_shards
+
+    if config.optimized_repo is None:
+        raise ValueError("optimized_repo is required for remote optimized mode")
+    prefix = f"tokens/{config.source_revision}/{config.remote_split}"
+    entries = list_split_shards(config.optimized_repo, prefix)
+    if not entries:
+        raise ValueError(
+            f"no optimized token shards under {config.optimized_repo}/{prefix}"
+        )
+    return [
+        (
+            path,
+            feature_path_from_token_path(path, str(config.motif_schema_hash)),
+        )
+        for path, _ in entries
+    ]
+
+
+def _iter_optimized_shard(
+    token_path: Path,
+    feature_path: Path,
+    codec: MotifFeatureCodec,
+    batch_size: int,
+) -> Iterator[OptimizedGame]:
+    """Stream one optimized shard, validating token/feature row alignment."""
+    token_file = pq.ParquetFile(token_path)
+    feature_file = pq.ParquetFile(feature_path)
+    if token_file.metadata.num_rows != feature_file.metadata.num_rows:
+        raise ValueError(
+            "optimized token/feature row counts differ for "
+            f"{token_path}: {token_file.metadata.num_rows} != "
+            f"{feature_file.metadata.num_rows}"
+        )
+    expected_rows = token_file.metadata.num_rows
+    rows = 0
+    token_batches = token_file.iter_batches(
+        batch_size=batch_size, columns=TOKEN_COLUMNS
+    )
+    feature_batches = feature_file.iter_batches(
+        batch_size=batch_size, columns=FEATURE_COLUMNS
+    )
+    for token_batch, feature_batch in zip(token_batches, feature_batches):
+        if token_batch.num_rows != feature_batch.num_rows:
+            raise ValueError(
+                f"optimized token/feature batch lengths differ for {token_path}"
+            )
+        tokens = token_batch.to_pydict()
+        features = feature_batch.to_pydict()
+        for index in range(token_batch.num_rows):
+            game_id = int(tokens["game_id"][index])
+            n_positions = int(tokens["n_positions"][index])
+            if int(features["game_id"][index]) != game_id:
+                raise ValueError(f"game_id mismatch in optimized shard {token_path}")
+            if int(features["n_positions"][index]) != n_positions:
+                raise ValueError(
+                    f"n_positions mismatch in optimized shard {token_path}"
+                )
+            if int(features["row_index"][index]) != int(tokens["row_index"][index]):
+                raise ValueError(f"row_index mismatch in optimized shard {token_path}")
+            feature_blob = features["features"][index]
+            if len(feature_blob) != n_positions * codec.record_bytes:
+                raise ValueError(
+                    "feature blob length does not match n_positions in "
+                    f"{token_path}: {len(feature_blob)} != "
+                    f"{n_positions} * {codec.record_bytes}"
+                )
+            stream = decode_tokens(tokens["tokens"][index], n_positions)
+            segments = _split_segments(stream.astype(np.int16))
+            if len(segments) != n_positions:
+                raise ValueError(
+                    f"token framing/segment mismatch in {token_path}: "
+                    f"{len(segments)} != {n_positions}"
+                )
+            for key in (
+                "white_elo",
+                "black_elo",
+                "result",
+            ):
+                if int(tokens[key][index]) != int(features[key][index]):
+                    raise ValueError(
+                        f"{key} mismatch between optimized trees in {token_path}"
+                    )
+            metadata = {
+                "result": int(tokens["result"][index]),
+                "white_elo": int(tokens["white_elo"][index]),
+                "black_elo": int(tokens["black_elo"][index]),
+                "n_positions": n_positions,
+            }
+            rows += 1
+            yield OptimizedGame(
+                segments=segments,
+                feature_blob=feature_blob,
+                metadata=metadata,
+            )
+    if rows != expected_rows:
+        raise ValueError(
+            f"optimized shard {token_path} yielded {rows} rows, "
+            f"expected {expected_rows}"
+        )
+    return
+
+
+@dataclass
+class OptimizedShard:
+    """Lazily iterate one optimized token/feature shard pair."""
+
+    token_path: Path | str
+    feature_path: Path | str
+    batch_size: int = 2048
+    delete: bool = False
+
+    def iter_games(self, codec: MotifFeatureCodec) -> Iterator[OptimizedGame]:
+        yield from _iter_optimized_shard(
+            Path(self.token_path),
+            Path(self.feature_path),
+            codec,
+            self.batch_size,
+        )
+
+    def close(self) -> None:
+        """Delete fetched shards when configured to do so."""
+        if not self.delete:
+            return
+        from src.training.hf_data import delete_shard
+
+        delete_shard(self.token_path)
+        delete_shard(self.feature_path)
+        return
+
+
+def _load_optimized_games(config: WindowDatasetConfig) -> list[OptimizedGame]:
+    """Load every game from the optimized dataset (eager mode)."""
+    codec = optimized_codec(config)
+    games: list[OptimizedGame] = []
+    if config.optimized_dir:
+        for token, feature in _local_optimized_pairs(config):
+            games.extend(
+                _iter_optimized_shard(
+                    token, feature, codec, config.optimized_batch_size
+                )
+            )
+        return games
+
+    from src.training.hf_data import delete_shard, fetch_shard
+
+    if config.optimized_repo is None:
+        raise ValueError("optimized_repo is required for remote optimized mode")
+    for token, feature in _remote_optimized_paths(config):
+        local_token = fetch_shard(
+            config.optimized_repo,
+            token,
+            cache_dir=config.optimized_cache_dir,
+        )
+        local_feature = fetch_shard(
+            config.optimized_repo,
+            feature,
+            cache_dir=config.optimized_cache_dir,
+        )
+        try:
+            games.extend(
+                _iter_optimized_shard(
+                    local_token,
+                    local_feature,
+                    codec,
+                    config.optimized_batch_size,
+                )
+            )
+        finally:
+            if config.optimized_delete:
+                delete_shard(local_token)
+                delete_shard(local_feature)
+    return games
 
 
 def _load_game_segments(
@@ -674,7 +991,28 @@ class StreamingWindowDataset(IterableDataset):
         self.mode_pattern = build_mode_pattern(config.masking)
         if config.games is not None:
             raise ValueError("streaming dataset requires data_dir, not preloaded games")
+        self.optimized = optimized_mode(config)
+        self.codec = optimized_codec(config) if self.optimized else None
         self.remote = config.remote_repo is not None
+        if self.optimized:
+            if config.optimized_dir:
+                pairs = _local_optimized_pairs(config)
+                self.optimized_pairs: list[tuple[Path | str, Path | str]] = [
+                    (token, feature) for token, feature in pairs
+                ]
+                self.shards = [token for token, _ in pairs]
+                self.shard_sizes = [
+                    pq.ParquetFile(token).metadata.num_rows for token in self.shards
+                ]
+            else:
+                self.optimized_pairs = [
+                    (token, feature)
+                    for token, feature in _remote_optimized_paths(config)
+                ]
+                self.shards = [token for token, _ in self.optimized_pairs]
+                self.shard_sizes = []
+            self.remote_shards: list[tuple[str, int]] = []
+            return
         self.shards: list[str | Path]
         if self.remote:
             from src.training.hf_data import list_split_shards
@@ -693,7 +1031,7 @@ class StreamingWindowDataset(IterableDataset):
             return
         if not config.data_dir:
             raise ValueError("streaming dataset requires data_dir")
-        self.remote_shards: list[tuple[str, int]] = []
+        self.remote_shards = []
         self.shards = sorted(Path(config.data_dir).rglob("*.parquet"))
         self.shard_sizes = [
             pq.ParquetFile(shard).metadata.num_rows for shard in self.shards
@@ -703,7 +1041,7 @@ class StreamingWindowDataset(IterableDataset):
     def __len__(self) -> int:
         return int(sum(self.shard_sizes))
 
-    def _load_shard(self, index: int) -> ShardGames:
+    def _load_shard(self, index: int) -> ShardGames | OptimizedShard:
         """Decode one shard, fetching and deleting it when running remote.
 
         Remote shards are downloaded into ``remote_cache_dir`` and removed
@@ -711,7 +1049,35 @@ class StreamingWindowDataset(IterableDataset):
         disk usage stays bounded by the number of shards in flight rather
         than the size of the corpus. Games are split out lazily by
         :class:`ShardGames`, keeping per-worker memory near the packed array.
+        Optimized shards stay lazy: the returned :class:`OptimizedShard`
+        streams token/feature batches when iterated.
         """
+        if self.optimized:
+            token, feature = self.optimized_pairs[index]
+            if self.config.optimized_repo is not None and not self.config.optimized_dir:
+                from src.training.hf_data import fetch_shard
+
+                local_token = fetch_shard(
+                    self.config.optimized_repo,
+                    str(token),
+                    cache_dir=self.config.optimized_cache_dir,
+                )
+                local_feature = fetch_shard(
+                    self.config.optimized_repo,
+                    str(feature),
+                    cache_dir=self.config.optimized_cache_dir,
+                )
+                return OptimizedShard(
+                    local_token,
+                    local_feature,
+                    batch_size=self.config.optimized_batch_size,
+                    delete=self.config.optimized_delete,
+                )
+            return OptimizedShard(
+                token,
+                feature,
+                batch_size=self.config.optimized_batch_size,
+            )
         if not self.remote:
             return _load_shard_games(Path(self.shards[index]))
         from src.training.hf_data import delete_shard, fetch_shard
@@ -763,7 +1129,7 @@ class StreamingWindowDataset(IterableDataset):
         )
         mode_counter = 0
         game_counter = 0
-        buffer: list[tuple[list[np.ndarray], int]] = []
+        buffer: list[tuple[OptimizedGame | list[np.ndarray], int]] = []
         epoch = 0
         while True:
             order = rng.permutation(worker_indices)
@@ -773,20 +1139,34 @@ class StreamingWindowDataset(IterableDataset):
                 else ((index, self._load_shard(index)) for index in order)
             )
             for _, games in shard_iter:
-                for segments in games:
-                    game_id = worker_id * 1_000_000_000 + game_counter
-                    game_counter += 1
-                    if self.config.shuffle_buffer > 1:
-                        if len(buffer) >= self.config.shuffle_buffer:
-                            game, buffered_id = buffer.pop(
-                                int(rng.integers(len(buffer)))
-                            )
-                            yield self._window(game, rng, mode_counter, buffered_id)
+                optimized = isinstance(games, OptimizedShard)
+                iterator: Iterator[OptimizedGame | list[np.ndarray]]
+                if optimized:
+                    if self.codec is None:
+                        raise ValueError("optimized streaming requires a codec")
+                    iterator = games.iter_games(self.codec)
+                else:
+                    iterator = iter(games)
+                try:
+                    for game in iterator:
+                        game_id = worker_id * 1_000_000_000 + game_counter
+                        game_counter += 1
+                        if self.config.shuffle_buffer > 1:
+                            if len(buffer) >= self.config.shuffle_buffer:
+                                buffered, buffered_id = buffer.pop(
+                                    int(rng.integers(len(buffer)))
+                                )
+                                yield self._window(
+                                    buffered, rng, mode_counter, buffered_id
+                                )
+                                mode_counter += 1
+                            buffer.append((game, game_id))
+                        else:
+                            yield self._window(game, rng, mode_counter, game_id)
                             mode_counter += 1
-                        buffer.append((segments, game_id))
-                    else:
-                        yield self._window(segments, rng, mode_counter, game_id)
-                        mode_counter += 1
+                finally:
+                    if optimized:
+                        games.close()
             while buffer:
                 game, buffered_id = buffer.pop(int(rng.integers(len(buffer))))
                 yield self._window(game, rng, mode_counter, buffered_id)
@@ -828,7 +1208,7 @@ class StreamingWindowDataset(IterableDataset):
 
     def _window(
         self,
-        segments: list[np.ndarray],
+        game: OptimizedGame | list[np.ndarray],
         rng: np.random.Generator,
         mode_counter: int,
         game_id: int,
@@ -837,7 +1217,9 @@ class StreamingWindowDataset(IterableDataset):
         mode = config.force_mode
         if mode is None and config.balanced_modes:
             mode = self.mode_pattern[mode_counter % len(self.mode_pattern)]
-        return _build_window(segments, config, rng, mode, game_id=game_id)
+        return _build_window_for_game(
+            game, config, rng, mode, game_id=game_id, codec=self.codec
+        )
 
 
 def _pack(segments: list[np.ndarray]) -> np.ndarray:
@@ -853,7 +1235,7 @@ def _pack(segments: list[np.ndarray]) -> np.ndarray:
     return tokens
 
 
-def collate_windows(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
+def collate_windows(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     lengths = [len(sample["tokens"]) for sample in batch]
     max_len = max(lengths)
     n = len(batch)
@@ -873,7 +1255,7 @@ def collate_windows(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.Tenso
     start_index = np.array(
         [int(sample.get("start_index", -1)) for sample in batch], dtype=np.int64
     )
-    return {
+    collated: dict[str, Any] = {
         "tokens": torch.from_numpy(tokens.astype(np.int64)),
         "targets": torch.from_numpy(targets.astype(np.int64)),
         "weights": torch.from_numpy(weights),
@@ -882,3 +1264,26 @@ def collate_windows(batch: Sequence[Mapping[str, Any]]) -> dict[str, torch.Tenso
         "game_id": torch.from_numpy(game_id),
         "start_index": torch.from_numpy(start_index),
     }
+    motif_samples = [sample for sample in batch if "motifs" in sample]
+    if motif_samples:
+        n_features = int(motif_samples[0]["motifs"].shape[1])
+        n_max = max(len(sample.get("motifs", ())) for sample in batch)
+        motif_targets = np.zeros((n, n_max, n_features), dtype=np.float32)
+        motif_mask = np.zeros((n, n_max), dtype=np.bool_)
+        for i, sample in enumerate(batch):
+            motifs = sample.get("motifs")
+            if motifs is None:
+                continue
+            motif_targets[i, : len(motifs)] = motifs
+            motif_mask[i, : len(motifs)] = True
+        metadata_targets = {
+            key: torch.tensor(
+                [int(sample.get("metadata", {}).get(key, 0)) for sample in batch],
+                dtype=torch.int64,
+            )
+            for key in ("result", "white_elo", "black_elo", "n_positions")
+        }
+        collated["motif_targets"] = torch.from_numpy(motif_targets)
+        collated["motif_mask"] = torch.from_numpy(motif_mask)
+        collated["metadata_targets"] = metadata_targets
+    return collated

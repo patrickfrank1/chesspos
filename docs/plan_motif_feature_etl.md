@@ -1050,3 +1050,58 @@ Feature-tree pilot (same shard):
 parity; otherwise keep the original token layout in the new repo. The feature
 tree must reproduce the reference labels exactly and fit the Tier 1/3 size
 projections. Only then start the full test split.
+
+---
+
+## Implementation note (2026-12-05)
+
+This section records the decisions and pilot measurements from the first
+implementation, superseding the open items that it resolves.
+
+### Final layout and repo
+
+- Repo: **`patrickfrank1/chess-positions-with-features`** (private; replaces
+  the proposed `chess-positions-optimized`).
+- Token layout: **`uint8_packed_v1`** — the full current stream
+  `CLS + (segment + SEP) × n_positions` stored as `uint8` binary
+  (`1 + 68·n` bytes). This is variant C: framing is kept, so the model-facing
+  sequence is byte-for-byte backward compatible; only the dtype and Arrow list
+  offsets disappear.
+- Feature tree: unchanged 387-byte float32 records; one merged Parquet per
+  source shard per tree.
+- Implementation:
+  `src/dataset/motif_features.py` (codecs),
+  `src/dataset/optimized_dataset.py` (writer, paths, markers, manifest,
+  part-level resume), `src/run/build_optimized_dataset.py` (CLI + Ray driver),
+  `src/training/window_dataset.py` (optimized eager/streaming read path),
+  `configs/motif_feature_etl*.yaml`.
+
+### Pilot result
+
+Shard `test/lichess_db_standard_rated_2020-09/batch_0000.parquet`, first
+1,300 whole games (99,989 positions), single core, local-only:
+
+| Metric | Value |
+|---|---|
+| Throughput | **3.231 ms/position** (5 min 26 s wall) |
+| Peak RSS | **408 MB** |
+| Token file | 520,532 B → **5.206 B/position** |
+| Feature file | 6,665,638 B → **66.664 B/position** |
+| Token parity | **0 mismatches** over 99,989 positions |
+| Feature parity | **0 mismatches** vs `extract_features_from_segment` |
+| Metadata parity | **0 mismatches** (ids, Elo, result, row order) |
+| `decode_range(19)` | **0.0234 ms/call** |
+| Read smoke | 8 windows collated: tokens `(8, 4081)`, motifs `(8, 60, 426)` |
+
+Projected at 3.76 B positions: tokens **≈19.6 GB**, features **≈250.7 GB**,
+new repo **≈270 GB** — slightly below the plan's 286–301 GB estimate because
+the token tree compresses better than expected.
+
+Upload was validated separately with a 4,909-position shard: both trees and
+their markers uploaded, a second run skipped them, and the artifacts were
+deleted again. Partial pilot shards carry `max_positions` in their markers so
+an uncapped production run never mistakes them for complete shards.
+
+Part-level resume is implemented via `_parts/parts.json`: a crashed shard
+reuses every completed batch part and only re-encodes the remainder.
+
