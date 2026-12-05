@@ -286,6 +286,27 @@ def _select_shards(
     return selected
 
 
+def _refresh_dataset_card(config: MotifEtlConfig, log: Callable[[str], None]) -> None:
+    """Best-effort refresh of the repository README."""
+    if not config.upload:
+        return
+    try:
+        from huggingface_hub import HfApi
+
+        from src.dataset.optimized_card import publish_dataset_card
+
+        publish_dataset_card(
+            HfApi(),
+            config.optimized_repo,
+            source_repo=config.source_repo,
+            source_revision=config.source_revision,
+        )
+        log("dataset card refreshed")
+    except Exception as error:  # noqa: BLE001 - never fail the ETL for a card
+        log(f"dataset card refresh failed: {type(error).__name__}: {error}")
+    return
+
+
 def run(
     config: MotifEtlConfig,
     *,
@@ -299,6 +320,7 @@ def run(
         f"planned {len(plans)} shard(s) from {config.source_repo}@"
         f"{config.source_revision[:12]} into {config.optimized_repo}"
     )
+    _refresh_dataset_card(config, log)
     executor: ShardExecutor
     if local or not config.use_ray:
         executor = LocalExecutor(config)
@@ -315,6 +337,7 @@ def run(
         f"summary: {len(outcome.processed)} processed, "
         f"{len(outcome.skipped)} skipped, {len(outcome.failed)} failed"
     )
+    _refresh_dataset_card(config, log)
     for shard, message in outcome.failed.items():
         log(f"failed: {shard}: {message}")
     return outcome

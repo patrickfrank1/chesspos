@@ -14,9 +14,9 @@ shard_prefixes:
   - "train/lichess_db_standard_rated_2023-"
   - "test/lichess_db_standard_rated_2023-"
 
-games_per_batch: 2000
+games_per_batch: 1000
 concurrency: 15
-task_memory_bytes: 600000000
+task_memory_bytes: 500000000
 max_retries: 2
 zstd_level: 9
 token_layout: "uint8_packed_v1"

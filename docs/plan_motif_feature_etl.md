@@ -1105,3 +1105,51 @@ an uncapped production run never mistakes them for complete shards.
 Part-level resume is implemented via `_parts/parts.json`: a crashed shard
 reuses every completed batch part and only re-encodes the remainder.
 
+### Extractor optimization (2026-12-06)
+
+The 2023 source shards measured **9.66 ms/position** with the reference
+extractor, not the 3.52 ms/position of the 2020-09 pilot. Profiling showed the
+cost in repeated python-chess primitive lookups (`piece_at`, `piece_type_at`,
+ray scans) and Python helper calls, not in the motif formulas.
+
+Implemented in three layers:
+
+1. **Caching** — a 64-entry piece map, pieces-by-type, attack sets, rays,
+   first/second blockers, pawn predicates and outpost checks are cached per
+   position; `chess.square_file/rank/distance` were replaced by tuple tables.
+2. **Bitboards** — attacks, attackers, pawn attack unions and ray blockers are
+   derived as `uint64` masks by `src/dataset/motif_accel.py`.
+3. **Numba** — `compute_tables()` is an `@njit` kernel that builds the attack,
+   attacker, pawn-attack, blocker and occupancy tables once per position.
+
+Measured on the same 2023 shard (`build_tables`, CPU time):
+
+| Version | ms/position | Relative |
+|---|---:|---:|
+| Reference | 9.66 | 1.00× |
+| Cached + bitboards + Numba | **4.76** | **2.03×** |
+
+Correctness gates:
+
+- frozen golden corpus `test/data/motif_golden_v1.npz` (259 edge-case and real
+  positions) — all 426 channels bit-exact, SHA-256
+  `ab1d10dd244bc0e5d4e87c7fca153c29e9e49ba55aac60fe9423f04a531e242b`;
+- differential parity against the pre-optimization extractor on **1,999 real
+  2023 positions** — 0 mismatches;
+- primitive-level differential tests against python-chess for attacks,
+  attackers, pawn attacks, rays and blockers;
+- the existing motif suite (46 tests) and the full project suite pass.
+
+Further speedup requires moving the family formulas themselves into Numba;
+the current kernel accelerates the shared primitives, which was the dominant
+share of the profile.
+
+### Dataset card
+
+`src/dataset/optimized_card.py` renders and publishes the repository README.
+It documents both trees, the token/feature schemas and every currently
+available token revision and feature schema/source version. The ETL driver
+refreshes it at run start and completion; `src/run/update_dataset_card.py`
+can refresh it manually.
+
+
