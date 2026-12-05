@@ -19,10 +19,12 @@ from optimized_support import (
     make_source_corpus,
 )
 import src.training.hf_data as hf_data
+import src.training.optimized_data as optimized_data
 from src.dataset.motif_features import MotifFeatureCodec
 from src.dataset.motifs import MotifSchema, extract_features_from_segment
 from src.dataset.optimized_dataset import (
     feature_path,
+    marker_path,
     process_source_shard,
     token_path,
 )
@@ -52,6 +54,7 @@ def make_config(root: Path, etl, **overrides) -> WindowDatasetConfig:
         "optimized_dir": str(root),
         "source_revision": etl.source_revision,
         "motif_schema_hash": etl.schema_hash,
+        "remote_split": "test",
         "max_seq_len": 4096,
         "max_segments": 128,
         "p_single": 0.0,
@@ -258,10 +261,15 @@ class TestStreamingOptimizedDataset:
             fetched: list[str] = []
             deleted: list[str] = []
 
-            def fake_list(repo_id, split, revision=None):
-                return [
-                    (token_path(etl.source_revision, RELATIVE), 1),
-                ]
+            def fake_list(repo_id, prefix, revision=None):
+                return {
+                    token_path(etl.source_revision, RELATIVE): 1,
+                    marker_path(token_path(etl.source_revision, RELATIVE)): 1,
+                    feature_path(etl.schema_hash, etl.source_revision, RELATIVE): 1,
+                    marker_path(
+                        feature_path(etl.schema_hash, etl.source_revision, RELATIVE)
+                    ): 1,
+                }
 
             def fake_fetch(repo_id, filename, cache_dir=None, revision=None):
                 assert cache_dir is not None
@@ -275,7 +283,7 @@ class TestStreamingOptimizedDataset:
                 deleted.append(Path(path).name)
                 Path(path).unlink(missing_ok=True)
 
-            monkeypatch.setattr(hf_data, "list_split_shards", fake_list)
+            monkeypatch.setattr(optimized_data, "list_repo_files", fake_list)
             monkeypatch.setattr(hf_data, "fetch_shard", fake_fetch)
             monkeypatch.setattr(hf_data, "delete_shard", fake_delete)
             config = WindowDatasetConfig(
@@ -283,6 +291,7 @@ class TestStreamingOptimizedDataset:
                 optimized_cache_dir=str(cache),
                 source_revision=etl.source_revision,
                 motif_schema_hash=etl.schema_hash,
+                remote_split="test",
                 max_seq_len=4096,
                 max_segments=128,
                 p_single=0.0,

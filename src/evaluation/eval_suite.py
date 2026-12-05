@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -25,6 +26,8 @@ from src.training.window_dataset import (
     WindowDataset,
     WindowDatasetConfig,
     collate_windows,
+    game_segments,
+    move_batch_to_device,
 )
 
 MODE_CONFIGS = {
@@ -54,10 +57,10 @@ SCALAR_CLASS_BOUNDS = {
 SLOT_CONTENT_BOUNDS = (EMPTY, TURN_WHITE)
 
 
-def token_prior(games: list[list[np.ndarray]]) -> np.ndarray:
+def token_prior(games: Sequence[Any]) -> np.ndarray:
     counts = np.zeros(VOCAB_SIZE, dtype=np.int64)
     for game in games:
-        for segment in game:
+        for segment in game_segments(game):
             counts += np.bincount(segment, minlength=VOCAB_SIZE)
     low, high = SLOT_CONTENT_BOUNDS
     total = counts[low:high].sum()
@@ -69,7 +72,7 @@ def token_prior(games: list[list[np.ndarray]]) -> np.ndarray:
 @torch.no_grad()
 def mlm_breakdown(
     model: nn.Module,
-    games: list[list[np.ndarray]],
+    games: Sequence[Any],
     device: torch.device,
     *,
     windows: int,
@@ -111,7 +114,7 @@ def mlm_breakdown(
         prior_score = 0.0
         for start in range(0, len(indices), batch_size):
             samples = [dataset[int(i)] for i in indices[start : start + batch_size]]
-            batch = {k: v.to(device) for k, v in collate_windows(samples).items()}
+            batch = move_batch_to_device(collate_windows(samples), device)
             with torch.autocast(
                 device_type=device.type, dtype=torch.bfloat16, enabled=enabled
             ):
@@ -154,14 +157,12 @@ def mlm_breakdown(
     return results
 
 
-def sample_segments(
-    games: list[list[np.ndarray]], n: int, seed: int
-) -> list[np.ndarray]:
+def sample_segments(games: Sequence[Any], n: int, seed: int) -> list[np.ndarray]:
     rng = np.random.default_rng(seed)
     segments: list[np.ndarray] = []
     while len(segments) < n:
         for index in rng.permutation(len(games)):
-            game = games[int(index)]
+            game = game_segments(games[int(index)])
             segments.append(game[int(rng.integers(len(game)))])
             if len(segments) >= n:
                 return segments
@@ -574,7 +575,7 @@ def plot_phase_projection(
 @torch.no_grad()
 def full_eval(
     model: nn.Module,
-    val_games: list[list[np.ndarray]],
+    val_games: Sequence[Any],
     device: torch.device,
     *,
     windows: int = 20,

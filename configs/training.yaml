@@ -6,6 +6,19 @@ training:
   data_limit_gb: null       # byte budget for the train split download
   data_cache: null          # cache dir for hub downloads (default: HF cache)
 
+  # Optimized token + motif-feature dataset (patrickfrank1/chess-positions-with-features).
+  # When optimized_repo or optimized_dir is set, the legacy data_repo layout is
+  # ignored and training streams tokens/<source_revision>/train plus the paired
+  # features/<motif_schema_hash>/<source_revision>/train tree.
+  optimized_repo: null
+  optimized_repo_revision: null
+  optimized_dir: null
+  optimized_cache_dir: "data/hf-optimized"
+  source_revision: null
+  motif_schema_hash: null
+  read_features: true
+  eval_pool_games: 8192     # bounded validation pool retained in memory
+
   upload_bucket: null       # e.g. "patrickfrank1/chesspos-checkpoints"
   upload_prefix: "checkpoints"
   mlflow_uri: null          # empty string ("") disables tracking explicitly

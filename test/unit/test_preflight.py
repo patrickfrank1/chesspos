@@ -1,7 +1,7 @@
 import pytest
 
 from bdd import given, then, when
-from src.training.preflight import check_dependencies
+from src.training.preflight import REQUIRED_MODULES, check_dependencies
 
 
 class TestCheckDependencies:
@@ -44,6 +44,17 @@ class TestCheckDependencies:
 
 
 class TestTrainingPreflight:
+    def test_numba_is_a_required_dependency(self):
+        with given("the mandatory dependency list"):
+            pass
+
+        with when("the motif extractor dependency is inspected"):
+            pass
+
+        with then("numba is checked before training starts"):
+            assert "numba" in REQUIRED_MODULES
+        return
+
     def test_main_checks_dependencies_before_logging(self, monkeypatch):
         import src.run.train_masked_transformer as trainer
         from types import SimpleNamespace

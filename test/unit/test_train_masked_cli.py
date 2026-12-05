@@ -1,6 +1,8 @@
 import numpy as np
 import pytest
 
+from pathlib import Path
+
 from bdd import given, then, when
 from src.dataset.token_stream import CLS, EMPTY, PIECE_BASE, VOCAB_SIZE
 from src.modeling.autoencoder import AttentionAutoencoderConfig
@@ -15,6 +17,7 @@ from src.run.train_masked_transformer import (
     full_reconstruction_weights,
     masking_config,
     parse_args,
+    resolve_optimized_data,
     streaming_train_config,
     view_helpers,
 )
@@ -870,4 +873,190 @@ class TestTokenWeightPreset:
             assert "pawn=2.0" in text
             assert "queen=4.0" in text
             assert "cls=0.0" in text
+        return
+
+
+class TestOptimizedFlags:
+    def test_optimized_flags_are_parsed(self, monkeypatch):
+        with given("the optimized dataset flags"):
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--optimized-repo",
+                    "user/features",
+                    "--optimized-repo-revision",
+                    "rev0",
+                    "--optimized-cache",
+                    "/tmp/opt-cache",
+                    "--source-revision",
+                    "src1",
+                    "--motif-schema-hash",
+                    "schema1",
+                ],
+            )
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("the optimized source fields are available"):
+            assert args.optimized_repo == "user/features"
+            assert args.optimized_repo_revision == "rev0"
+            assert args.optimized_cache_dir == "/tmp/opt-cache"
+            assert args.source_revision == "src1"
+            assert args.motif_schema_hash == "schema1"
+            assert args.read_features is True
+            assert args.optimized_dir is None
+        return
+
+    def test_read_features_can_be_disabled(self, monkeypatch):
+        with given("the --no-read-features flag"):
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--optimized-dir",
+                    "/tmp/optimized",
+                    "--source-revision",
+                    "src1",
+                    "--no-read-features",
+                ],
+            )
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("features are not read and no schema hash is required"):
+            assert args.read_features is False
+            assert args.motif_schema_hash is None
+        return
+
+    def test_optimized_streaming_config_targets_both_trees(self, monkeypatch):
+        with given("optimized streaming args and a local train layout"):
+            from src.training.optimized_data import OptimizedLayout
+
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--streaming",
+                    "--optimized-dir",
+                    "/tmp/optimized",
+                    "--source-revision",
+                    "src1",
+                    "--motif-schema-hash",
+                    "schema1",
+                    "--optimized-cache",
+                    "/tmp/opt-cache",
+                ],
+            )
+            args = parse_args()
+            layout = OptimizedLayout(
+                root=Path("/tmp/optimized"),
+                split="train",
+                source_revision="src1",
+                motif_schema_hash="schema1",
+                read_features=True,
+            )
+
+        with when("the streaming train config is built"):
+            config = streaming_train_config(
+                args, data_dir="", start_step=0, optimized=layout
+            )
+
+        with then("the reader is pointed at the optimized trees"):
+            assert config.optimized_dir == "/tmp/optimized"
+            assert config.optimized_repo is None
+            assert config.source_revision == "src1"
+            assert config.motif_schema_hash == "schema1"
+            assert config.read_features is True
+            assert config.remote_split == "train"
+            assert config.remote_repo is None
+            assert config.optimized_cache_dir == "/tmp/opt-cache"
+        return
+
+    def test_remote_optimized_config_uses_the_repo(self, monkeypatch):
+        with given("a remote optimized layout"):
+            from pathlib import Path
+
+            from src.training.optimized_data import OptimizedLayout
+
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--streaming",
+                    "--optimized-repo",
+                    "user/features",
+                    "--source-revision",
+                    "src1",
+                    "--motif-schema-hash",
+                    "schema1",
+                ],
+            )
+            args = parse_args()
+            layout = OptimizedLayout(
+                root=Path("/tmp/cache"),
+                split="train",
+                source_revision="src1",
+                motif_schema_hash="schema1",
+                read_features=True,
+                repo="user/features",
+            )
+
+        with when("the streaming train config is built"):
+            config = streaming_train_config(
+                args, data_dir="", start_step=0, optimized=layout
+            )
+
+        with then("the reader streams from the optimized repo"):
+            assert config.optimized_repo == "user/features"
+            assert config.optimized_dir == ""
+            assert config.remote_repo is None
+        return
+
+    def test_resolve_optimized_data_reads_the_cli(self, monkeypatch):
+        with given("optimized CLI args and a stubbed resolver"):
+            from pathlib import Path
+
+            from src.training.optimized_data import OptimizedLayout, OptimizedSource
+
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--streaming",
+                    "--optimized-dir",
+                    "/tmp/optimized",
+                    "--source-revision",
+                    "src1",
+                    "--motif-schema-hash",
+                    "schema1",
+                ],
+            )
+            args = parse_args()
+            train = OptimizedLayout(Path("/tmp/optimized"), "train", "src1", "schema1")
+            val = OptimizedLayout(Path("/tmp/optimized"), "test", "src1", "schema1")
+            seen: dict = {}
+
+            def fake_resolve(**kwargs):
+                seen.update(kwargs)
+                return OptimizedSource(train=train, val=val, remote=False)
+
+            monkeypatch.setattr(
+                "src.run.train_masked_transformer.resolve_optimized_source",
+                fake_resolve,
+            )
+
+        with when("the optimized data source is resolved"):
+            resolved_train, resolved_val, remote = resolve_optimized_data(args)
+
+        with then("the CLI values reach the resolver"):
+            assert resolved_train == train
+            assert resolved_val == val
+            assert remote is False
+            assert seen["optimized_dir"] == "/tmp/optimized"
+            assert seen["source_revision"] == "src1"
+            assert seen["motif_schema_hash"] == "schema1"
+            assert seen["streaming"] is True
         return

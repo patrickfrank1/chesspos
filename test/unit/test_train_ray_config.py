@@ -11,6 +11,7 @@ from src.run.train_ray import (
     parse_args,
     resolve_config,
 )
+from src.training.ray_train import resolve_optimized_data
 
 
 class TestParseArgs:
@@ -323,6 +324,122 @@ class TestResolveConfig:
 
 
 class TestRayTrainingConfig:
+    def test_optimized_defaults(self):
+        with given("a config with no optimized source"):
+            config = RayTrainingConfig()
+
+        with when("the optimized fields are inspected"):
+            pass
+
+        with then("the legacy path stays the default"):
+            assert config.optimized_repo is None
+            assert config.optimized_dir is None
+            assert config.source_revision is None
+            assert config.motif_schema_hash is None
+            assert config.read_features is True
+            assert config.eval_pool_games == 8192
+            assert config.optimized_cache_dir == "data/hf-optimized"
+        return
+
+    def test_optimized_flags_resolve_into_the_config(self, monkeypatch):
+        with given("optimized CLI flags"):
+            monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+            args = parse_args(
+                [
+                    "--optimized-repo",
+                    "user/features",
+                    "--optimized-repo-revision",
+                    "rev0",
+                    "--optimized-cache",
+                    "/tmp/cache",
+                    "--source-revision",
+                    "src1",
+                    "--motif-schema-hash",
+                    "schema1",
+                    "--eval-pool-games",
+                    "64",
+                ]
+            )
+
+        with when("the config is resolved"):
+            config = resolve_config(args)
+
+        with then("the optimized fields are populated"):
+            assert config.optimized_repo == "user/features"
+            assert config.optimized_repo_revision == "rev0"
+            assert config.optimized_cache_dir == "/tmp/cache"
+            assert config.source_revision == "src1"
+            assert config.motif_schema_hash == "schema1"
+            assert config.read_features is True
+            assert config.eval_pool_games == 64
+        return
+
+    def test_no_read_features_clears_the_schema_requirement(self):
+        with given("optimized args with features disabled"):
+            args = parse_args(
+                [
+                    "--optimized-dir",
+                    "/tmp/optimized",
+                    "--source-revision",
+                    "src1",
+                    "--no-read-features",
+                ]
+            )
+
+        with when("the config is resolved"):
+            config = resolve_config(args)
+
+        with then("token-only mode is selected"):
+            assert config.read_features is False
+            assert config.motif_schema_hash is None
+        return
+
+    def test_resolve_optimized_data_uses_streaming(self, monkeypatch):
+        with given("a Ray config selecting the optimized repo"):
+            from pathlib import Path
+
+            from src.training.optimized_data import OptimizedLayout, OptimizedSource
+
+            config = RayTrainingConfig(
+                optimized_repo="user/features",
+                source_revision="src1",
+                motif_schema_hash="schema1",
+            )
+            train = OptimizedLayout(
+                Path("/tmp/cache"),
+                "train",
+                "src1",
+                "schema1",
+                repo="user/features",
+            )
+            val = OptimizedLayout(
+                Path("/tmp/snapshot"),
+                "test",
+                "src1",
+                "schema1",
+                repo="user/features",
+            )
+            seen: dict = {}
+
+            def fake_resolve(**kwargs):
+                seen.update(kwargs)
+                return OptimizedSource(train=train, val=val, remote=True)
+
+            monkeypatch.setattr(
+                "src.training.ray_train.resolve_optimized_source", fake_resolve
+            )
+
+        with when("the optimized data source is resolved"):
+            resolved_train, resolved_val, remote = resolve_optimized_data(config)
+
+        with then("training always streams and only val is downloaded"):
+            assert resolved_train == train
+            assert resolved_val == val
+            assert remote is True
+            assert seen["streaming"] is True
+            assert seen["optimized_repo"] == "user/features"
+        return
+
     def test_from_dict_ignores_unknown_keys(self):
         with given("a config built from a dict with an unknown key"):
             values = {"steps": 3, "bogus": 1}

@@ -35,11 +35,18 @@ from src.modeling.varlen import FLASH_AVAILABLE
 from src.training.checkpoint_hub import (
     build_metadata,
     collect_data_provenance,
+    collect_optimized_provenance,
+    summarize_optimized_shards,
     upload_checkpoint,
     upload_file,
     upload_log,
 )
 from src.training.hf_data import download_split
+from src.training.optimized_data import (
+    OptimizedLayout,
+    list_optimized_shards,
+    resolve_optimized_source,
+)
 from src.training.loop import (
     NceCollapseGuard,
     apply_compile,
@@ -72,7 +79,11 @@ from src.training.window_dataset import (
     WindowDatasetConfig,
     TOKEN_WEIGHT_PRESETS,
     load_game_pool,
+    load_optimized_game_pool,
     collate_windows,
+    move_batch_to_device,
+    optimized_unigram_counts,
+    remote_optimized_unigram_counts,
     remote_unigram_counts,
     streaming_unigram_counts,
     token_weights,
@@ -162,6 +173,43 @@ def parse_args() -> argparse.Namespace:
         default="data/hf-shards",
         help="Local directory for temporarily downloaded train shards in lazy "
         "shard mode (default: data/hf-shards)",
+    )
+    parser.add_argument(
+        "--optimized-repo",
+        default=None,
+        help="Optimized token+feature dataset repo; enables optimized mode",
+    )
+    parser.add_argument(
+        "--optimized-repo-revision",
+        default=None,
+        help="Pinned revision of the optimized repo (default: main)",
+    )
+    parser.add_argument(
+        "--optimized-dir",
+        default=None,
+        help="Local optimized snapshot root; mutually exclusive with --optimized-repo",
+    )
+    parser.add_argument(
+        "--optimized-cache",
+        dest="optimized_cache_dir",
+        default="data/hf-optimized",
+        help="Local cache for streamed optimized shards (default: data/hf-optimized)",
+    )
+    parser.add_argument(
+        "--source-revision",
+        default=None,
+        help="Source revision pinned in the optimized token/feature paths",
+    )
+    parser.add_argument(
+        "--motif-schema-hash",
+        default=None,
+        help="Feature schema hash; required when features are read",
+    )
+    parser.add_argument(
+        "--read-features",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Read motif features alongside tokens (default: enabled)",
     )
     parser.add_argument(
         "--upload-bucket",
@@ -721,7 +769,10 @@ def auxiliary_config(args: argparse.Namespace) -> AuxiliaryLossConfig:
 
 
 def streaming_train_config(
-    args: argparse.Namespace, data_dir: str, start_step: int
+    args: argparse.Namespace,
+    data_dir: str,
+    start_step: int,
+    optimized: OptimizedLayout | None = None,
 ) -> WindowDatasetConfig:
     """Build the streaming train dataset config, resuming the data stream.
 
@@ -733,9 +784,24 @@ def streaming_train_config(
 
     In lazy shard mode (``--stream-shards``) the train shards are listed from
     the Hub and fetched/deleted one at a time instead of being downloaded up
-    front.
+    front. In optimized mode the reader is pointed at the token and feature
+    trees instead of the legacy ``packed`` split.
     """
     lazy = getattr(args, "stream_shards", False)
+    optimized_fields: dict = {}
+    if optimized is not None:
+        remote = optimized.repo is not None
+        optimized_fields = {
+            "optimized_repo": optimized.repo if remote else None,
+            "optimized_dir": "" if remote else str(optimized.root),
+            "optimized_repo_revision": optimized.repo_revision,
+            "optimized_cache_dir": getattr(
+                args, "optimized_cache_dir", "data/hf-optimized"
+            ),
+            "source_revision": optimized.source_revision,
+            "motif_schema_hash": optimized.motif_schema_hash,
+            "read_features": optimized.read_features,
+        }
     return WindowDatasetConfig(
         data_dir=data_dir,
         max_seq_len=args.max_seq_len,
@@ -749,10 +815,40 @@ def streaming_train_config(
         batch_size=args.batch_size,
         accum_steps=args.grad_accum_steps,
         num_workers=args.num_workers,
-        remote_repo=args.data_repo if lazy else None,
-        remote_split="train",
+        remote_repo=args.data_repo if lazy and optimized is None else None,
+        remote_split=optimized.split if optimized is not None else "train",
         remote_cache_dir=args.stream_shard_cache if lazy else "data/hf-shards",
+        **optimized_fields,
     )
+
+
+def optimized_requested(args: argparse.Namespace) -> bool:
+    """True when the CLI selected the optimized token+feature dataset."""
+    return bool(
+        getattr(args, "optimized_repo", None) or getattr(args, "optimized_dir", None)
+    )
+
+
+def resolve_optimized_data(
+    args: argparse.Namespace, log=None
+) -> tuple[OptimizedLayout, OptimizedLayout, bool]:
+    """Resolve optimized train/val layouts from the CLI args."""
+    max_bytes = (
+        None if args.data_limit_gb is None else int(args.data_limit_gb * 1024**3)
+    )
+    source = resolve_optimized_source(
+        optimized_repo=args.optimized_repo,
+        optimized_dir=args.optimized_dir,
+        source_revision=args.source_revision,
+        motif_schema_hash=args.motif_schema_hash,
+        read_features=args.read_features,
+        repo_revision=args.optimized_repo_revision,
+        cache_dir=args.optimized_cache_dir,
+        streaming=bool(args.streaming),
+        max_bytes=max_bytes,
+        log=log,
+    )
+    return source.train, source.val, source.remote
 
 
 def resolve_data_dirs(args: argparse.Namespace, log=None) -> tuple[Path, Path]:
@@ -899,59 +995,126 @@ def main() -> None:
             f"(flash_available={FLASH_AVAILABLE}, device={device.type})"
         )
 
-    train_dir, val_dir = resolve_data_dirs(args, log=log)
-    if args.streaming:
-        train_dataset = StreamingWindowDataset(
-            streaming_train_config(args, data_dir=str(train_dir), start_step=start_step)
+    optimized_active = optimized_requested(args)
+    train_layout: OptimizedLayout | None = None
+    val_layout: OptimizedLayout | None = None
+    optimized_remote = False
+    if optimized_active:
+        if not args.streaming:
+            raise ValueError("optimized data requires --streaming")
+        train_layout, val_layout, optimized_remote = resolve_optimized_data(
+            args, log=log
         )
-        if getattr(args, "stream_shards", False):
+        train_dataset = StreamingWindowDataset(
+            streaming_train_config(
+                args,
+                data_dir="",
+                start_step=start_step,
+                optimized=train_layout,
+            )
+        )
+        if optimized_remote:
+            assert train_layout.repo is not None
+            repo_id = train_layout.repo
             weights = dataset_token_weights(
                 args,
-                counts_supplier=lambda: remote_unigram_counts(
-                    args.data_repo,
+                counts_supplier=lambda: remote_optimized_unigram_counts(
+                    repo_id,
+                    train_layout.source_revision,
                     split="train",
-                    cache_dir=args.stream_shard_cache,
+                    motif_schema_hash=train_layout.motif_schema_hash,
+                    repo_revision=train_layout.repo_revision,
+                    read_features=train_layout.read_features,
+                    cache_dir=train_layout.root.as_posix(),
                     log=log,
-                    cache_path=Path(args.stream_shard_cache) / "unigram_counts.npz",
+                    cache_path=train_layout.root / "unigram_counts.npz",
                 ),
             )
         else:
             weights = dataset_token_weights(
                 args,
-                counts_supplier=lambda: streaming_unigram_counts(
-                    str(train_dir), log=log
+                counts_supplier=lambda: optimized_unigram_counts(
+                    train_layout.root,
+                    train_layout.source_revision,
+                    split="train",
+                    motif_schema_hash=train_layout.motif_schema_hash,
+                    read_features=train_layout.read_features,
+                    log=log,
                 ),
             )
         train_dataset.config.unigram_weights = weights
         if weights is not None:
             log(describe_token_weights(args.token_weight_preset, weights))
+        log(f"loading optimized val split from {val_layout.root} ...")
+        val_games = load_optimized_game_pool(
+            val_layout,
+            args.eval_pool_games,
+            prefetch_shards=args.prefetch_shards,
+        )
+        log(
+            f"optimized data repo={train_layout.repo or args.optimized_dir} "
+            f"source_revision={train_layout.source_revision} "
+            f"schema={train_layout.motif_schema_hash} "
+            f"read_features={train_layout.read_features} "
+            f"train_shards={len(getattr(train_dataset, 'shards', []))} "
+            f"val_games={len(val_games)}"
+        )
     else:
-        train_dataset = WindowDataset(
-            WindowDatasetConfig(
-                data_dir=str(train_dir),
-                max_seq_len=args.max_seq_len,
-                max_segments=args.max_segments,
-                masking=masking_config(args),
-                full_reconstruction_weights=full_reconstruction_weights(args),
+        train_dir, val_dir = resolve_data_dirs(args, log=log)
+        if args.streaming:
+            train_dataset = StreamingWindowDataset(
+                streaming_train_config(
+                    args, data_dir=str(train_dir), start_step=start_step
+                )
             )
+            if getattr(args, "stream_shards", False):
+                weights = dataset_token_weights(
+                    args,
+                    counts_supplier=lambda: remote_unigram_counts(
+                        args.data_repo,
+                        split="train",
+                        cache_dir=args.stream_shard_cache,
+                        log=log,
+                        cache_path=Path(args.stream_shard_cache) / "unigram_counts.npz",
+                    ),
+                )
+            else:
+                weights = dataset_token_weights(
+                    args,
+                    counts_supplier=lambda: streaming_unigram_counts(
+                        str(train_dir), log=log
+                    ),
+                )
+            train_dataset.config.unigram_weights = weights
+            if weights is not None:
+                log(describe_token_weights(args.token_weight_preset, weights))
+        else:
+            train_dataset = WindowDataset(
+                WindowDatasetConfig(
+                    data_dir=str(train_dir),
+                    max_seq_len=args.max_seq_len,
+                    max_segments=args.max_segments,
+                    masking=masking_config(args),
+                    full_reconstruction_weights=full_reconstruction_weights(args),
+                )
+            )
+            weights = dataset_token_weights(
+                args, counts_supplier=lambda: unigram_counts(train_dataset.games)
+            )
+            train_dataset.config.unigram_weights = weights
+            if weights is not None:
+                log(describe_token_weights(args.token_weight_preset, weights))
+        log(f"loading val split from {val_dir} ...")
+        val_games = load_game_pool(
+            Path(val_dir),
+            args.eval_pool_games,
+            prefetch_shards=args.prefetch_shards,
         )
-        weights = dataset_token_weights(
-            args, counts_supplier=lambda: unigram_counts(train_dataset.games)
+        log(
+            f"loaded {len(val_games)} val games "
+            f"(pool cap={args.eval_pool_games}, "
+            f"prefetch_shards={args.prefetch_shards})"
         )
-        train_dataset.config.unigram_weights = weights
-        if weights is not None:
-            log(describe_token_weights(args.token_weight_preset, weights))
-    log(f"loading val split from {val_dir} ...")
-    val_games = load_game_pool(
-        Path(val_dir),
-        args.eval_pool_games,
-        prefetch_shards=args.prefetch_shards,
-    )
-    log(
-        f"loaded {len(val_games)} val games "
-        f"(pool cap={args.eval_pool_games}, "
-        f"prefetch_shards={args.prefetch_shards})"
-    )
     val_dataset = WindowDataset(
         WindowDatasetConfig(
             games=val_games,
@@ -962,7 +1125,12 @@ def main() -> None:
             full_reconstruction_weights=full_reconstruction_weights(args),
         )
     )
-    if getattr(args, "stream_shards", False):
+    if optimized_active:
+        log(
+            f"optimized train shards={len(getattr(train_dataset, 'shards', []))} "
+            f"val games={len(val_dataset)}"
+        )
+    elif getattr(args, "stream_shards", False):
         shards = getattr(train_dataset, "shards", [])
         log(f"train shards={len(shards)} (lazy fetch) val games={len(val_dataset)}")
     else:
@@ -981,7 +1149,33 @@ def main() -> None:
             f"{sum(ids.size for ids in retrieval_benchmark.strategic_queries.values())}"
         )
 
-    if getattr(args, "stream_shards", False):
+    optimized_metadata = None
+    if optimized_active:
+        assert train_layout is not None and val_layout is not None
+        if optimized_remote:
+            assert train_layout.repo is not None
+            train_shards = list_optimized_shards(
+                train_layout.repo,
+                train_layout.source_revision,
+                "train",
+                motif_schema_hash=train_layout.motif_schema_hash,
+                repo_revision=train_layout.repo_revision,
+            )
+            train_provenance = summarize_optimized_shards(train_shards)
+        else:
+            train_provenance = collect_optimized_provenance(train_layout)
+        val_provenance = collect_optimized_provenance(val_layout)
+        optimized_metadata = {
+            "repo": train_layout.repo,
+            "repo_revision": train_layout.repo_revision,
+            "dir": args.optimized_dir,
+            "source_revision": train_layout.source_revision,
+            "motif_schema_hash": train_layout.motif_schema_hash,
+            "read_features": train_layout.read_features,
+            "train": train_provenance,
+            "val": val_provenance,
+        }
+    elif getattr(args, "stream_shards", False):
         remote_shards = getattr(train_dataset, "remote_shards", [])
         train_provenance = {
             "remote_repo": args.data_repo,
@@ -992,9 +1186,10 @@ def main() -> None:
             "total_bytes": sum(size for _, size in remote_shards),
             "total_games": 0,
         }
+        val_provenance = collect_data_provenance(Path(val_dir))
     else:
         train_provenance = collect_data_provenance(Path(train_dir))
-    val_provenance = collect_data_provenance(Path(val_dir))
+        val_provenance = collect_data_provenance(Path(val_dir))
     git_commit = get_git_commit()
 
     tracking_uri = resolve_tracking_uri(args.mlflow_uri)
@@ -1020,6 +1215,7 @@ def main() -> None:
             train_provenance=train_provenance,
             val_provenance=val_provenance,
             git_commit=git_commit,
+            optimized=optimized_metadata,
         )
 
     def upload(path: Path, remote_name: str, step: int, best_loss: float) -> None:
@@ -1175,7 +1371,7 @@ def main() -> None:
                 train_iter = iter(train_loader)
                 batch = next(train_iter)
             micro_batches.append(
-                {k: v.to(device, non_blocking=pin_memory) for k, v in batch.items()}
+                move_batch_to_device(batch, device, non_blocking=pin_memory)
             )
 
         optimizer.zero_grad(set_to_none=True)
