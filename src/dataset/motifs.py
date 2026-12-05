@@ -15,10 +15,13 @@ import hashlib
 import json
 from dataclasses import dataclass
 from enum import Enum
+from itertools import combinations
 from typing import Any
 
 import chess
 import numpy as np
+
+from src.dataset.token_stream import CASTLE_BASE, EP_BASE, castle_token, ep_token
 
 # ---------------------------------------------------------------------------
 # Encoding constants shared with the tests, heads and downstream probes.
@@ -104,10 +107,17 @@ class MotifSpec:
     held_out: bool = False
 
     @property
+    def n_components(self) -> int:
+        """Number of flat components per colour before colour expansion."""
+        if self.kind in (MotifKind.CATEGORICAL, MotifKind.ORDINAL):
+            return 1
+        return self.cardinality
+
+    @property
     def channels(self) -> int:
         """Number of flat channels contributed by this row."""
         colours = 2 if self.scope is MotifScope.PER_COLOUR else 1
-        return colours * self.cardinality
+        return colours * self.n_components
 
 
 @dataclass(frozen=True)
@@ -476,7 +486,7 @@ class MotifSchema:
                     (chess.WHITE, "white"),
                     (chess.BLACK, "black"),
                 ):
-                    for component in range(motif.cardinality):
+                    for component in range(motif.n_components):
                         channels.append(
                             MotifChannel(
                                 motif_id=motif.id,
@@ -491,7 +501,7 @@ class MotifSchema:
                             )
                         )
             else:
-                for component in range(motif.cardinality):
+                for component in range(motif.n_components):
                     channels.append(
                         MotifChannel(
                             motif_id=motif.id,
@@ -537,9 +547,9 @@ class MotifSchema:
                 )
         elif colour is not None:
             raise ValueError(f"Motif {motif_id!r} is global; do not pass a colour")
-        if not 0 <= component < motif.cardinality:
+        if not 0 <= component < motif.n_components:
             raise ValueError(
-                f"Motif {motif_id!r} has {motif.cardinality} components; "
+                f"Motif {motif_id!r} has {motif.n_components} components; "
                 f"got {component}"
             )
 
@@ -549,7 +559,7 @@ class MotifSchema:
                 if candidate.scope is MotifScope.PER_COLOUR:
                     if colour is chess.WHITE:
                         return cursor + component
-                    return cursor + candidate.cardinality + component
+                    return cursor + candidate.n_components + component
                 return cursor + component
             cursor += candidate.channels
         raise AssertionError("motif id disappeared during indexing")
@@ -600,12 +610,1684 @@ class MotifSchema:
         return hashlib.sha256(payload).hexdigest()
 
 
+_CENTRE_SQUARES = (chess.D4, chess.E4, chess.D5, chess.E5)
+_ORTHOGONAL = ((1, 0), (-1, 0), (0, 1), (0, -1))
+_DIAGONAL = ((1, 1), (1, -1), (-1, 1), (-1, -1))
+_SLIDERS = (chess.BISHOP, chess.ROOK, chess.QUEEN)
+
+
+def _square_colour(square: int) -> int:
+    """Return ``SQUARE_COLOUR_LIGHT`` or ``SQUARE_COLOUR_DARK``."""
+    if chess.BB_LIGHT_SQUARES & chess.BB_SQUARES[square]:
+        return SQUARE_COLOUR_LIGHT
+    return SQUARE_COLOUR_DARK
+
+
+def _in_bounds(file: int, rank: int) -> bool:
+    return 0 <= file < 8 and 0 <= rank < 8
+
+
+def _slider_types(df: int, dr: int) -> tuple[int, ...]:
+    if df == 0 or dr == 0:
+        return (chess.ROOK, chess.QUEEN)
+    return (chess.BISHOP, chess.QUEEN)
+
+
+class _MotifComputer:
+    """Reference implementation of the v1 motif catalogue."""
+
+    def __init__(self, board: chess.Board) -> None:
+        self.board = board
+        self._pieces: dict[bool, tuple[int, ...]] = {}
+        self._pawns: dict[bool, tuple[int, ...]] = {}
+        self._counts: dict[bool, dict[int, int]] = {}
+        for colour in (chess.WHITE, chess.BLACK):
+            pieces = tuple(
+                square
+                for square, piece in board.piece_map().items()
+                if piece.color == colour
+            )
+            self._pieces[colour] = pieces
+            counts = {piece_type: 0 for piece_type in PIECE_ORDER}
+            for square in pieces:
+                counts[self.piece(square).piece_type] += 1
+            self._counts[colour] = counts
+            self._pawns[colour] = tuple(
+                square
+                for square in pieces
+                if self.piece(square).piece_type == chess.PAWN
+            )
+        self._pseudo_cache: dict[int, frozenset[int]] = {}
+        self._pseudo_type_cache: dict[bool, dict[int, int]] = {}
+        self._attacked_cache: dict[bool, frozenset[int]] = {}
+        self._material_cache: dict[bool, int] = {}
+        return
+
+    # -- primitive helpers -------------------------------------------------
+
+    def piece(self, square: int) -> chess.Piece:
+        piece = self.board.piece_at(square)
+        if piece is None:
+            raise ValueError(f"No piece on {chess.square_name(square)}")
+        return piece
+
+    def pieces(self, colour: bool, piece_type: int | None = None) -> tuple[int, ...]:
+        if piece_type is None:
+            return self._pieces[colour]
+        return tuple(
+            square
+            for square in self._pieces[colour]
+            if self.piece(square).piece_type == piece_type
+        )
+
+    def pawns(self, colour: bool) -> tuple[int, ...]:
+        return self._pawns[colour]
+
+    def king_square(self, colour: bool) -> int:
+        square = self.board.king(colour)
+        if square is None:
+            raise ValueError("Board has no king")
+        return square
+
+    def material_total(self, colour: bool) -> int:
+        if colour not in self._material_cache:
+            self._material_cache[colour] = sum(
+                PIECE_VALUES[piece_type] * self._counts[colour][piece_type]
+                for piece_type in PIECE_ORDER
+            )
+        return self._material_cache[colour]
+
+    def pseudo(self, square: int) -> frozenset[int]:
+        if square in self._pseudo_cache:
+            return self._pseudo_cache[square]
+        piece = self.piece(square)
+        colour = piece.color
+        if piece.piece_type == chess.PAWN:
+            moves = set()
+            direction = 1 if colour == chess.WHITE else -1
+            rank = chess.square_rank(square)
+            file = chess.square_file(square)
+            one_rank = rank + direction
+            if 0 <= one_rank < 8:
+                one = chess.square(file, one_rank)
+                if self.board.piece_at(one) is None:
+                    moves.add(one)
+                    start_rank = 1 if colour == chess.WHITE else 6
+                    two_rank = rank + 2 * direction
+                    if rank == start_rank and 0 <= two_rank < 8:
+                        two = chess.square(file, two_rank)
+                        if self.board.piece_at(two) is None:
+                            moves.add(two)
+            for target in self.board.attacks(square):
+                occupant = self.board.piece_at(target)
+                if occupant is not None and occupant.color != colour:
+                    moves.add(target)
+                elif occupant is None and target == self.board.ep_square:
+                    moves.add(target)
+        else:
+            own = set(chess.SquareSet(self.board.occupied_co[colour]))
+            moves = set(self.board.attacks(square)) - own
+        frozen = frozenset(moves)
+        self._pseudo_cache[square] = frozen
+        return frozen
+
+    def pseudo_by_type(self, colour: bool) -> dict[int, int]:
+        if colour not in self._pseudo_type_cache:
+            counts = {piece_type: 0 for piece_type in PIECE_ORDER}
+            for square in self._pieces[colour]:
+                counts[self.piece(square).piece_type] += len(self.pseudo(square))
+            self._pseudo_type_cache[colour] = counts
+        return self._pseudo_type_cache[colour]
+
+    def attacked_union(self, colour: bool) -> frozenset[int]:
+        if colour not in self._attacked_cache:
+            squares = set()
+            for square in self._pieces[colour]:
+                squares.update(self.board.attacks(square))
+            self._attacked_cache[colour] = frozenset(squares)
+        return self._attacked_cache[colour]
+
+    def attacked(self, colour: bool, *, exclude_own: bool = False) -> set[int]:
+        squares = set(self.attacked_union(colour))
+        if exclude_own:
+            squares -= set(chess.SquareSet(self.board.occupied_co[colour]))
+        return squares
+
+    def attackers_of(self, square: int, colour: bool) -> tuple[int, ...]:
+        return tuple(
+            attacker
+            for attacker in self._pieces[colour]
+            if square in self.board.attacks(attacker)
+        )
+
+    def ray(self, square: int, df: int, dr: int) -> list[tuple[int, chess.Piece]]:
+        pieces: list[tuple[int, chess.Piece]] = []
+        file = chess.square_file(square) + df
+        rank = chess.square_rank(square) + dr
+        while _in_bounds(file, rank):
+            target = chess.square(file, rank)
+            piece = self.board.piece_at(target)
+            if piece is not None:
+                pieces.append((target, piece))
+            file += df
+            rank += dr
+        return pieces
+
+    def rel_rank(self, square: int, colour: bool) -> int:
+        rank = chess.square_rank(square) + 1
+        return rank if colour == chess.WHITE else 9 - rank
+
+    def advance(self, square: int, colour: bool) -> int | None:
+        rank = chess.square_rank(square) + (1 if colour == chess.WHITE else -1)
+        if not 0 <= rank < 8:
+            return None
+        return chess.square(chess.square_file(square), rank)
+
+    def is_pawn_defended(self, square: int, colour: bool) -> bool:
+        return any(square in self.board.attacks(pawn) for pawn in self.pawns(colour))
+
+    def is_attacked_by_pawn(self, square: int, colour: bool) -> bool:
+        return any(square in self.board.attacks(pawn) for pawn in self.pawns(colour))
+
+    def is_passed(self, square: int, colour: bool) -> bool:
+        file = chess.square_file(square)
+        rank = chess.square_rank(square)
+        for pawn in self.pawns(not colour):
+            pawn_file = chess.square_file(pawn)
+            pawn_rank = chess.square_rank(pawn)
+            if abs(pawn_file - file) > 1:
+                continue
+            if colour == chess.WHITE and pawn_rank > rank:
+                return False
+            if colour == chess.BLACK and pawn_rank < rank:
+                return False
+        return True
+
+    def is_isolated(self, square: int, colour: bool) -> bool:
+        file = chess.square_file(square)
+        return not any(
+            abs(chess.square_file(pawn) - file) == 1 for pawn in self.pawns(colour)
+        )
+
+    def is_connected(self, square: int, colour: bool) -> bool:
+        file = chess.square_file(square)
+        rank = chess.square_rank(square)
+        for pawn in self.pawns(colour):
+            if pawn == square:
+                continue
+            if (
+                abs(chess.square_file(pawn) - file) == 1
+                and abs(chess.square_rank(pawn) - rank) <= 1
+            ):
+                return True
+        return False
+
+    def is_backward(self, square: int, colour: bool) -> bool:
+        file = chess.square_file(square)
+        rank = self.rel_rank(square, colour)
+        neighbours = [
+            pawn
+            for pawn in self.pawns(colour)
+            if pawn != square and abs(chess.square_file(pawn) - file) == 1
+        ]
+        if not neighbours:
+            return False
+        if any(self.rel_rank(pawn, colour) <= rank for pawn in neighbours):
+            return False
+        if self.is_pawn_defended(square, colour):
+            return False
+        target = self.advance(square, colour)
+        if target is None:
+            return False
+        return self.is_attacked_by_pawn(target, not colour)
+
+    def pawn_components(self, colour: bool) -> list[int]:
+        remaining = set(self.pawns(colour))
+        sizes: list[int] = []
+        while remaining:
+            stack = [remaining.pop()]
+            size = 0
+            while stack:
+                square = stack.pop()
+                size += 1
+                file = chess.square_file(square)
+                rank = chess.square_rank(square)
+                for df in (-1, 1):
+                    for dr in (-1, 1):
+                        neighbour_file = file + df
+                        neighbour_rank = rank + dr
+                        if not _in_bounds(neighbour_file, neighbour_rank):
+                            continue
+                        neighbour = chess.square(neighbour_file, neighbour_rank)
+                        if neighbour in remaining:
+                            remaining.remove(neighbour)
+                            stack.append(neighbour)
+            sizes.append(size)
+        return sizes
+
+    def is_outpost_square(self, square: int, colour: bool) -> bool:
+        if not 4 <= self.rel_rank(square, colour) <= 6:
+            return False
+        if not self.is_pawn_defended(square, colour):
+            return False
+        return not self.is_attacked_by_pawn(square, not colour)
+
+    def is_en_prise(self, square: int, colour: bool) -> bool:
+        piece = self.piece(square)
+        attackers = self.attackers_of(square, not colour)
+        if not attackers:
+            return False
+        defenders = self.attackers_of(square, colour)
+        if not defenders:
+            return True
+        cheapest = min(
+            PIECE_VALUES[self.piece(attacker).piece_type] for attacker in attackers
+        )
+        return cheapest < PIECE_VALUES[piece.piece_type]
+
+    def has_luft(self, colour: bool) -> bool:
+        king_file = chess.square_file(self.king_square(colour))
+        wing = range(4, 8) if king_file >= 4 else range(0, 4)
+        return any(
+            chess.square_file(pawn) in wing and self.rel_rank(pawn, colour) >= 3
+            for pawn in self.pawns(colour)
+        )
+
+    def back_rank_weak(self, colour: bool) -> bool:
+        king = self.king_square(colour)
+        home_rank = 0 if colour == chess.WHITE else 7
+        if chess.square_rank(king) != home_rank:
+            return False
+        if self.has_luft(colour):
+            return False
+        for square in self.pieces(not colour):
+            piece = self.piece(square)
+            if piece.piece_type not in (chess.ROOK, chess.QUEEN):
+                continue
+            if chess.square_rank(square) != home_rank:
+                continue
+            if king in self.board.attacks(square):
+                return True
+        return False
+
+    def shield_squares(self, colour: bool) -> tuple[int, ...]:
+        king = self.king_square(colour)
+        file = chess.square_file(king)
+        rank = chess.square_rank(king) + (1 if colour == chess.WHITE else -1)
+        squares = []
+        for df in (-1, 0, 1):
+            target_file = file + df
+            if _in_bounds(target_file, rank):
+                squares.append(chess.square(target_file, rank))
+        return tuple(squares)
+
+    def bishop_long_diagonal(self, square: int, colour: bool) -> bool:
+        file = chess.square_file(square)
+        rank = chess.square_rank(square)
+        on_a1_h8 = file == rank
+        on_h1_a8 = file + rank == 7
+        if not (on_a1_h8 or on_h1_a8):
+            return False
+        if on_a1_h8:
+            df = dr = 1 if colour == chess.WHITE else -1
+        else:
+            df = -1 if colour == chess.WHITE else 1
+            dr = 1 if colour == chess.WHITE else -1
+        file += df
+        rank += dr
+        while _in_bounds(file, rank):
+            piece = self.board.piece_at(chess.square(file, rank))
+            if piece is not None:
+                return piece.color != colour
+            file += df
+            rank += dr
+        return True
+
+    def pin_info(self, colour: bool) -> list[tuple[int, int]]:
+        pins: list[tuple[int, int]] = []
+        for square in self.pieces(colour):
+            piece = self.piece(square)
+            for df, dr in ((1, 0), (0, 1), (1, 1), (1, -1)):
+                forward = self.ray(square, df, dr)
+                backward = self.ray(square, -df, -dr)
+                if not forward or not backward:
+                    continue
+                possibilities = (
+                    (forward[0], backward[0]),
+                    (backward[0], forward[0]),
+                )
+                for (slider_square, slider), (target, protected) in possibilities:
+                    if slider.color == colour:
+                        continue
+                    if slider.piece_type not in _slider_types(df, dr):
+                        continue
+                    if protected.color != colour:
+                        continue
+                    if PIN_VALUES[protected.piece_type] > PIN_VALUES[piece.piece_type]:
+                        pins.append((square, target))
+                        break
+        return pins
+
+    def through_attacks(self, colour: bool) -> list[tuple[int, int, int]]:
+        attacks: list[tuple[int, int, int]] = []
+        for square in self.pieces(colour):
+            piece = self.piece(square)
+            if piece.piece_type not in _SLIDERS:
+                continue
+            directions: tuple[tuple[int, int], ...] = ()
+            if piece.piece_type in (chess.ROOK, chess.QUEEN):
+                directions += _ORTHOGONAL
+            if piece.piece_type in (chess.BISHOP, chess.QUEEN):
+                directions += _DIAGONAL
+            for df, dr in directions:
+                ray = self.ray(square, df, dr)
+                if len(ray) < 2:
+                    continue
+                if ray[0][1].color != colour and ray[1][1].color != colour:
+                    attacks.append((square, ray[0][0], ray[1][0]))
+        return attacks
+
+    # -- family blocks -----------------------------------------------------
+
+    def material_motifs(self, colour: bool) -> dict[str, Any]:
+        own = self._counts[colour]
+        enemy = self._counts[not colour]
+        total = self.material_total(colour)
+        enemy_total = self.material_total(not colour)
+        denominator = total + enemy_total
+        bishops = self.pieces(colour, chess.BISHOP)
+        light = sum(1 for square in bishops if _square_colour(square) == 0)
+        rook_diff = own[chess.ROOK] - enemy[chess.ROOK]
+        minor_diff = (
+            own[chess.KNIGHT]
+            + own[chess.BISHOP]
+            - enemy[chess.KNIGHT]
+            - enemy[chess.BISHOP]
+        )
+        if rook_diff >= 1 and minor_diff <= -1:
+            exchange = 1
+        elif rook_diff <= -1 and minor_diff >= 1:
+            exchange = 2
+        else:
+            exchange = 0
+        kingside = sum(
+            PIECE_VALUES[self.piece(square).piece_type]
+            for square in self.pieces(colour)
+            if chess.square_file(square) >= 4
+        )
+        queenside = sum(
+            PIECE_VALUES[self.piece(square).piece_type]
+            for square in self.pieces(colour)
+            if chess.square_file(square) < 4
+        )
+        return {
+            "MAT-01": total,
+            "MAT-03": sum(
+                own[piece_type]
+                for piece_type in PIECE_ORDER
+                if piece_type != chess.PAWN
+            ),
+            "MAT-04": own[chess.PAWN],
+            "MAT-05": tuple(own[piece_type] for piece_type in PIECE_ORDER),
+            "MAT-06": int(own[chess.BISHOP] >= 2),
+            "MAT-07": own[chess.BISHOP],
+            "MAT-08": (light, len(bishops) - light),
+            "MAT-11": own[chess.KNIGHT],
+            "MAT-12": own[chess.ROOK],
+            "MAT-13": own[chess.QUEEN],
+            "MAT-14": own[chess.ROOK] + own[chess.QUEEN],
+            "MAT-15": own[chess.KNIGHT] + own[chess.BISHOP],
+            "MAT-16": exchange,
+            "MAT-17": int(own[chess.QUEEN] >= 1),
+            "MAT-18": total / denominator if denominator else 0.5,
+            "MAT-19": kingside,
+            "MAT-20": queenside,
+            "MAT-21": int(own[chess.QUEEN] >= 2),
+        }
+
+    def king_motifs(self, colour: bool) -> dict[str, Any]:
+        king = self.king_square(colour)
+        enemy = not colour
+        ring = set(chess.SquareSet(chess.BB_KING_ATTACKS[king]))
+        attackers = self.attackers_of(king, enemy)
+        attacker_types = {piece_type: 0 for piece_type in PIECE_ORDER}
+        for square in attackers:
+            attacker_types[self.piece(square).piece_type] += 1
+        attack_weight = sum(
+            PIECE_VALUES[self.piece(square).piece_type] for square in attackers
+        )
+        near_own = sum(
+            1
+            for square in self.pieces(colour)
+            if square != king and chess.square_distance(square, king) <= 2
+        )
+        near_enemy = sum(
+            1
+            for square in self.pieces(enemy)
+            if chess.square_distance(square, king) <= 2
+        )
+        ring_occupied = sum(1 for square in ring if square in self._pieces[colour])
+        ring_attacked = len(ring & self.attacked(enemy))
+        defended_ring: set[int] = set()
+        for square in self.pieces(colour):
+            if square == king:
+                continue
+            defended_ring.update(self.board.attacks(square))
+        pawn_defended_ring = set()
+        for pawn in self.pawns(colour):
+            pawn_defended_ring.update(self.board.attacks(pawn))
+        holes = ring - set(self._pieces[colour]) - defended_ring
+        shield = self.shield_squares(colour)
+        shield_pawns = sum(
+            1
+            for square in shield
+            if self.board.piece_at(square) is not None
+            and self.piece(square).piece_type == chess.PAWN
+            and self.piece(square).color == colour
+        )
+        king_file = chess.square_file(king)
+        own_pawns_on_file = any(
+            chess.square_file(pawn) == king_file for pawn in self.pawns(colour)
+        )
+        enemy_pawns_on_file = any(
+            chess.square_file(pawn) == king_file for pawn in self.pawns(enemy)
+        )
+        front = self.advance(king, colour)
+        front_pawn = (
+            front is not None
+            and self.board.piece_at(front) is not None
+            and self.piece(front).piece_type == chess.PAWN
+            and self.piece(front).color == colour
+        )
+        enemy_attacks = self.attacked(enemy)
+        escape = sum(1 for square in self.pseudo(king) if square not in enemy_attacks)
+        central = (
+            2 <= chess.square_file(king) <= 5 and 2 <= chess.square_rank(king) <= 5
+        )
+        castled = (colour == chess.WHITE and king in (chess.G1, chess.C1)) or (
+            colour == chess.BLACK and king in (chess.G8, chess.C8)
+        )
+        home = (colour == chess.WHITE and king in (chess.E1, chess.D1)) or (
+            colour == chess.BLACK and king in (chess.E8, chess.D8)
+        )
+        on_edge = chess.square_file(king) in (0, 7) or chess.square_rank(king) in (0, 7)
+        side = KING_KINGSIDE if chess.square_file(king) >= 4 else KING_QUEENSIDE
+        queen_near = any(
+            chess.square_distance(queen, king) <= 2
+            for queen in self.pieces(colour, chess.QUEEN)
+        )
+        smothered = all(
+            self.board.piece_at(square) is not None
+            and self.piece(square).color == colour
+            for square in ring
+        )
+        return {
+            "KIN-01": int(bool(attackers)),
+            "KIN-02": len(attackers),
+            "KIN-03": attack_weight,
+            "KIN-04": tuple(
+                attacker_types[piece_type]
+                for piece_type in (
+                    chess.PAWN,
+                    chess.KNIGHT,
+                    chess.BISHOP,
+                    chess.ROOK,
+                    chess.QUEEN,
+                )
+            ),
+            "KIN-05": int(len(attackers) >= 2),
+            "KIN-06": near_own,
+            "KIN-07": near_enemy,
+            "KIN-08": ring_occupied,
+            "KIN-09": ring_attacked,
+            "KIN-10": len(ring & defended_ring),
+            "KIN-11": len(ring & pawn_defended_ring),
+            "KIN-12": len(holes),
+            "KIN-13": shield_pawns,
+            "KIN-14": len(shield) - shield_pawns,
+            "KIN-15": int(castled),
+            "KIN-16": int(home),
+            "KIN-17": int(central),
+            "KIN-18": int(on_edge),
+            "KIN-19": side,
+            "KIN-22": int(not own_pawns_on_file),
+            "KIN-23": int(not own_pawns_on_file and enemy_pawns_on_file),
+            "KIN-24": int(front_pawn),
+            "KIN-25": int(
+                any(
+                    chess.square_file(rook) == king_file
+                    for rook in self.pieces(colour, chess.ROOK)
+                )
+            ),
+            "KIN-26": int(
+                any(
+                    chess.square_file(piece) == king_file
+                    for piece in self.pieces(enemy)
+                    if self.piece(piece).piece_type in (chess.ROOK, chess.QUEEN)
+                )
+            ),
+            "KIN-27": escape,
+            "KIN-28": len(self.pseudo(king)),
+            "KIN-29": int(queen_near),
+            "KIN-30": int(self.back_rank_weak(colour)),
+            "KIN-31": int(self.has_luft(colour)),
+            "KIN-32": int(smothered),
+        }
+
+    def pawn_motifs(self, colour: bool) -> dict[str, Any]:
+        pawns = self.pawns(colour)
+        enemy_pawns = self.pawns(not colour)
+        file_counts = {file: 0 for file in range(8)}
+        for pawn in pawns:
+            file_counts[chess.square_file(pawn)] += 1
+        doubled = sum(max(0, count - 1) for count in file_counts.values())
+        isolated = sum(1 for pawn in pawns if self.is_isolated(pawn, colour))
+        backward = sum(1 for pawn in pawns if self.is_backward(pawn, colour))
+        passed = [pawn for pawn in pawns if self.is_passed(pawn, colour)]
+        connected = sum(1 for pawn in pawns if self.is_connected(pawn, colour))
+        components = self.pawn_components(colour)
+        chains = sum(1 for size in components if size >= 2)
+        longest = max((size for size in components if size >= 2), default=0)
+        in_chains = sum(size for size in components if size >= 2)
+        islands = 0
+        files = sorted({chess.square_file(pawn) for pawn in pawns})
+        if files:
+            islands = 1
+            for previous, current in zip(files, files[1:]):
+                if current - previous > 1:
+                    islands += 1
+        own_queenside = sum(1 for pawn in pawns if chess.square_file(pawn) < 4)
+        enemy_queenside = sum(1 for pawn in enemy_pawns if chess.square_file(pawn) < 4)
+        own_kingside = sum(1 for pawn in pawns if chess.square_file(pawn) >= 4)
+        enemy_kingside = sum(1 for pawn in enemy_pawns if chess.square_file(pawn) >= 4)
+        central = sum(
+            1
+            for pawn in pawns
+            if chess.square_file(pawn) in (3, 4) and self.rel_rank(pawn, colour) == 4
+        )
+        central_duo = (
+            sum(
+                1
+                for pawn in pawns
+                if chess.square_file(pawn) in (3, 4)
+                and self.rel_rank(pawn, colour) == 4
+            )
+            == 2
+        )
+        in_centre = sum(1 for pawn in pawns if pawn in _CENTRE_SQUARES)
+        advanced = sum(1 for pawn in pawns if self.rel_rank(pawn, colour) >= 5)
+        on_seventh = sum(1 for pawn in pawns if self.rel_rank(pawn, colour) == 7)
+        on_sixth = sum(1 for pawn in pawns if self.rel_rank(pawn, colour) == 6)
+        edge = sum(1 for pawn in pawns if chess.square_file(pawn) in (0, 7))
+        tension = 0
+        for pawn in pawns:
+            attacked = any(
+                pawn in self.board.attacks(enemy_pawn) for enemy_pawn in enemy_pawns
+            )
+            attacks_enemy = any(
+                self.board.piece_at(target) is not None
+                and self.piece(target).color != colour
+                and self.piece(target).piece_type == chess.PAWN
+                for target in self.board.attacks(pawn)
+            )
+            if attacked and attacks_enemy:
+                tension += 1
+        hanging_duo = 0
+        rank_four = [pawn for pawn in pawns if self.rel_rank(pawn, colour) == 4]
+        for first, second in combinations(rank_four, 2):
+            if (
+                chess.square_rank(first) == chess.square_rank(second)
+                and abs(chess.square_file(first) - chess.square_file(second)) == 1
+                and not self.is_pawn_defended(first, colour)
+                and not self.is_pawn_defended(second, colour)
+            ):
+                hanging_duo = 1
+                break
+        holes = 0
+        for square in chess.SQUARES:
+            rel_rank = self.rel_rank(square, colour)
+            if not 2 <= rel_rank <= 6:
+                continue
+            occupant = self.board.piece_at(square)
+            if occupant is not None and occupant.color == colour:
+                continue
+            file = chess.square_file(square)
+            rank = chess.square_rank(square)
+            can_defend = False
+            for pawn in pawns:
+                if abs(chess.square_file(pawn) - file) != 1:
+                    continue
+                pawn_rank = chess.square_rank(pawn)
+                if colour == chess.WHITE and pawn_rank < rank:
+                    can_defend = True
+                if colour == chess.BLACK and pawn_rank > rank:
+                    can_defend = True
+            if not can_defend:
+                holes += 1
+        outpost = any(self.is_outpost_square(pawn, colour) for pawn in pawns)
+        pawn_break = 0
+        for pawn in pawns:
+            for target in self.board.attacks(pawn):
+                occupant = self.board.piece_at(target)
+                if (
+                    occupant is not None
+                    and occupant.color != colour
+                    and occupant.piece_type == chess.PAWN
+                ):
+                    pawn_break = 1
+                    break
+            if pawn_break:
+                break
+            target = self.advance(pawn, colour)
+            if target is None or self.board.piece_at(target) is not None:
+                continue
+            file = chess.square_file(pawn)
+            remaining = any(
+                chess.square_file(other) == file and other != pawn
+                for other in self.pawns(colour) + self.pawns(not colour)
+            )
+            if not remaining:
+                pawn_break = 1
+                break
+        enemy_king_file = chess.square_file(self.king_square(not colour))
+        storm = sum(
+            1
+            for pawn in pawns
+            if 4 <= self.rel_rank(pawn, colour) <= 6
+            and abs(chess.square_file(pawn) - enemy_king_file) <= 2
+        )
+        colour_counts = [0, 0]
+        for pawn in pawns:
+            colour_counts[_square_colour(pawn)] += 1
+        doubled_isolated = sum(
+            1
+            for pawn in pawns
+            if file_counts[chess.square_file(pawn)] > 1
+            and self.is_isolated(pawn, colour)
+        )
+        blocking = set()
+        for bishop in self.pieces(colour, chess.BISHOP):
+            for pawn in pawns:
+                if abs(chess.square_file(bishop) - chess.square_file(pawn)) == abs(
+                    chess.square_rank(bishop) - chess.square_rank(pawn)
+                ):
+                    blocking.add(pawn)
+        candidates = sum(1 for pawn in pawns if self.is_candidate_passed(pawn, colour))
+        protected = sum(1 for pawn in passed if self.is_pawn_defended(pawn, colour))
+        blocked = 0
+        for pawn in passed:
+            target = self.advance(pawn, colour)
+            if target is None:
+                continue
+            occupant = self.board.piece_at(target)
+            if occupant is not None and occupant.color != colour:
+                blocked += 1
+        passed_rank = (
+            max(self.rel_rank(pawn, colour) for pawn in passed) if passed else 0
+        )
+        return {
+            "PAW-01": isolated,
+            "PAW-02": int(isolated > 0),
+            "PAW-03": doubled,
+            "PAW-04": int(doubled > 0),
+            "PAW-05": int(any(count >= 3 for count in file_counts.values())),
+            "PAW-06": backward,
+            "PAW-07": len(passed),
+            "PAW-08": passed_rank,
+            "PAW-09": protected,
+            "PAW-10": blocked,
+            "PAW-11": candidates,
+            "PAW-12": connected,
+            "PAW-13": chains,
+            "PAW-14": longest,
+            "PAW-15": in_chains,
+            "PAW-16": islands,
+            "PAW-17": int(own_queenside > enemy_queenside),
+            "PAW-18": int(own_kingside > enemy_kingside),
+            "PAW-19": central,
+            "PAW-20": int(central_duo),
+            "PAW-21": in_centre,
+            "PAW-22": advanced,
+            "PAW-23": on_seventh,
+            "PAW-24": on_sixth,
+            "PAW-25": edge,
+            "PAW-26": tension,
+            "PAW-27": hanging_duo,
+            "PAW-28": isolated + doubled + backward,
+            "PAW-29": holes,
+            "PAW-30": int(outpost),
+            "PAW-31": pawn_break,
+            "PAW-32": storm,
+            "PAW-33": tuple(colour_counts),
+            "PAW-34": doubled_isolated,
+            "PAW-35": len(blocking),
+        }
+
+    def is_candidate_passed(self, square: int, colour: bool) -> bool:
+        if self.is_passed(square, colour):
+            return False
+        file = chess.square_file(square)
+        rank = chess.square_rank(square)
+        support = sum(
+            1
+            for pawn in self.pawns(colour)
+            if pawn != square and abs(chess.square_file(pawn) - file) <= 1
+        )
+        blockers = 0
+        for pawn in self.pawns(not colour):
+            if abs(chess.square_file(pawn) - file) > 1:
+                continue
+            pawn_rank = chess.square_rank(pawn)
+            ahead = pawn_rank > rank if colour == chess.WHITE else pawn_rank < rank
+            if ahead:
+                blockers += 1
+        return support >= blockers
+
+    def activity_motifs(self, colour: bool) -> dict[str, Any]:
+        knights = self.pieces(colour, chess.KNIGHT)
+        bishops = self.pieces(colour, chess.BISHOP)
+        rooks = self.pieces(colour, chess.ROOK)
+        queen = self.pieces(colour, chess.QUEEN)
+        undeveloped_knights = sum(
+            1 for square in knights if self.on_home_square(square, colour)
+        )
+        undeveloped_bishops = sum(
+            1 for square in bishops if self.on_home_square(square, colour)
+        )
+        enemy = not colour
+        knight_valuable: dict[int, int] = {}
+        knight_attacked: dict[int, int] = {}
+        knight_value = 0
+        for knight in knights:
+            attacked = [
+                target
+                for target in self.board.attacks(knight)
+                if self.board.piece_at(target) is not None
+                and self.piece(target).color == enemy
+            ]
+            valuable = [
+                target
+                for target in attacked
+                if PIECE_VALUES[self.piece(target).piece_type] >= 3
+            ]
+            knight_attacked[knight] = len(attacked)
+            knight_valuable[knight] = len(valuable)
+            knight_value += sum(
+                PIECE_VALUES[self.piece(target).piece_type] for target in attacked
+            )
+        knight_fork = 0
+        for knight in knights:
+            attacked = knight_attacked[knight]
+            valuable = knight_valuable[knight]
+            king_attacked = any(
+                self.piece(target).piece_type == chess.KING
+                for target in self.board.attacks(knight)
+                if self.board.piece_at(target) is not None
+                and self.piece(target).color == enemy
+            )
+            if valuable >= 2 or (king_attacked and attacked >= 2):
+                knight_fork = 1
+                break
+        mobility = self.pseudo_by_type(colour)
+        open_files = {
+            file
+            for file in range(8)
+            if not any(
+                chess.square_file(pawn) == file
+                for pawn in self.pawns(colour) + self.pawns(enemy)
+            )
+        }
+        open_rooks = [rook for rook in rooks if chess.square_file(rook) in open_files]
+        semi_open = {
+            file
+            for file in range(8)
+            if not any(chess.square_file(pawn) == file for pawn in self.pawns(colour))
+            and any(chess.square_file(pawn) == file for pawn in self.pawns(enemy))
+        }
+        doubled_rooks = sum(
+            1
+            for rook in rooks
+            if sum(
+                1
+                for other in rooks
+                if chess.square_file(other) == chess.square_file(rook)
+            )
+            >= 2
+        )
+        connected_rooks = 0
+        for first, second in combinations(rooks, 2):
+            if chess.square_rank(first) != chess.square_rank(second):
+                continue
+            between = chess.SquareSet(chess.between(first, second))
+            if not any(self.board.piece_at(square) is not None for square in between):
+                connected_rooks = 1
+                break
+        passed = [pawn for pawn in self.pawns(colour) if self.is_passed(pawn, colour)]
+        rook_behind = 0
+        for rook in rooks:
+            for pawn in passed:
+                if chess.square_file(rook) != chess.square_file(pawn):
+                    continue
+                behind = (
+                    chess.square_rank(rook) < chess.square_rank(pawn)
+                    if colour == chess.WHITE
+                    else chess.square_rank(rook) > chess.square_rank(pawn)
+                )
+                if behind:
+                    rook_behind = 1
+                    break
+            if rook_behind:
+                break
+        enemy_king = self.king_square(enemy)
+        enemy_king_file = chess.square_file(enemy_king)
+        enemy_king_rank = chess.square_rank(enemy_king)
+        rook_opposite = int(
+            any(
+                chess.square_file(rook) == enemy_king_file
+                or chess.square_rank(rook) == enemy_king_rank
+                for rook in rooks
+            )
+        )
+        long_diagonal = int(
+            any(self.bishop_long_diagonal(bishop, colour) for bishop in bishops)
+        )
+        fianchetto = 0
+        for bishop in bishops:
+            if colour == chess.WHITE and (bishop in (chess.B2, chess.G2)):
+                fianchetto = 1
+            if colour == chess.BLACK and (bishop in (chess.B7, chess.G7)):
+                fianchetto = 1
+            if fianchetto:
+                break
+        outside_chain = 0
+        for bishop in bishops:
+            directions = (
+                ((1, 1), (1, -1)) if colour == chess.WHITE else ((-1, 1), (-1, -1))
+            )
+            blocked = any(
+                any(
+                    piece.piece_type == chess.PAWN and piece.color == colour
+                    for _, piece in self.ray(bishop, df, dr)
+                )
+                for df, dr in directions
+            )
+            if not blocked:
+                outside_chain = 1
+                break
+        pawn_colours = [0, 0]
+        for pawn in self.pawns(colour):
+            pawn_colours[_square_colour(pawn)] += 1
+        good_bishop = 0
+        bad_bishop = 0
+        for bishop in bishops:
+            own_colour = _square_colour(bishop)
+            opposite = 1 - own_colour
+            if pawn_colours[opposite] > pawn_colours[own_colour]:
+                good_bishop = 1
+            if pawn_colours[own_colour] > pawn_colours[opposite]:
+                bad_bishop = 1
+        home_pieces = sum(
+            1
+            for square in self.pieces(colour)
+            if self.piece(square).piece_type != chess.KING
+            and self.on_home_square(square, colour)
+        )
+        queen_developed = int(bool(queen) and not self.on_home_square(queen[0], colour))
+        trapped = sum(
+            1
+            for square in self.pieces(colour)
+            if self.piece(square).piece_type not in (chess.PAWN, chess.KING)
+            and len(self.pseudo(square)) <= 1
+        )
+        enemy_half = sum(
+            1 for square in self.pieces(colour) if self.rel_rank(square, colour) >= 5
+        )
+        enemy_attacks = self.attacked(enemy)
+        undefended = 0
+        defended = 0
+        for square in self.pieces(colour):
+            if self.piece(square).piece_type == chess.KING:
+                continue
+            attacked = square in enemy_attacks
+            supported = bool(self.attackers_of(square, colour))
+            if attacked and not supported:
+                undefended += 1
+            if supported:
+                defended += 1
+        batteries = 0
+        sliders = [
+            square
+            for square in self.pieces(colour)
+            if self.piece(square).piece_type in _SLIDERS
+        ]
+        for first, second in combinations(sliders, 2):
+            aligned = (
+                chess.square_rank(first) == chess.square_rank(second)
+                or chess.square_file(first) == chess.square_file(second)
+                or abs(chess.square_file(first) - chess.square_file(second))
+                == abs(chess.square_rank(first) - chess.square_rank(second))
+            )
+            if not aligned:
+                continue
+            between = chess.SquareSet(chess.between(first, second))
+            if not any(self.board.piece_at(square) is not None for square in between):
+                batteries += 1
+        distance_pieces = [
+            square
+            for square in self.pieces(colour)
+            if self.piece(square).piece_type != chess.KING
+        ]
+        average_distance = (
+            sum(chess.square_distance(square, enemy_king) for square in distance_pieces)
+            / len(distance_pieces)
+            if distance_pieces
+            else 0.0
+        )
+        return {
+            "ACT-01": undeveloped_knights + undeveloped_bishops,
+            "ACT-02": undeveloped_knights,
+            "ACT-03": undeveloped_bishops,
+            "ACT-04": len(knights)
+            + len(bishops)
+            - undeveloped_knights
+            - undeveloped_bishops,
+            "ACT-05": int(
+                any(chess.square_file(knight) in (0, 7) for knight in knights)
+            ),
+            "ACT-06": int(
+                any(
+                    chess.square_file(knight) in (0, 7)
+                    or chess.square_rank(knight) in (0, 7)
+                    for knight in knights
+                )
+            ),
+            "ACT-07": int(
+                any(self.rel_rank(knight, colour) == 3 for knight in knights)
+            ),
+            "ACT-08": int(
+                any(
+                    2 <= chess.square_file(knight) <= 5
+                    and 2 <= chess.square_rank(knight) <= 5
+                    for knight in knights
+                )
+            ),
+            "ACT-09": int(
+                any(self.is_outpost_square(knight, colour) for knight in knights)
+            ),
+            "ACT-10": int(
+                any(
+                    self.is_outpost_square(knight, colour)
+                    and 5 <= self.rel_rank(knight, colour) <= 6
+                    for knight in knights
+                )
+            ),
+            "ACT-11": sum(1 for knight in knights if knight_attacked[knight] >= 2),
+            "ACT-12": sum(1 for knight in knights if knight_valuable[knight] >= 2),
+            "ACT-13": knight_value,
+            "ACT-14": knight_fork,
+            "ACT-15": tuple(mobility[piece_type] for piece_type in PIECE_ORDER),
+            "ACT-16": sum(mobility.values()),
+            "ACT-17": len(open_rooks),
+            "ACT-18": sum(1 for rook in rooks if chess.square_file(rook) in semi_open),
+            "ACT-19": len(open_rooks),
+            "ACT-20": sum(1 for rook in rooks if self.rel_rank(rook, colour) == 7),
+            "ACT-21": doubled_rooks,
+            "ACT-22": connected_rooks,
+            "ACT-23": rook_behind,
+            "ACT-24": rook_opposite,
+            "ACT-25": long_diagonal,
+            "ACT-26": fianchetto,
+            "ACT-27": outside_chain,
+            "ACT-28": good_bishop,
+            "ACT-29": bad_bishop,
+            "ACT-30": home_pieces,
+            "ACT-31": queen_developed,
+            "ACT-32": trapped,
+            "ACT-33": enemy_half,
+            "ACT-34": undefended,
+            "ACT-35": defended,
+            "ACT-36": batteries,
+            "ACT-37": average_distance,
+        }
+
+    def on_home_square(self, square: int, colour: bool) -> bool:
+        file = chess.square_file(square)
+        rank = chess.square_rank(square)
+        piece_type = self.piece(square).piece_type
+        home_rank = 0 if colour == chess.WHITE else 7
+        if piece_type == chess.PAWN:
+            return rank == (1 if colour == chess.WHITE else 6)
+        if piece_type == chess.KNIGHT:
+            return rank == home_rank and file in (1, 6)
+        if piece_type == chess.BISHOP:
+            return rank == home_rank and file in (2, 5)
+        if piece_type == chess.ROOK:
+            return rank == home_rank and file in (0, 7)
+        if piece_type == chess.QUEEN:
+            return rank == home_rank and file == 3
+        if piece_type == chess.KING:
+            return rank == home_rank and file == 4
+        return False
+
+    def line_motifs(self, colour: bool) -> dict[str, Any]:
+        enemy = not colour
+        own_pawn_files = {chess.square_file(pawn) for pawn in self.pawns(colour)}
+        enemy_pawn_files = {chess.square_file(pawn) for pawn in self.pawns(enemy)}
+        half_open = {
+            file
+            for file in range(8)
+            if file not in own_pawn_files and file in enemy_pawn_files
+        }
+        open_files = {
+            file for file in range(8) if file not in own_pawn_files | enemy_pawn_files
+        }
+        heavy = [
+            square
+            for square in self.pieces(colour)
+            if self.piece(square).piece_type in (chess.ROOK, chess.QUEEN)
+        ]
+        heavy_open = [
+            square for square in heavy if chess.square_file(square) in open_files
+        ]
+        bishops = self.pieces(colour, chess.BISHOP)
+        bishop_open = 0
+        for bishop in bishops:
+            blocked = any(
+                any(
+                    piece.piece_type == chess.PAWN
+                    for _, piece in self.ray(bishop, df, dr)
+                )
+                for df, dr in _DIAGONAL
+            )
+            if not blocked:
+                bishop_open += 1
+        attacked = self.attacked(colour)
+        colour_control = [0, 0]
+        for square in attacked:
+            colour_control[_square_colour(square)] += 1
+        pawn_colours = [0, 0]
+        for pawn in self.pawns(colour):
+            pawn_colours[_square_colour(pawn)] += 1
+        weak_colour = 0
+        if pawn_colours[0] > pawn_colours[1] and colour_control[1] < colour_control[0]:
+            weak_colour = 1
+        if pawn_colours[1] > pawn_colours[0] and colour_control[0] < colour_control[1]:
+            weak_colour = 1
+        outposts = sum(
+            1
+            for square in chess.SQUARES
+            if self.is_outpost_square(square, colour)
+            and self.board.piece_at(square) is None
+        )
+        attacker_counts = {square: 0 for square in chess.SQUARES}
+        for square in self.pieces(colour):
+            for target in self.board.attacks(square):
+                attacker_counts[target] += 1
+        max_attackers = max(attacker_counts.values(), default=0)
+        defender_counts = [
+            len(self.attackers_of(square, colour)) for square in self.pieces(colour)
+        ]
+        max_defenders = max(defender_counts, default=0)
+        max_net = max(
+            attacker_counts[square] - len(self.attackers_of(square, enemy))
+            for square in chess.SQUARES
+        )
+        two_plus = sum(1 for count in attacker_counts.values() if count >= 2)
+        three_plus = sum(1 for count in attacker_counts.values() if count >= 3)
+        controlled = len(self.attacked(colour, exclude_own=True))
+        pins = self.pin_info(colour)
+        pinned_squares = {square for square, _ in pins}
+        pins_to_king = len(
+            {
+                square
+                for square, target in pins
+                if self.piece(target).piece_type == chess.KING
+            }
+        )
+        pins_to_queen = len(
+            {
+                square
+                for square, target in pins
+                if self.piece(target).piece_type == chess.QUEEN
+            }
+        )
+        through = self.through_attacks(colour)
+        skewers = len(
+            {
+                square
+                for square, front, back in through
+                if PIECE_VALUES[self.piece(front).piece_type]
+                >= PIECE_VALUES[self.piece(back).piece_type]
+            }
+        )
+        xray = len({square for square, _, _ in through})
+        enemy_king = self.king_square(enemy)
+        line_to_king = 0
+        for square in self.pieces(colour):
+            piece = self.piece(square)
+            if piece.piece_type not in _SLIDERS:
+                continue
+            directions: tuple[tuple[int, int], ...] = ()
+            if piece.piece_type in (chess.ROOK, chess.QUEEN):
+                directions += _ORTHOGONAL
+            if piece.piece_type in (chess.BISHOP, chess.QUEEN):
+                directions += _DIAGONAL
+            for df, dr in directions:
+                ray = self.ray(square, df, dr)
+                for index, (target, _) in enumerate(ray):
+                    if target == enemy_king and index <= 1:
+                        line_to_king += 1
+                        break
+        discovered_check = 0
+        for square in self.pieces(colour):
+            piece = self.piece(square)
+            if piece.piece_type not in _SLIDERS:
+                continue
+            directions = ()
+            if piece.piece_type in (chess.ROOK, chess.QUEEN):
+                directions += _ORTHOGONAL
+            if piece.piece_type in (chess.BISHOP, chess.QUEEN):
+                directions += _DIAGONAL
+            for df, dr in directions:
+                ray = self.ray(square, df, dr)
+                if (
+                    len(ray) >= 2
+                    and ray[0][1].color == colour
+                    and ray[1][0] == enemy_king
+                ):
+                    discovered_check = 1
+                    break
+            if discovered_check:
+                break
+        back_rank = 7 if colour == chess.WHITE else 0
+        back_rank_control = 0
+        for square in heavy:
+            if any(
+                chess.square_rank(target) == back_rank
+                for target in self.board.attacks(square)
+            ):
+                back_rank_control = 1
+                break
+        seventh = 0
+        for square in heavy:
+            if self.rel_rank(square, colour) == 7 or any(
+                self.rel_rank(target, colour) == 7
+                for target in self.board.attacks(square)
+            ):
+                seventh = 1
+                break
+        return {
+            "LIN-02": len(half_open),
+            "LIN-04": len({chess.square_file(square) for square in heavy_open}),
+            "LIN-05": len(heavy_open),
+            "LIN-07": bishop_open,
+            "LIN-08": tuple(colour_control),
+            "LIN-09": weak_colour,
+            "LIN-10": outposts,
+            "LIN-11": max_attackers,
+            "LIN-12": max_defenders,
+            "LIN-13": max_net,
+            "LIN-14": two_plus,
+            "LIN-15": three_plus,
+            "LIN-17": controlled,
+            "LIN-18": len(pinned_squares),
+            "LIN-19": pins_to_king,
+            "LIN-20": pins_to_queen,
+            "LIN-21": skewers,
+            "LIN-22": xray,
+            "LIN-23": line_to_king,
+            "LIN-24": discovered_check,
+            "LIN-25": back_rank_control,
+            "LIN-26": seventh,
+        }
+
+    def tactics_motifs(self, colour: bool) -> dict[str, Any]:
+        enemy = not colour
+        en_prise = sum(
+            1
+            for square in self.pieces(colour)
+            if self.piece(square).piece_type != chess.KING
+            and self.is_en_prise(square, colour)
+        )
+        hanging = 0
+        attacked_pieces = 0
+        defended_under_attack = 0
+        for square in self.pieces(colour):
+            attacked = bool(self.attackers_of(square, enemy))
+            defended = bool(self.attackers_of(square, colour))
+            if attacked:
+                attacked_pieces += 1
+            if (
+                attacked
+                and not defended
+                and self.piece(square).piece_type != chess.KING
+            ):
+                hanging += 1
+            if attacked and defended:
+                defended_under_attack += 1
+        attacked_queen = int(
+            any(
+                bool(self.attackers_of(square, enemy))
+                for square in self.pieces(colour, chess.QUEEN)
+            )
+        )
+        attacked_rook = int(
+            any(
+                bool(self.attackers_of(square, enemy))
+                for square in self.pieces(colour, chess.ROOK)
+            )
+        )
+        attacked_minor = int(
+            any(
+                bool(self.attackers_of(square, enemy))
+                for square in self.pieces(colour, chess.KNIGHT)
+                + self.pieces(colour, chess.BISHOP)
+            )
+        )
+        attacked_pawns = sum(
+            1 for square in self.pawns(colour) if self.attackers_of(square, enemy)
+        )
+        forks = 0
+        for square in self.pieces(colour):
+            if self.piece(square).piece_type == chess.KING:
+                continue
+            target_squares = [
+                target
+                for target in self.board.attacks(square)
+                if self.board.piece_at(target) is not None
+                and self.piece(target).color == enemy
+            ]
+            valuable = [
+                target
+                for target in target_squares
+                if PIECE_VALUES[self.piece(target).piece_type] >= 3
+            ]
+            king_attacked = any(
+                self.piece(target).piece_type == chess.KING for target in target_squares
+            )
+            if len(valuable) >= 2 or (king_attacked and len(target_squares) >= 2):
+                forks += 1
+        double_attacks = 0
+        for square in self.pieces(colour):
+            targets = [
+                target
+                for target in self.board.attacks(square)
+                if self.board.piece_at(target) is not None
+                and self.piece(target).color == enemy
+            ]
+            if len(targets) >= 2:
+                double_attacks += 1
+        discovered = 0
+        for square in self.pieces(colour):
+            piece = self.piece(square)
+            if piece.piece_type not in _SLIDERS:
+                continue
+            directions: tuple[tuple[int, int], ...] = ()
+            if piece.piece_type in (chess.ROOK, chess.QUEEN):
+                directions += _ORTHOGONAL
+            if piece.piece_type in (chess.BISHOP, chess.QUEEN):
+                directions += _DIAGONAL
+            for df, dr in directions:
+                ray = self.ray(square, df, dr)
+                if (
+                    len(ray) >= 2
+                    and ray[0][1].color == colour
+                    and ray[1][1].color == enemy
+                ):
+                    discovered += 1
+        attacked_c = {
+            square for square in self.pieces(colour) if self.attackers_of(square, enemy)
+        }
+        overloaded = 0
+        for defender in self.pieces(colour):
+            defended = sum(
+                1
+                for target in self.board.attacks(defender)
+                if target in attacked_c
+                and target != defender
+                and self.board.piece_at(target) is not None
+                and self.piece(target).color == colour
+            )
+            if defended >= 2:
+                overloaded += 1
+        threats = sum(
+            1
+            for square in self.pieces(enemy)
+            if self.piece(square).piece_type != chess.KING
+            and self.is_en_prise(square, enemy)
+        )
+        return {
+            "TAC-06": en_prise,
+            "TAC-07": hanging,
+            "TAC-08": attacked_pieces,
+            "TAC-09": attacked_queen,
+            "TAC-10": attacked_rook,
+            "TAC-11": attacked_minor,
+            "TAC-12": attacked_pawns,
+            "TAC-13": defended_under_attack,
+            "TAC-14": forks,
+            "TAC-15": double_attacks,
+            "TAC-16": discovered,
+            "TAC-17": overloaded,
+            "TAC-18": threats,
+            "TAC-19": threats - en_prise,
+        }
+
+    def space_motifs(self, colour: bool) -> dict[str, Any]:
+        enemy = not colour
+        attacked = self.attacked(colour)
+        centre_control = sum(1 for square in _CENTRE_SQUARES if square in attacked)
+        centre_occupancy = sum(
+            1 for square in self.pieces(colour) if square in _CENTRE_SQUARES
+        )
+        centre_pawns = sum(1 for pawn in self.pawns(colour) if pawn in _CENTRE_SQUARES)
+        space = sum(
+            1
+            for square in self.attacked(colour, exclude_own=True)
+            if self.rel_rank(square, colour) >= 5
+        )
+        enemy_half = sum(
+            1 for square in self.pieces(colour) if self.rel_rank(square, colour) >= 5
+        )
+        penetration = sum(
+            1 for square in self.pieces(colour) if self.rel_rank(square, colour) >= 6
+        )
+        kingside = sum(
+            1 for square in self.pieces(colour) if chess.square_file(square) >= 4
+        )
+        queenside = sum(
+            1 for square in self.pieces(colour) if chess.square_file(square) < 4
+        )
+        enemy_king = self.king_square(enemy)
+        enemy_ring = set(chess.SquareSet(chess.BB_KING_ATTACKS[enemy_king]))
+        kingside_attackers = sum(
+            1
+            for square in self.pieces(colour)
+            if set(self.board.attacks(square)) & enemy_ring
+        )
+        king = self.king_square(colour)
+        distance_king = min(
+            chess.square_distance(king, square) for square in _CENTRE_SQUARES
+        )
+        queens = self.pieces(colour, chess.QUEEN)
+        distance_queen = chess.square_distance(queens[0], enemy_king) if queens else 0
+        pieces = self.pieces(colour)
+        if len(pieces) >= 2:
+            distances = [
+                chess.square_distance(first, second)
+                for first, second in combinations(pieces, 2)
+            ]
+            compactness = sum(distances) / len(distances)
+        else:
+            compactness = 0.0
+        ranks = [0] * 8
+        for square in pieces:
+            ranks[self.rel_rank(square, colour) - 1] += 1
+        return {
+            "SPA-01": centre_control,
+            "SPA-02": centre_occupancy,
+            "SPA-03": centre_pawns,
+            "SPA-04": space,
+            "SPA-06": enemy_half,
+            "SPA-07": penetration,
+            "SPA-08": kingside,
+            "SPA-09": queenside,
+            "SPA-10": kingside_attackers,
+            "SPA-11": distance_king,
+            "SPA-12": distance_queen,
+            "SPA-13": compactness,
+            "SPA-14": tuple(ranks),
+        }
+
+    def endgame_motifs(self, colour: bool) -> dict[str, Any]:
+        king = self.king_square(colour)
+        mobility = len(self.pseudo(king))
+        distance = min(
+            chess.square_distance(king, square) for square in _CENTRE_SQUARES
+        )
+        activity = mobility + max(0, 4 - distance)
+        return {"END-09": activity}
+
+    # -- assembly ----------------------------------------------------------
+
+    def per_colour(self, colour: bool) -> dict[str, Any]:
+        values: dict[str, Any] = {}
+        values.update(self.material_motifs(colour))
+        values.update(self.king_motifs(colour))
+        values.update(self.pawn_motifs(colour))
+        values.update(self.activity_motifs(colour))
+        values.update(self.line_motifs(colour))
+        values.update(self.tactics_motifs(colour))
+        values.update(self.space_motifs(colour))
+        values.update(self.endgame_motifs(colour))
+        return values
+
+    def total_non_king(self) -> int:
+        return sum(
+            self._counts[colour][piece_type]
+            for colour in (chess.WHITE, chess.BLACK)
+            for piece_type in PIECE_ORDER
+            if piece_type != chess.KING
+        )
+
+    def phase(self) -> int:
+        total = self.total_non_king()
+        if total >= _PHASE_OPENING_MIN_PIECES:
+            return PHASE_OPENING
+        if total >= _PHASE_MIDDLEGAME_MIN_PIECES:
+            return PHASE_MIDDLEGAME
+        return PHASE_ENDGAME
+
+    def endgame_type(self) -> int:
+        total = self.total_non_king()
+        if total >= _PHASE_MIDDLEGAME_MIN_PIECES:
+            return ENDGAME_NONE
+        counts = {
+            piece_type: self._counts[chess.WHITE][piece_type]
+            + self._counts[chess.BLACK][piece_type]
+            for piece_type in PIECE_ORDER
+        }
+        queens = counts[chess.QUEEN]
+        rooks = counts[chess.ROOK]
+        bishops = counts[chess.BISHOP]
+        knights = counts[chess.KNIGHT]
+        pawns = counts[chess.PAWN]
+        minors = bishops + knights
+        if queens == 1 and rooks == 0 and minors == 0 and pawns == 0:
+            return ENDGAME_KQK
+        if rooks == 1 and queens == 0 and minors == 0 and pawns == 0:
+            return ENDGAME_KRK
+        if pawns == 1 and queens == 0 and rooks == 0 and minors == 0:
+            return ENDGAME_KPK
+        if queens > 0:
+            return ENDGAME_QUEEN
+        if rooks > 0:
+            return ENDGAME_ROOK
+        if pawns > 0 and minors == 0:
+            return ENDGAME_PAWN
+        if minors == 1 and pawns == 0:
+            return ENDGAME_MINOR_ONLY
+        if minors > 0:
+            return ENDGAME_MINOR
+        return ENDGAME_OTHER
+
+    def passed_pawn_race(self) -> bool:
+        white = any(
+            self.is_passed(pawn, chess.WHITE) for pawn in self.pawns(chess.WHITE)
+        )
+        black = any(
+            self.is_passed(pawn, chess.BLACK) for pawn in self.pawns(chess.BLACK)
+        )
+        return white and black
+
+    def pawn_race_tempo(self) -> int:
+        colour = self.board.turn
+        enemy = not colour
+        own = [pawn for pawn in self.pawns(colour) if self.is_passed(pawn, colour)]
+        other = [pawn for pawn in self.pawns(enemy) if self.is_passed(pawn, enemy)]
+        if not own or not other:
+            return 0
+        own_steps = min(8 - self.rel_rank(pawn, colour) for pawn in own)
+        other_steps = min(8 - self.rel_rank(pawn, enemy) for pawn in other)
+        return int(own_steps < other_steps)
+
+    def global_(self, per_colour: dict[bool, dict[str, Any]]) -> dict[str, Any]:
+        white_counts = self._counts[chess.WHITE]
+        black_counts = self._counts[chess.BLACK]
+        total = self.total_non_king()
+        white_bishops = self.pieces(chess.WHITE, chess.BISHOP)
+        black_bishops = self.pieces(chess.BLACK, chess.BISHOP)
+        opposite_bishops = 0
+        same_bishops = 0
+        if len(white_bishops) == 1 and len(black_bishops) == 1:
+            if _square_colour(white_bishops[0]) != _square_colour(black_bishops[0]):
+                opposite_bishops = 1
+            else:
+                same_bishops = 1
+        white_king = self.king_square(chess.WHITE)
+        black_king = self.king_square(chess.BLACK)
+        file_gap = abs(chess.square_file(white_king) - chess.square_file(black_king))
+        rank_gap = abs(chess.square_rank(white_king) - chess.square_rank(black_king))
+        opposition = int(
+            (file_gap == 0 and rank_gap == 2) or (rank_gap == 0 and file_gap == 2)
+        )
+        pawns = self.pawns(chess.WHITE) + self.pawns(chess.BLACK)
+        pawn_files = {chess.square_file(pawn) for pawn in pawns}
+        open_files = sum(1 for file in range(8) if file not in pawn_files)
+        white_pawn_files = {chess.square_file(pawn) for pawn in self.pawns(chess.WHITE)}
+        black_pawn_files = {chess.square_file(pawn) for pawn in self.pawns(chess.BLACK)}
+        closed_files = len(white_pawn_files & black_pawn_files)
+        long_diagonals = (
+            tuple(chess.square(index, index) for index in range(8)),
+            tuple(chess.square(7 - index, index) for index in range(8)),
+        )
+        open_diagonals = sum(
+            1
+            for diagonal in long_diagonals
+            if not any(
+                self.board.piece_at(square) is not None
+                and self.piece(square).piece_type == chess.PAWN
+                for square in diagonal
+            )
+        )
+        contested = len(self.attacked(chess.WHITE) & self.attacked(chess.BLACK))
+        legal = self.board.legal_moves.count()
+        captures = list(self.board.generate_legal_captures())
+        checks = 0
+        mate_in_one = 0
+        for move in list(self.board.legal_moves):
+            self.board.push(move)
+            if self.board.is_check():
+                checks += 1
+            if self.board.is_checkmate():
+                mate_in_one = 1
+            self.board.pop()
+        best_capture = 0
+        exchange_available = 0
+        for move in captures:
+            captured = self.captured_value(move)
+            best_capture = max(best_capture, captured)
+            piece = self.board.piece_at(move.from_square)
+            attacker_value = PIECE_VALUES[piece.piece_type] if piece is not None else 0
+            if attacker_value <= captured:
+                exchange_available = 1
+        promotion_available = int(
+            any(move.promotion is not None for move in self.board.legal_moves)
+        )
+        check_evasions = legal if self.board.is_check() else 0
+        zugzwang = int(legal <= 3 and not self.board.is_check() and not captures)
+        queens = white_counts[chess.QUEEN] + black_counts[chess.QUEEN]
+        rooks = white_counts[chess.ROOK] + black_counts[chess.ROOK]
+        knights = white_counts[chess.KNIGHT] + black_counts[chess.KNIGHT]
+        bishops = white_counts[chess.BISHOP] + black_counts[chess.BISHOP]
+        minors = knights + bishops
+        pawns_count = white_counts[chess.PAWN] + black_counts[chess.PAWN]
+        other_non_king = (
+            white_counts[chess.PAWN]
+            + white_counts[chess.KNIGHT]
+            + white_counts[chess.BISHOP]
+            + white_counts[chess.ROOK]
+            + white_counts[chess.QUEEN]
+            + black_counts[chess.PAWN]
+            + black_counts[chess.KNIGHT]
+            + black_counts[chess.BISHOP]
+            + black_counts[chess.ROOK]
+            + black_counts[chess.QUEEN]
+        )
+        return {
+            "MAT-02": per_colour[chess.WHITE]["MAT-01"]
+            - per_colour[chess.BLACK]["MAT-01"],
+            "MAT-09": opposite_bishops,
+            "MAT-10": same_bishops,
+            "MAT-22": total,
+            "KIN-20": opposition,
+            "KIN-21": chess.square_distance(white_king, black_king),
+            "LIN-01": open_files,
+            "LIN-03": closed_files,
+            "LIN-06": open_diagonals,
+            "LIN-16": contested,
+            "TAC-01": legal,
+            "TAC-02": len(captures),
+            "TAC-03": checks,
+            "TAC-04": mate_in_one,
+            "TAC-05": best_capture,
+            "TAC-21": exchange_available,
+            "TAC-22": promotion_available,
+            "TAC-23": check_evasions,
+            "TAC-24": zugzwang,
+            "SPA-05": per_colour[chess.WHITE]["SPA-04"]
+            - per_colour[chess.BLACK]["SPA-04"],
+            "STA-01": TURN_WHITE_CLASS if self.board.turn else TURN_BLACK_CLASS,
+            "STA-02": castle_token(self.board) - CASTLE_BASE,
+            "STA-03": ep_token(self.board) - EP_BASE,
+            "STA-04": self.phase(),
+            "STA-05": int(self.board.is_check()),
+            "STA-06": int(self.board.is_checkmate()),
+            "STA-07": int(self.board.is_stalemate()),
+            "STA-08": int(self.board.is_insufficient_material()),
+            "STA-09": int(self.board.is_game_over()),
+            "END-01": self.endgame_type(),
+            "END-02": int(pawns_count == 0),
+            "END-03": int(total == 0),
+            "END-04": int(queens == 0 and rooks == 0 and minors > 0),
+            "END-05": int(rooks > 0 and queens == 0),
+            "END-06": int(queens > 0 and total <= _REDUCED_MATERIAL_MAX_PIECES),
+            "END-07": int(
+                white_counts[chess.BISHOP] == 1
+                and black_counts[chess.BISHOP] == 1
+                and other_non_king == 2
+                and _square_colour(white_bishops[0]) != _square_colour(black_bishops[0])
+            ),
+            "END-08": int(self.passed_pawn_race()),
+            "END-10": self.pawn_race_tempo(),
+        }
+
+    def captured_value(self, move: chess.Move) -> int:
+        if self.board.is_en_passant(move):
+            return PIECE_VALUES[chess.PAWN]
+        piece = self.board.piece_at(move.to_square)
+        return PIECE_VALUES[piece.piece_type] if piece is not None else 0
+
+
 def extract_features(
     board: chess.Board, schema: MotifSchema | None = None
 ) -> np.ndarray:
-    """Compute the reference motif vector for one board.
-
-    Phase 1 placeholder: the schema is implemented first; the reference
-    extractor lands in the next commit.
-    """
-    raise NotImplementedError("reference motif extractor is not implemented yet")
+    """Compute the reference motif vector for one board."""
+    if schema is None:
+        schema = MotifSchema.default()
+    computer = _MotifComputer(board)
+    per_colour = {
+        colour: computer.per_colour(colour) for colour in (chess.WHITE, chess.BLACK)
+    }
+    global_values = computer.global_(per_colour)
+    values = np.empty(schema.n_features, dtype=np.float32)
+    for index, channel in enumerate(schema.channels):
+        if channel.scope is MotifScope.PER_COLOUR:
+            if channel.colour is None:
+                raise AssertionError("per-colour channel has no colour")
+            source = per_colour[channel.colour]
+        else:
+            source = global_values
+        raw = source[channel.motif_id]
+        values[index] = float(np.asarray(raw).reshape(-1)[channel.component])
+    return values

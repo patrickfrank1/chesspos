@@ -53,9 +53,10 @@ HELD_OUT_CLEAR = frozenset({"MAT-06", "PAW-07", "SPA-02", "STA-05", "END-05"})
 HELD_OUT_SUBTLE = frozenset({"KIN-30", "PAW-06", "ACT-25", "LIN-22", "TAC-17"})
 HELD_OUT_IDS = HELD_OUT_CLEAR | HELD_OUT_SUBTLE
 
-# White/black channels plus multi-component rows. MAT-23 is dropped from v1
-# (plan's proposed default) and the experimental TAC-20 is excluded.
-EXPECTED_FEATURES = 489
+# White/black channels plus explicitly multi-component rows. Categorical and
+# ordinal rows are one class-id channel each; their cardinality is the class
+# count. MAT-23 is dropped from v1 and the experimental TAC-20 is excluded.
+EXPECTED_FEATURES = 426
 
 
 @pytest.fixture
@@ -165,7 +166,7 @@ class TestSchema:
         return
 
     def test_multi_component_cardinalities(self, schema):
-        with given("inventory, passed-rank and castling rows"):
+        with given("an inventory row, an ordinal row and a categorical row"):
             inventory = schema.motifs_by_id["MAT-05"]
             passed_rank = schema.motifs_by_id["PAW-08"]
             castling = schema.motifs_by_id["STA-02"]
@@ -173,16 +174,20 @@ class TestSchema:
         with when("components are looked up"):
             white_pawns = schema.index("MAT-05", chess.WHITE, component=0)
             black_king = schema.index("MAT-05", chess.BLACK, component=5)
-            rank_seven = schema.index("PAW-08", chess.WHITE, component=7)
-            castle_kqkq = schema.index("STA-02", component=15)
+            rank_value = schema.index("PAW-08", chess.WHITE)
+            castle_value = schema.index("STA-02")
 
-        with then("every component has its own channel and out-of-range fails"):
+        with then("count rows expand, class rows stay one channel"):
             assert inventory.cardinality == 6
-            assert passed_rank.cardinality == 8
-            assert castling.cardinality == 16
-            assert len({white_pawns, black_king, rank_seven, castle_kqkq}) == 4
+            assert passed_rank.cardinality == 8  # class count
+            assert castling.cardinality == 16  # class count
+            assert len({white_pawns, black_king, rank_value, castle_value}) == 4
             with pytest.raises(ValueError):
                 schema.index("MAT-05", chess.WHITE, component=6)
+            with pytest.raises(ValueError):
+                schema.index("PAW-08", chess.WHITE, component=1)
+            with pytest.raises(ValueError):
+                schema.index("STA-02", component=1)
             with pytest.raises(ValueError):
                 schema.index("MAT-01", chess.WHITE, component=1)
         return
@@ -700,7 +705,8 @@ class TestTacticsAndTerminalStates:
             assert en_passant == ep_square_token(chess.D6) - EP_BASE
             assert captures == 2  # Bxa6 and exd6 e.p.
             assert best_capture == 1
-            assert white_passed == 1
+            # Black's e7 pawn is still ahead of e5, so neither side is passed.
+            assert white_passed == 0
             assert black_passed == 0
         return
 
@@ -912,12 +918,12 @@ class TestVectorProperties:
 
         with then("White and Black channels exchange for every per-colour row"):
             # A vertical mirror flips square colours, so the light/dark
-            # components of these two rows exchange as well.
-            square_colour_rows = {"MAT-08", "PAW-33"}
+            # components of these rows exchange as well.
+            square_colour_rows = {"MAT-08", "PAW-33", "LIN-08"}
             for motif in schema.motifs:
                 if motif.scope != MotifScope.PER_COLOUR:
                     continue
-                for component in range(motif.cardinality):
+                for component in range(motif.n_components):
                     mirrored_component = component
                     if motif.id in square_colour_rows:
                         mirrored_component = 1 - component
