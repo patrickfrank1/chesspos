@@ -101,7 +101,11 @@ def build_prototype(
     method: str = "mean",
 ) -> np.ndarray:
     """Build an L2-normalised prototype from selected embedding rows."""
-    values = _as_float_matrix(embeddings, "embeddings")
+    values = np.asarray(embeddings)
+    if values.ndim != 2:
+        raise ValueError("embeddings must be a 2D array")
+    if values.shape[0] == 0:
+        raise ValueError("embeddings cannot be empty")
     selected_indices = _as_indices(indices, "indices")
     if selected_indices.size == 0:
         raise ValueError("indices cannot be empty")
@@ -110,7 +114,7 @@ def build_prototype(
     if method not in ("mean", "medoid"):
         raise ValueError("method must be 'mean' or 'medoid'")
 
-    selected = values[selected_indices]
+    selected = np.asarray(values[selected_indices], dtype=np.float64)
     if method == "mean":
         prototype = selected.mean(axis=0)
     else:
