@@ -412,6 +412,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     epoch = 0
     best_val_loss = float("inf")
     history: list[dict[str, object]] = []
+    history_path = output_dir / "history.json"
+    if history_path.exists():
+        history = json.loads(history_path.read_text())
     if args.resume is not None:
         resume = torch.load(args.resume, map_location="cpu", weights_only=False)
         if resume.get("target") != args.target or resume.get("window") != window:
@@ -487,9 +490,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "metrics": metrics,
                 }
                 history.append(entry)
-                (output_dir / "history.json").write_text(
-                    json.dumps(history, indent=2) + "\n"
-                )
+                history_path.write_text(json.dumps(history, indent=2) + "\n")
                 save_checkpoint(
                     output_dir / "last.pt",
                     model,
