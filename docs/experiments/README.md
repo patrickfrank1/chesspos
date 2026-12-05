@@ -36,8 +36,12 @@ children improving. Raw 50/50 probabilities were badly calibrated (ECE up to
 reduces median ECE from 0.0978 to 0.0009 (70/73 themes improve). See
 [theme_classifier_sweep_2026-12-01.md](theme_classifier_sweep_2026-12-01.md).
 
-The next planned experiment asks whether mean critical-position embeddings can
-serve as a simple nearest-neighbour theme classifier. See
+The prototype nearest-neighbour experiment is now complete. Mean bottleneck
+embeddings are a weak standalone theme classifier: at `k=500` mean PR-AUC
+**0.1276** / median **0.0382**, versus flat **0.4643 / 0.4661**; the prototype
+wins **0/73** themes. Neighbourhoods are theme-enriched (26× lift) but unstable
+across seeds (top-50 Jaccard 0.40), and k-means recovers phase clusters rather
+than motives (NMI ≈ 0.008). See
 [embedding_prototype_nn_2026-12-05.md](embedding_prototype_nn_2026-12-05.md).
 
 ## 8:4 autoencoder downstream results (2026-11-30)
@@ -69,6 +73,7 @@ decoder depth is not the fix.
 
 | Date | Report | Topic | Outcome |
 |---|---|---|---|
+| 2026-12-05 | [Prototype nearest-neighbour theme classifier](embedding_prototype_nn_2026-12-05.md) | Mean of `k` critical-position bottleneck embeddings vs a fine-tuned per-theme head | At `k=500`: mean PR-AUC **0.1276** / median **0.0382**, AUROC 0.7086; flat heads score 0.4643 / 0.4661 / 0.9327 and win **73/73** themes. Neighbourhood purity is 26× prevalence but top-50 stability is only 0.40 across seeds; clustering NMI ≈ 0.008. |
 | 2026-12-05 | [Theme-classifier sweep and mate hierarchy](theme_classifier_sweep_2026-12-01.md) | Full fine-tune of the 8:4 autoencoder for all 73 puzzle themes, then a parent→child mate hierarchy | Flat **73/73**, mean PR-AUC 0.4643 / median AUROC 0.9700. Hierarchy improves all 24 mate children: mean full-val PR-AUC **0.5338** vs **0.3440** flat (+0.1898). Prior correction cuts median ECE 0.0978 → 0.0009 (70/73 themes improve). |
 | 2026-11-30 | [Sacrifice head on the decoder readout](sacrifice_decoder_head_2026-11-30.md) | Head on the 8:4 autoencoder's decoder output, so the label trains encoder + bottleneck + decoder; leak-free because the decoder never sees the token ids | **PR-AUC 0.5774 / AUROC 0.9018** vs 0.5694 / 0.8990 for the latent head — a gain inside seed noise, at ~35 % extra time. Whole stack trains stably; the readout is not the bottleneck. |
 | 2026-11-30 | [Sacrifice from the critical position alone](sacrifice_single_position_2026-11-30.md) | Single-position input ablation of the 8:4 autoencoder: `packed[0]` only, full 6.16M corpus, one epoch | **PR-AUC 0.569 / AUROC 0.899** at the critical position, vs 0.303 / 0.753 for the window-trained model on the same set (+0.267 PR-AUC). Ordering verified against the raw CSV. |
@@ -126,6 +131,13 @@ Downstream fine-tunes of the 8:4 autoencoder:
 - `downstream/ae8x4_run/ae8x4/sacrifice_decoder/` — decoder-readout arm
   checkpoint, `metrics.json`, attribution reports
 - `downstream/ae8x4_run/run.log` — full fine-tune log
+
+Prototype nearest-neighbour experiment:
+
+- `downstream/ae8x4_theme_prototypes/embeddings/` — 6.15M × 256 float16 cache
+- `downstream/ae8x4_theme_prototypes/prototypes/` — k × seed prototype matrices
+- `downstream/ae8x4_theme_prototypes/eval/` — classification, purity, stability and figures
+- `downstream/ae8x4_theme_prototypes/clusters/` — cluster assignments, metrics and projection
 
 ## Recurring failure modes
 
