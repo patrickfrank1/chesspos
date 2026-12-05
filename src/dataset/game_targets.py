@@ -45,15 +45,19 @@ def build_game_target_plan(
     records: Sequence[GameOutcome],
     positions_per_game: int = 4,
     window: int = 1,
-    max_start: int = 32,
+    max_start: int | None = None,
     seed: int = 0,
     fixed_start: int | None = None,
 ) -> GameTargetPlan:
-    """Sample window starts per game, or one fixed start for evaluation."""
+    """Sample window starts uniformly across the whole game.
+
+    ``max_start`` optionally caps the earliest window start; ``None`` uses the
+    full game. ``fixed_start`` switches to one deterministic window per game.
+    """
     if window < 1:
         raise ValueError("window must be positive")
-    if max_start < 0:
-        raise ValueError("max_start must be non-negative")
+    if max_start is not None and max_start < 0:
+        raise ValueError("max_start must be non-negative or None")
     if fixed_start is None and positions_per_game < 1:
         raise ValueError("positions_per_game must be positive")
 
@@ -61,7 +65,9 @@ def build_game_target_plan(
     game_index: list[np.ndarray] = []
     starts: list[np.ndarray] = []
     for index, record in enumerate(records):
-        last_start = max(0, min(len(record.segments) - window, max_start))
+        last_start = max(0, len(record.segments) - window)
+        if max_start is not None:
+            last_start = min(last_start, max_start)
         if fixed_start is not None:
             chosen = np.array([min(max(0, fixed_start), last_start)], dtype=np.int16)
         else:

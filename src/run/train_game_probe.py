@@ -70,11 +70,22 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--eval-start",
         type=int,
         default=None,
-        help="0-based window start used for validation/test",
+        help="Optional fixed 0-based start; default samples random positions",
     )
-    parser.add_argument("--train-max-start", type=int, default=32)
+    parser.add_argument(
+        "--train-max-start",
+        type=int,
+        default=None,
+        help="Optional cap on the random start; default uses the whole game",
+    )
     parser.add_argument("--positions-per-game", type=int, default=4)
-    parser.add_argument("--max-steps", type=int, default=50_000)
+    parser.add_argument(
+        "--eval-positions-per-game",
+        type=int,
+        default=4,
+        help="Random validation/test positions sampled per game",
+    )
+    parser.add_argument("--max-steps", type=int, default=100_000)
     parser.add_argument("--eval-every", type=int, default=1_000)
     parser.add_argument(
         "--batch-size",
@@ -141,10 +152,9 @@ def default_window(args: argparse.Namespace) -> int:
     return 1 if args.input == "position" else 16
 
 
-def default_eval_start(args: argparse.Namespace, window: int) -> int:
-    if args.eval_start is not None:
-        return args.eval_start
-    return 15 if window == 1 else 0
+def default_eval_start(args: argparse.Namespace, window: int) -> int | None:
+    del window
+    return args.eval_start
 
 
 def default_batch_size(args: argparse.Namespace, window: int) -> int:
@@ -303,7 +313,7 @@ def save_checkpoint(
     target: str,
     input_mode: str,
     window: int,
-    eval_start: int,
+    eval_start: int | None,
     mean: np.ndarray,
     std: np.ndarray,
     step: int,
@@ -392,8 +402,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     val_plan = build_game_target_plan(
         val_records,
+        positions_per_game=args.eval_positions_per_game,
         window=window,
         max_start=args.train_max_start,
+        seed=args.seed,
         fixed_start=eval_start,
     )
     val_loader = build_loader(
@@ -430,7 +442,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(
         f"target={args.target} input={args.input} window={window} "
-        f"eval_start={eval_start} train={len(train_records)} "
+        f"eval_start={eval_start if eval_start is not None else 'random'} "
+        f"train={len(train_records)} "
         f"val={len(val_records)} batch={batch_size} steps={args.max_steps}",
         flush=True,
     )
@@ -581,8 +594,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         model.head.load_state_dict(best["head_state"])
         test_plan = build_game_target_plan(
             test_records,
+            positions_per_game=args.eval_positions_per_game,
             window=window,
             max_start=args.train_max_start,
+            seed=args.seed,
             fixed_start=eval_start,
         )
         test_loader = build_loader(

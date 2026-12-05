@@ -79,6 +79,24 @@ class TestBuildGameTargetPlan:
             np.testing.assert_array_equal(plan.start, np.array([1, 5], dtype=np.int16))
         return
 
+    def test_full_game_sampling_uses_the_whole_game(self):
+        with given("one long game and no start cap"):
+            records = [make_outcome("long", 40)]
+
+        with when("all positions are sampled"):
+            plan = build_game_target_plan(
+                records,
+                positions_per_game=100,
+                window=1,
+                max_start=None,
+                seed=0,
+            )
+
+        with then("the plan reaches the final position"):
+            assert len(plan) == 40
+            assert int(plan.start.max()) == 39
+        return
+
     def test_same_seed_reproduces_the_plan(self):
         with given("many games and a fixed seed"):
             records = [make_outcome(f"g{index}", 20) for index in range(20)]

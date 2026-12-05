@@ -23,7 +23,6 @@ NUM_WORKERS="${NUM_WORKERS:-12}"
 SEQ_WINDOW="${SEQ_WINDOW:-16}"
 POS_BATCH="${POS_BATCH:-256}"
 SEQ_BATCH="${SEQ_BATCH:-64}"
-POS_START="${POS_START:-15}"
 REMOTE_REPO="${REMOTE_REPO:-patrickfrank1/chess-positions}"
 CACHE="${CACHE:-data/hf-shards}"
 
@@ -42,12 +41,11 @@ run_one() {
     if [ "$input" = "sequence" ]; then
         window="$SEQ_WINDOW"
         batch="$SEQ_BATCH"
-        extra=(--window "$window" --eval-start 0)
     else
         window=1
         batch="$POS_BATCH"
-        extra=(--window 1 --eval-start "$POS_START")
     fi
+    extra=(--window "$window")
 
     local resume_args=()
     if [ -f "$out/last.pt" ]; then
