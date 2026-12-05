@@ -24,6 +24,22 @@ to step 81,600 and was **stopped on 2026-11-23**. A full re-evaluation on a
 1,024-position training probes that suggested a late decline were noise. See
 [attention_autoencoder_6m_2026-11-22.md](attention_autoencoder_6m_2026-11-22.md).
 
+## Theme-classifier sweep and mate hierarchy (2026-12-05)
+
+The 8:4 autoencoder was fully fine-tuned for every one of the 73 Lichess puzzle
+themes on the critical position. The flat sweep finished **73/73** with no
+failures; a 24-child mate hierarchy then improved every mate subtype. Key
+numbers: flat mean PR-AUC **0.4643** / median AUROC **0.9700**; hierarchy mean
+full-validation PR-AUC **0.5338** vs flat **0.3440** (+0.1898), with all 24
+children improving. Raw 50/50 probabilities were badly calibrated (ECE up to
+0.41), so a prior shift to the natural prevalence is now part of the recipe and
+reduces median ECE from 0.0978 to 0.0009 (70/73 themes improve). See
+[theme_classifier_sweep_2026-12-01.md](theme_classifier_sweep_2026-12-01.md).
+
+The next planned experiment asks whether mean critical-position embeddings can
+serve as a simple nearest-neighbour theme classifier. See
+[embedding_prototype_nn_2026-12-05.md](embedding_prototype_nn_2026-12-05.md).
+
 ## 8:4 autoencoder downstream results (2026-11-30)
 
 All four sacrifice variants train the same 6.16M-puzzle corpus and differ in
@@ -53,6 +69,7 @@ decoder depth is not the fix.
 
 | Date | Report | Topic | Outcome |
 |---|---|---|---|
+| 2026-12-05 | [Theme-classifier sweep and mate hierarchy](theme_classifier_sweep_2026-12-01.md) | Full fine-tune of the 8:4 autoencoder for all 73 puzzle themes, then a parent→child mate hierarchy | Flat **73/73**, mean PR-AUC 0.4643 / median AUROC 0.9700. Hierarchy improves all 24 mate children: mean full-val PR-AUC **0.5338** vs **0.3440** flat (+0.1898). Prior correction cuts median ECE 0.0978 → 0.0007. |
 | 2026-11-30 | [Sacrifice head on the decoder readout](sacrifice_decoder_head_2026-11-30.md) | Head on the 8:4 autoencoder's decoder output, so the label trains encoder + bottleneck + decoder; leak-free because the decoder never sees the token ids | **PR-AUC 0.5774 / AUROC 0.9018** vs 0.5694 / 0.8990 for the latent head — a gain inside seed noise, at ~35 % extra time. Whole stack trains stably; the readout is not the bottleneck. |
 | 2026-11-30 | [Sacrifice from the critical position alone](sacrifice_single_position_2026-11-30.md) | Single-position input ablation of the 8:4 autoencoder: `packed[0]` only, full 6.16M corpus, one epoch | **PR-AUC 0.569 / AUROC 0.899** at the critical position, vs 0.303 / 0.753 for the window-trained model on the same set (+0.267 PR-AUC). Ordering verified against the raw CSV. |
 | 2026-11-30 | [Full fine-tune of the 8:4 autoencoder](autoencoder_8x4_finetune_2026-11-30.md) | Every parameter of the 8:4 / latent-256 attention autoencoder trained on sacrifice classification (full 6.16M corpus) and score regression (200k games) | Score held-out R² **0.120** / AUC **0.698** (vs 0.065 / 0.656 material baseline). Sacrifice PR-AUC **0.450** / AUROC **0.827** (vs 0.224 / 0.712 frozen). One epoch sacrificed; three for score, best at epoch 2. |
