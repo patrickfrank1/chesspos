@@ -15,6 +15,7 @@ probes agree on what "depth ``k``" means.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
@@ -43,7 +44,10 @@ def load_checkpoint_model(
 ) -> tuple[dict, AttentionAutoencoderModel]:
     """Load a training checkpoint and rebuild the model in eval mode."""
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    model = build_model(model_config_from_dict(checkpoint["model_config"]))
+    model = cast(
+        AttentionAutoencoderModel,
+        build_model(model_config_from_dict(checkpoint["model_config"])),
+    )
     model.load_state_dict(checkpoint["model_state"])
     return checkpoint, model.to(device).eval()
 
@@ -234,7 +238,7 @@ def residual_drift(
             batch["segment_ids"],
             batch["padding_mask"],
         )
-        if deltas is None:
+        if deltas is None or cosines is None:
             deltas = [[] for _ in range(len(states) - 1)]
             cosines = [[] for _ in range(len(states) - 1)]
         valid = batch["padding_mask"].bool()

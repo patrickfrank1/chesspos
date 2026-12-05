@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Iterator, Sequence
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from torch.utils.data import Dataset
@@ -306,6 +307,292 @@ class RollingVariantPlanner:
         return
 
 
+class SinglePositionPlanner:
+    """One position per puzzle per epoch, at a fixed index, balanced 50/50.
+
+    The windows planner draws subsequences of a puzzle; this one asks the
+    question "can the model classify the critical position alone?". Every
+    negative puzzle contributes exactly one sample per epoch, and positives are
+    drawn with replacement to match that count, so the class ratio is fixed
+    while the negative pool is still traversed exhaustively across epochs.
+    """
+
+    def __init__(
+        self,
+        records: Sequence[PuzzleRecord],
+        position_index: int = 0,
+        positive_fraction: float = 0.5,
+        seed: int = 0,
+    ):
+        if position_index < 0:
+            raise ValueError("position_index must be non-negative")
+        if not 0 < positive_fraction < 1:
+            raise ValueError("positive_fraction must be between 0 and 1")
+
+        self.records = list(records)
+        self.position_index = int(position_index)
+        self.positive_fraction = positive_fraction
+        self.seed = seed
+
+        usable = np.array(
+            [
+                index
+                for index, record in enumerate(self.records)
+                if len(record.segments) > self.position_index
+            ],
+            dtype=np.int32,
+        )
+        labels = np.array(
+            [self.records[int(index)].label for index in usable], dtype=np.int8
+        )
+        self.positive_indices = usable[labels == 1]
+        self.negative_indices = usable[labels == 0]
+        if self.positive_indices.size == 0 or self.negative_indices.size == 0:
+            raise ValueError(
+                "SinglePositionPlanner requires at least one positive and one "
+                "negative puzzle at the requested position"
+            )
+
+        self.n_neg = int(self.negative_indices.size)
+        self.n_pos = int(
+            round(self.n_neg * positive_fraction / (1.0 - positive_fraction))
+        )
+        self._epoch = 0
+        return
+
+    def next_epoch(self) -> EpochPlan:
+        rng = np.random.default_rng([self.seed, self._epoch])
+        positives = self.positive_indices[
+            rng.integers(0, self.positive_indices.size, size=self.n_pos)
+        ]
+        puzzle_index = np.concatenate([positives, self.negative_indices]).astype(
+            np.int32
+        )
+        start = np.full(puzzle_index.size, self.position_index, dtype=np.int16)
+        label = np.concatenate(
+            [
+                np.ones(positives.size, dtype=np.int8),
+                np.zeros(self.n_neg, dtype=np.int8),
+            ]
+        )
+        order = rng.permutation(puzzle_index.size)
+        self._epoch += 1
+        return EpochPlan(
+            puzzle_index=puzzle_index[order],
+            start=start[order],
+            end=start[order].copy(),
+            label=label[order],
+        )
+
+    def state_dict(self) -> dict:
+        return {"epoch": self._epoch}
+
+    def load_state_dict(self, state: dict) -> None:
+        self._epoch = int(state["epoch"])
+        return
+
+
+class BalancedSinglePositionPlanner:
+    """One critical position per puzzle with every positive used each epoch.
+
+    Unlike :class:`SinglePositionPlanner`, which fixes the negative side and
+    samples positives with replacement, this planner fixes the positive side:
+    every positive puzzle contributes exactly one sample per epoch. Negatives
+    are drawn from a rolling permutation to match the positive count, so no
+    negative is reused until the negative pool has been traversed (unless a
+    theme has more positives than negatives, in which case the pool wraps).
+    """
+
+    def __init__(
+        self,
+        records: Sequence[PuzzleRecord],
+        position_index: int = 0,
+        positive_fraction: float = 0.5,
+        seed: int = 0,
+    ):
+        if position_index < 0:
+            raise ValueError("position_index must be non-negative")
+        if not 0 < positive_fraction < 1:
+            raise ValueError("positive_fraction must be between 0 and 1")
+
+        self.records = list(records)
+        self.position_index = int(position_index)
+        self.positive_fraction = positive_fraction
+        self.seed = seed
+
+        usable = np.array(
+            [
+                index
+                for index, record in enumerate(self.records)
+                if len(record.segments) > self.position_index
+            ],
+            dtype=np.int32,
+        )
+        labels = np.array(
+            [self.records[int(index)].label for index in usable], dtype=np.int8
+        )
+        self.positive_indices = usable[labels == 1]
+        self.negative_indices = usable[labels == 0]
+        if self.positive_indices.size == 0 or self.negative_indices.size == 0:
+            raise ValueError(
+                "BalancedSinglePositionPlanner requires at least one positive "
+                "and one negative puzzle at the requested position"
+            )
+
+        self.n_pos = int(self.positive_indices.size)
+        self.n_neg = max(
+            1,
+            int(round(self.n_pos * (1.0 - positive_fraction) / positive_fraction)),
+        )
+        self._epoch = 0
+        self._negative_cycle = 0
+        self._negative_cursor = 0
+        self._negative_permutation = self._make_negative_permutation(0)
+        return
+
+    def _make_negative_permutation(self, cycle: int) -> np.ndarray:
+        rng = np.random.default_rng([self.seed, cycle, 0x9E3779B1])
+        return rng.permutation(self.negative_indices.size).astype(np.int32)
+
+    def _start_new_negative_cycle(self) -> None:
+        self._negative_cycle += 1
+        self._negative_cursor = 0
+        self._negative_permutation = self._make_negative_permutation(
+            self._negative_cycle
+        )
+        return
+
+    def _take_negatives(self, count: int) -> np.ndarray:
+        n_available = int(self.negative_indices.size)
+        if self.n_neg <= n_available:
+            # Keep an epoch inside one cycle so no negative repeats. If the
+            # current cycle cannot supply a full epoch, discard its tail and
+            # start the next cycle at the epoch boundary.
+            if self._negative_cursor + self.n_neg > n_available:
+                self._start_new_negative_cycle()
+            chosen = self._negative_permutation[
+                self._negative_cursor : self._negative_cursor + count
+            ]
+            self._negative_cursor += count
+            return chosen
+
+        chunks: list[np.ndarray] = []
+        filled = 0
+        while filled < count:
+            if self._negative_cursor >= n_available:
+                self._start_new_negative_cycle()
+            take = min(n_available - self._negative_cursor, count - filled)
+            chunks.append(
+                self._negative_permutation[
+                    self._negative_cursor : self._negative_cursor + take
+                ]
+            )
+            filled += take
+            self._negative_cursor += take
+        return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.int32)
+
+    def next_epoch(self) -> EpochPlan:
+        positive_rng = np.random.default_rng([self.seed, self._epoch, 0x85EBCA6B])
+        positives = self.positive_indices[positive_rng.permutation(self.n_pos)]
+        negatives = self.negative_indices[self._take_negatives(self.n_neg)]
+        puzzle_index = np.concatenate([positives, negatives]).astype(np.int32)
+        start = np.full(puzzle_index.size, self.position_index, dtype=np.int16)
+        label = np.concatenate(
+            [
+                np.ones(positives.size, dtype=np.int8),
+                np.zeros(negatives.size, dtype=np.int8),
+            ]
+        )
+        order = np.random.default_rng([self.seed, self._epoch, 0xC2B2AE35]).permutation(
+            puzzle_index.size
+        )
+        self._epoch += 1
+        return EpochPlan(
+            puzzle_index=puzzle_index[order],
+            start=start[order],
+            end=start[order].copy(),
+            label=label[order],
+        )
+
+    def state_dict(self) -> dict:
+        return {
+            "epoch": self._epoch,
+            "negative_cycle": self._negative_cycle,
+            "negative_cursor": self._negative_cursor,
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self._epoch = int(state["epoch"])
+        self._negative_cycle = int(state["negative_cycle"])
+        self._negative_cursor = int(state["negative_cursor"])
+        self._negative_permutation = self._make_negative_permutation(
+            self._negative_cycle
+        )
+        return
+
+
+def build_single_position_plan(
+    records: Sequence[PuzzleRecord], position_index: int = 0
+) -> EpochPlan:
+    """One sample per puzzle at a fixed position, preserving prevalence."""
+    puzzle_index: list[int] = []
+    label: list[int] = []
+    for index, record in enumerate(records):
+        if len(record.segments) <= position_index:
+            continue
+        puzzle_index.append(index)
+        label.append(record.label)
+    positions = np.full(len(puzzle_index), position_index, dtype=np.int16)
+    return EpochPlan(
+        puzzle_index=np.asarray(puzzle_index, dtype=np.int32),
+        start=positions,
+        end=positions.copy(),
+        label=np.asarray(label, dtype=np.int8),
+    )
+
+
+def subsample_plan(plan: EpochPlan, limit: int, seed: int = 0) -> EpochPlan:
+    """Take a class-stratified subset of an epoch plan.
+
+    Used to bound the per-epoch validation cost. The subset keeps the natural
+    class ratio of the original plan and is deterministic for a given seed.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    total = len(plan)
+    if limit >= total:
+        return plan
+    positive = np.flatnonzero(plan.label == 1)
+    negative = np.flatnonzero(plan.label == 0)
+    if positive.size == 0 or negative.size == 0:
+        raise ValueError("subsample_plan requires both classes")
+    if limit < 2:
+        raise ValueError("limit must be at least 2")
+
+    n_pos = int(round(limit * positive.size / total))
+    n_pos = min(max(n_pos, 1), positive.size)
+    n_neg = min(limit - n_pos, negative.size)
+    if n_neg < 1:
+        n_neg = 1
+        n_pos = min(limit - n_neg, positive.size)
+    n_pos = min(limit - n_neg, positive.size)
+
+    rng = np.random.default_rng(seed)
+    chosen = np.concatenate(
+        [
+            rng.choice(positive, size=n_pos, replace=False),
+            rng.choice(negative, size=n_neg, replace=False),
+        ]
+    )
+    rng.shuffle(chosen)
+    return EpochPlan(
+        puzzle_index=plan.puzzle_index[chosen],
+        start=plan.start[chosen],
+        end=plan.end[chosen],
+        label=plan.label[chosen],
+    )
+
+
 def build_epoch_plan(
     records: Sequence[PuzzleRecord],
     positive_fraction: float = 0.5,
@@ -392,13 +679,30 @@ def split_stream(stream: np.ndarray) -> list[np.ndarray]:
 
 
 def load_puzzle_records(
-    data_dir: str | Path, theme: str, limit: int | None = None
+    data_dir: str | Path,
+    theme: str,
+    limit: int | None = None,
+    restrict_theme: str | None = None,
 ) -> list[PuzzleRecord]:
+    """Load records for ``theme``, optionally restricted to a parent theme.
+
+    ``restrict_theme`` keeps only rows where the parent column is 1. This is
+    used for the mate hierarchy: children are trained and validated on puzzles
+    that already satisfy the parent ``mate`` label.
+    """
     records: list[PuzzleRecord] = []
     for path in sorted(Path(data_dir).rglob("*.parquet")):
-        table = pq.read_table(path, columns=["puzzle_id", "packed", theme])
+        columns = ["puzzle_id", "packed", theme]
+        if restrict_theme is not None and restrict_theme != theme:
+            columns.append(restrict_theme)
+        table = pq.read_table(path, columns=columns)
         if theme not in table.schema.names:
             raise ValueError(f"Column {theme!r} not found in {path}")
+        if restrict_theme is not None and restrict_theme != theme:
+            if restrict_theme not in table.schema.names:
+                raise ValueError(f"Column {restrict_theme!r} not found in {path}")
+            mask = table[restrict_theme].to_numpy(zero_copy_only=False) == 1
+            table = table.filter(pa.array(mask))
         puzzle_ids = table.column("puzzle_id").to_pylist()
         labels = table.column(theme).to_pylist()
         packed = table.column("packed").combine_chunks()

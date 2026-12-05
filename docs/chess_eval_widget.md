@@ -164,3 +164,41 @@ shown in UCI notation. Stockfish is GPLv3/AGPL-3.0; the vendored license is in
   about best play.
 - Stockfish in the browser needs a modern browser with WebAssembly, module
   workers, and `SharedArrayBuffer` support.
+
+## The 8:4 autoencoder fine-tunes (2026-12-01)
+
+The three sacrifice variants from the 2026-11-30 experiments can be served side
+by side. Layout each checkpoint under one root using the run-directory
+convention (`<root>/<recipe>/<model>/best.pt`):
+
+```
+data/models/downstream/sacrifice/critical_position/ae8x4/best.pt   # PR-AUC 0.5694
+data/models/downstream/sacrifice/decoder_head/ae8x4/best.pt        # PR-AUC 0.5774
+data/models/downstream/sacrifice/window/ae8x4/best.pt              # 0.3027 at the critical position
+```
+
+```bash
+uv run python -m src.chess_eval --host 127.0.0.1 --port 8017 --device cpu \
+  --model-root data/models/downstream/sacrifice \
+  --puzzle-data-dir data/processed/puzzles
+```
+
+Open <http://127.0.0.1:8017>, choose a **Sacrifice samples** entry, select a
+checkpoint, then **Attribution → Occlusion → Explain**.
+
+Position indices in the sample dropdown: `start` is the setup board (the CSV
+`FEN`, not an input to the classifier); `move 1/N` is the **critical position**
+(`packed[0]`), the one the sacrifice model was trained on. Later moves show the
+solution after the sacrifice has been played.
+
+The same attribution can be requested without the browser:
+
+```bash
+curl -s -X POST http://127.0.0.1:8017/api/attribution \
+  -H 'content-type: application/json' \
+  -d '{"start_fen":"5r1k/pp1P2bp/6p1/3Q4/8/2N5/PP3qPP/R6K b - - 0 1",
+       "moves":[], "model_id":"data/models/downstream/sacrifice/critical_position/ae8x4/best.pt",
+       "method":"occlusion", "occlusion":"mask", "samples":128, "seed":0}'
+```
+
+On CPU a prediction takes ~0.3 s and a full 64-square occlusion ~0.6 s.

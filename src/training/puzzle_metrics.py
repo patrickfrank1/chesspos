@@ -72,6 +72,31 @@ def _threshold_metrics(
     }
 
 
+def _best_threshold(scores: np.ndarray, labels: np.ndarray) -> dict[str, float]:
+    """F1-optimal threshold in one sorted sweep (O(n log n))."""
+    n_pos = int(labels.sum())
+    if n_pos == 0:
+        return _threshold_metrics(scores, labels, float(scores.max()))
+    order = np.argsort(-scores, kind="mergesort")
+    sorted_scores = scores[order]
+    sorted_labels = labels[order].astype(np.float64)
+    true_positives = np.cumsum(sorted_labels)
+    false_positives = np.cumsum(1.0 - sorted_labels)
+    ends = np.r_[np.flatnonzero(np.diff(sorted_scores) != 0), scores.size - 1]
+    precision = true_positives[ends] / (true_positives[ends] + false_positives[ends])
+    recall = true_positives[ends] / n_pos
+    denominator = precision + recall
+    f1 = np.divide(
+        2.0 * precision * recall,
+        denominator,
+        out=np.zeros_like(precision),
+        where=denominator > 0,
+    )
+    best_index = int(np.argmax(f1))
+    threshold = float(sorted_scores[ends[best_index]])
+    return _threshold_metrics(scores, labels, threshold)
+
+
 def binary_metrics(
     scores: np.ndarray | list[float],
     labels: np.ndarray | list[int],
@@ -86,15 +111,7 @@ def binary_metrics(
         raise ValueError("cannot compute metrics on an empty set")
 
     if threshold is None:
-        candidates = np.unique(scores)[::-1]
-        best = _threshold_metrics(scores, labels, float(candidates[0]))
-        for candidate in candidates[1:]:
-            current = _threshold_metrics(scores, labels, float(candidate))
-            if (current["f1"], current["threshold"]) > (
-                best["f1"],
-                best["threshold"],
-            ):
-                best = current
+        best = _best_threshold(scores, labels)
     else:
         best = _threshold_metrics(scores, labels, float(threshold))
 

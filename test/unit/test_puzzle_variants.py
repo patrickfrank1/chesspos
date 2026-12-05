@@ -1,19 +1,26 @@
 from __future__ import annotations
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from bdd import given, then, when
 from src.dataset.puzzle_variants import (
+    BalancedSinglePositionPlanner,
     EpochPlan,
     PuzzleRecord,
     PuzzleVariantDataset,
     RollingVariantPlanner,
+    SinglePositionPlanner,
     build_epoch_plan,
+    build_single_position_plan,
     collate_variants,
     iter_variants,
+    load_puzzle_records,
     pack_segments,
     split_for_puzzle,
     split_stream,
+    subsample_plan,
     variant_count,
 )
 from src.dataset.token_stream import CLS, PAD, SEP
@@ -387,4 +394,279 @@ class TestSplit:
         with then("roughly 20% land in validation"):
             ratio = splits.count("val") / len(splits)
             assert 0.18 < ratio < 0.22
+        return
+
+
+class TestSinglePositionPlan:
+    def test_validation_plan_uses_one_position_per_puzzle(self):
+        with given("records with different sequence lengths"):
+            records = make_records()
+
+        with when("the single-position validation plan is built"):
+            plan = build_single_position_plan(records, position_index=0)
+
+        with then("every usable puzzle contributes exactly one sample"):
+            assert len(plan) == len(records)
+            assert np.all(plan.start == 0)
+            assert np.all(plan.end == 0)
+            assert list(plan.puzzle_index) == list(range(len(records)))
+            assert list(plan.label) == [record.label for record in records]
+        return
+
+    def test_validation_plan_skips_puzzles_shorter_than_the_index(self):
+        with given("records whose first two puzzles have at most two positions"):
+            records = make_records()
+
+        with when("the plan asks for the third position"):
+            plan = build_single_position_plan(records, position_index=2)
+
+        with then("only puzzles with at least three positions are kept"):
+            kept = {records[int(index)].puzzle_id for index in plan.puzzle_index}
+            assert kept == {"p0", "p2", "n1"}
+            assert np.all(plan.start == 2)
+        return
+
+    def test_planner_balances_and_uses_each_negative_once(self):
+        with given("three positives and four negatives"):
+            records = make_records()
+            planner = SinglePositionPlanner(records, position_index=0, seed=17)
+
+        with when("one epoch plan is built"):
+            plan = planner.next_epoch()
+
+        with then("classes are balanced and no negative repeats"):
+            assert int(plan.label.sum()) == len(plan) - int(plan.label.sum())
+            negatives = plan.puzzle_index[plan.label == 0]
+            assert sorted(negatives.tolist()) == [3, 4, 5, 6]
+            positives = set(plan.puzzle_index[plan.label == 1].tolist())
+            assert positives <= {0, 1, 2}
+            assert np.all(plan.start == 0) and np.all(plan.end == 0)
+        return
+
+    def test_planner_is_deterministic_and_advances_its_state(self):
+        with given("two planners with the same seed"):
+            records = make_records()
+            first = SinglePositionPlanner(records, seed=17)
+            second = SinglePositionPlanner(records, seed=17)
+
+        with when("the first planner runs two epochs and the second resumes it"):
+            plan_a1 = first.next_epoch()
+            plan_a2 = first.next_epoch()
+            state = first.state_dict()
+            second.load_state_dict({"epoch": 1})
+            plan_b2 = second.next_epoch()
+
+        with then("epochs differ but a restored planner reproduces the next one"):
+            assert not np.array_equal(plan_a1.puzzle_index, plan_a2.puzzle_index)
+            assert np.array_equal(plan_a2.puzzle_index, plan_b2.puzzle_index)
+            assert state == {"epoch": 2}
+        return
+
+    def test_planner_rejects_a_missing_class_or_bad_index(self):
+        with given("records without positives"):
+            records = [make_record("n0", 2, 0), make_record("n1", 2, 0)]
+
+        with when("a planner is requested"):
+            errors = []
+            try:
+                SinglePositionPlanner(records, position_index=0)
+            except ValueError as error:
+                errors.append(error)
+            try:
+                SinglePositionPlanner(make_records(), position_index=-1)
+            except ValueError as error:
+                errors.append(error)
+
+        with then("both invalid configurations raise"):
+            assert len(errors) == 2
+        return
+
+    def test_dataset_item_packs_the_requested_single_position(self):
+        with given("a plan over the second position of a three-position puzzle"):
+            records = make_records()
+            plan = build_single_position_plan(records, position_index=1)
+            dataset = PuzzleVariantDataset(records, plan)
+
+        with when("one sample is built"):
+            sample = dataset[0]
+            expected = pack_segments([records[0].segments[1]])
+
+        with then("the row contains that position alone"):
+            assert np.array_equal(sample["tokens"], expected[0])
+            assert sample["label"] == records[0].label
+            assert sample["tokens"][0] == CLS
+            assert sample["tokens"][-1] == SEP
+        return
+
+
+class TestBalancedSinglePositionPlanner:
+    def test_uses_every_positive_once_and_draws_an_equal_number_of_negatives(self):
+        with given("three positives and four negatives"):
+            records = make_records()
+            planner = BalancedSinglePositionPlanner(records, position_index=0, seed=17)
+
+        with when("one epoch plan is built"):
+            plan = planner.next_epoch()
+
+        with then("all positives appear once and the classes are balanced"):
+            positives = sorted(plan.puzzle_index[plan.label == 1].tolist())
+            negatives = plan.puzzle_index[plan.label == 0].tolist()
+            assert positives == [0, 1, 2]
+            assert len(negatives) == 3
+            assert len(set(negatives)) == 3
+            assert set(negatives) <= {3, 4, 5, 6}
+            assert np.all(plan.start == 0) and np.all(plan.end == 0)
+        return
+
+    def test_rolls_negatives_without_repeating_until_the_pool_is_exhausted(self):
+        with given("two positives and eight negatives"):
+            records = [make_record(f"p{index}", 1, 1) for index in range(2)] + [
+                make_record(f"n{index}", 1, 0) for index in range(8)
+            ]
+            planner = BalancedSinglePositionPlanner(records, seed=17)
+
+        with when("four epochs are planned"):
+            negative_seen = []
+            positive_seen = []
+            for _ in range(4):
+                plan = planner.next_epoch()
+                positive_seen.append(
+                    sorted(plan.puzzle_index[plan.label == 1].tolist())
+                )
+                negative_seen.extend(plan.puzzle_index[plan.label == 0].tolist())
+
+        with then("each positive appears every epoch and all negatives are used once"):
+            assert positive_seen == [[0, 1]] * 4
+            assert sorted(negative_seen) == list(range(2, 10))
+        return
+
+    def test_repeats_negatives_when_positives_outnumber_them(self):
+        with given("four positives and two negatives"):
+            records = [make_record(f"p{index}", 1, 1) for index in range(4)] + [
+                make_record(f"n{index}", 1, 0) for index in range(2)
+            ]
+            planner = BalancedSinglePositionPlanner(records, seed=17)
+
+        with when("one epoch plan is built"):
+            plan = planner.next_epoch()
+
+        with then("the plan is balanced and every negative is still used"):
+            assert int(plan.label.sum()) == 4
+            negatives = plan.puzzle_index[plan.label == 0].tolist()
+            assert len(negatives) == 4
+            assert set(negatives) == {4, 5}
+        return
+
+    def test_is_deterministic_and_resumes_from_its_state(self):
+        with given("two planners with the same seed"):
+            records = make_records()
+            first = BalancedSinglePositionPlanner(records, seed=17)
+            second = BalancedSinglePositionPlanner(records, seed=17)
+
+        with when("the first planner saves state and advances, the second resumes"):
+            first.next_epoch()
+            state = first.state_dict()
+            expected = first.next_epoch()
+            second.load_state_dict(state)
+            restored = second.next_epoch()
+
+        with then("the restored planner reproduces the next epoch"):
+            assert np.array_equal(expected.puzzle_index, restored.puzzle_index)
+            assert np.array_equal(expected.label, restored.label)
+            assert state["epoch"] == 1
+        return
+
+    def test_skips_puzzles_shorter_than_the_requested_position(self):
+        with given("records whose first two positives have one position"):
+            records = [
+                make_record("short", 1, 1),
+                make_record("long", 3, 1),
+                make_record("neg", 3, 0),
+            ]
+            planner = BalancedSinglePositionPlanner(records, position_index=2, seed=17)
+
+        with when("one epoch plan is built"):
+            plan = planner.next_epoch()
+
+        with then("only the long positive is usable"):
+            assert list(plan.puzzle_index[plan.label == 1]) == [1]
+            assert np.all(plan.start == 2)
+        return
+
+    def test_rejects_missing_class_or_bad_index(self):
+        with given("records without positives and a negative position index"):
+            records = [make_record("n0", 2, 0), make_record("n1", 2, 0)]
+
+        with when("a planner is requested"):
+            errors = []
+            try:
+                BalancedSinglePositionPlanner(records, position_index=0)
+            except ValueError as error:
+                errors.append(error)
+            try:
+                BalancedSinglePositionPlanner(make_records(), position_index=-1)
+            except ValueError as error:
+                errors.append(error)
+
+        with then("both invalid configurations raise"):
+            assert len(errors) == 2
+        return
+
+
+class TestSubsamplePlan:
+    def test_keeps_the_class_ratio_and_is_deterministic(self):
+        with given("a balanced plan over one hundred puzzles"):
+            records = [make_record(f"p{index}", 1, 1) for index in range(50)] + [
+                make_record(f"n{index}", 1, 0) for index in range(50)
+            ]
+            plan = build_epoch_plan(records, positive_fraction=0.5, seed=3)
+
+        with when("a twenty-sample stratified subset is drawn twice"):
+            first = subsample_plan(plan, limit=20, seed=17)
+            second = subsample_plan(plan, limit=20, seed=17)
+
+        with then("the subset is balanced, in bounds and reproducible"):
+            assert len(first) == 20
+            assert 8 <= int(first.label.sum()) <= 12
+            assert np.array_equal(first.puzzle_index, second.puzzle_index)
+            assert np.all(first.puzzle_index >= 0)
+            assert np.all(first.puzzle_index < len(records))
+        return
+
+    def test_returns_the_original_plan_when_the_limit_is_large(self):
+        with given("a small plan and a limit above its size"):
+            records = make_records()
+            plan = build_epoch_plan(records, seed=3)
+
+        with when("the plan is subsampled"):
+            result = subsample_plan(plan, limit=len(plan) + 10, seed=17)
+
+        with then("the original plan is returned unchanged"):
+            assert result is plan
+        return
+
+
+class TestRestrictedRecordLoading:
+    def test_restrict_theme_keeps_only_parent_positive_rows(self, tmp_path):
+        with given("a tiny shard with mate and smotheredMate labels"):
+            segment = np.array([10, 11, 12], dtype=np.int16)
+            packed = pack_segments([segment])[0].tolist()
+            table = pa.table(
+                {
+                    "puzzle_id": pa.array(["m1", "m2", "n1"], type=pa.string()),
+                    "packed": pa.array([packed] * 3, type=pa.list_(pa.int16())),
+                    "mate": pa.array([1, 1, 0], type=pa.int8()),
+                    "smotheredMate": pa.array([1, 0, 0], type=pa.int8()),
+                }
+            )
+            pq.write_table(table, tmp_path / "part.parquet")
+
+        with when("the child records are loaded with the mate restriction"):
+            records = load_puzzle_records(
+                tmp_path, "smotheredMate", restrict_theme="mate"
+            )
+
+        with then("only mate puzzles remain and the child label is preserved"):
+            assert [record.puzzle_id for record in records] == ["m1", "m2"]
+            assert [record.label for record in records] == [1, 0]
         return

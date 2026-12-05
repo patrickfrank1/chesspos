@@ -3,20 +3,24 @@ from __future__ import annotations
 import math
 from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 from torch import nn
 
 from src.modeling.frozen import (
     FEATURE_RECIPES,
+    GRADIENT_RECIPES,
     embedding_dim,
     encoder_embeddings,
     freeze_encoder,
 )
+from src.modeling.interfaces import EmbeddingEncoder
 from src.modeling.token_pool import TokenPool, TokenPoolConfig
 from src.modeling.transformer import MaskedStreamTransformer
 
 POOLING_MODES = ("mean", "attention")
+OUTPUT_ACTIVATIONS = ("tanh", "linear")
 
 
 @dataclass
@@ -26,6 +30,8 @@ class ScoreHeadConfig:
     dropout: float = 0.0
     pooling: str = "mean"
     state_features: int = 0
+    output_dim: int = 1
+    output_activation: str = "tanh"
 
     def __post_init__(self) -> None:
         if self.d_model <= 0:
@@ -38,6 +44,10 @@ class ScoreHeadConfig:
             raise ValueError(f"pooling must be one of {POOLING_MODES}")
         if self.state_features < 0:
             raise ValueError("state_features must be non-negative")
+        if self.output_dim < 1:
+            raise ValueError("output_dim must be positive")
+        if self.output_activation not in OUTPUT_ACTIVATIONS:
+            raise ValueError(f"output_activation must be one of {OUTPUT_ACTIVATIONS}")
         return
 
 
@@ -56,10 +66,10 @@ class ScoreHead(nn.Module):
         in_features = config.d_model + config.state_features
         if config.hidden_dim is None:
             self.projection = None
-            self.classifier = nn.Linear(in_features, 1)
+            self.classifier = nn.Linear(in_features, config.output_dim)
         else:
             self.projection = nn.Linear(in_features, config.hidden_dim)
-            self.classifier = nn.Linear(config.hidden_dim, 1)
+            self.classifier = nn.Linear(config.hidden_dim, config.output_dim)
         # Start near a draw instead of inside the tanh saturation region.
         nn.init.normal_(self.classifier.weight, std=0.01)
         nn.init.zeros_(self.classifier.bias)
@@ -108,7 +118,12 @@ class ScoreHead(nn.Module):
             hidden = torch.cat([hidden, features.to(hidden.dtype)], dim=-1)
         if self.projection is not None:
             hidden = self.dropout(self.activation(self.projection(hidden)))
-        return torch.tanh(self.classifier(hidden).squeeze(-1))
+        logits = self.classifier(hidden)
+        if self.config.output_dim == 1:
+            logits = logits.squeeze(-1)
+        if self.config.output_activation == "tanh":
+            return torch.tanh(logits)
+        return logits
 
 
 class FrozenEncoderScore(nn.Module):
@@ -116,7 +131,7 @@ class FrozenEncoderScore(nn.Module):
 
     def __init__(
         self,
-        encoder: MaskedStreamTransformer,
+        encoder: nn.Module,
         head: ScoreHead,
         feature: str = "native",
         unfreeze_last_block: bool = False,
@@ -139,10 +154,10 @@ class FrozenEncoderScore(nn.Module):
         native_finetuning = bool(getattr(encoder, "supports_native_finetuning", False))
         if unfreeze_last_block and feature != "full":
             raise ValueError("fine-tuning the last block requires feature='full'")
-        if unfreeze_all and feature != "full" and not native_finetuning:
+        if unfreeze_all and feature not in GRADIENT_RECIPES and not native_finetuning:
             raise ValueError(
-                "fine-tuning requires feature='full': the native embedding "
-                "runs under torch.no_grad()"
+                f"fine-tuning requires feature in {GRADIENT_RECIPES}: the native "
+                "embedding runs under torch.no_grad()"
             )
         self.encoder = encoder
         self.head = head
@@ -150,8 +165,9 @@ class FrozenEncoderScore(nn.Module):
         self.unfreeze_last_block = unfreeze_last_block
         self.unfreeze_all = unfreeze_all
         self.token_pooling = token_pooling
+        config = cast(EmbeddingEncoder, encoder).config
         self.isolated = feature in ("native", "native_positions") and bool(
-            getattr(encoder.config, "content_pooling", False)
+            getattr(config, "content_pooling", False)
         )
         if token_pooling == "attention" and not hasattr(encoder, "token_states"):
             raise ValueError(
@@ -173,9 +189,10 @@ class FrozenEncoderScore(nn.Module):
                 parameter.requires_grad = True
             self.encoder.train()
         elif unfreeze_last_block:
-            for parameter in self.encoder.blocks[-1].parameters():
+            trunk = cast(MaskedStreamTransformer, self.encoder)
+            for parameter in trunk.blocks[-1].parameters():
                 parameter.requires_grad = True
-            for parameter in self.encoder.ln_final.parameters():
+            for parameter in trunk.ln_final.parameters():
                 parameter.requires_grad = True
             self.encoder.train()
         else:
@@ -212,7 +229,7 @@ class FrozenEncoderScore(nn.Module):
             if padding_mask is None:
                 padding_mask = tokens.ne(0)
             with grad_context:
-                hidden = self.encoder.token_states(
+                hidden = getattr(self.encoder, "token_states")(
                     tokens,
                     segment_ids,
                     padding_mask,

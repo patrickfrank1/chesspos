@@ -3,11 +3,17 @@ from __future__ import annotations
 import math
 from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 from torch import nn
 
-from src.modeling.frozen import FEATURE_RECIPES, encoder_embeddings, freeze_encoder
+from src.modeling.frozen import (
+    FEATURE_RECIPES,
+    GRADIENT_RECIPES,
+    encoder_embeddings,
+    freeze_encoder,
+)
 from src.modeling.transformer import MaskedStreamTransformer
 
 
@@ -93,7 +99,7 @@ class FrozenEncoderClassifier(nn.Module):
 
     def __init__(
         self,
-        encoder: MaskedStreamTransformer,
+        encoder: nn.Module,
         head: PoolingClassifier,
         feature: str = "native",
         unfreeze_last_block: bool = False,
@@ -111,10 +117,10 @@ class FrozenEncoderClassifier(nn.Module):
         native_finetuning = bool(getattr(encoder, "supports_native_finetuning", False))
         if unfreeze_last_block and feature != "full":
             raise ValueError("fine-tuning the last block requires feature='full'")
-        if unfreeze_all and feature != "full" and not native_finetuning:
+        if unfreeze_all and feature not in GRADIENT_RECIPES and not native_finetuning:
             raise ValueError(
-                "fine-tuning requires feature='full': the native embedding "
-                "runs under torch.no_grad()"
+                f"fine-tuning requires feature in {GRADIENT_RECIPES}: the native "
+                "embedding runs under torch.no_grad()"
             )
         self.encoder = encoder
         self.head = head
@@ -127,9 +133,10 @@ class FrozenEncoderClassifier(nn.Module):
                 parameter.requires_grad = True
             self.encoder.train()
         elif unfreeze_last_block:
-            for parameter in self.encoder.blocks[-1].parameters():
+            trunk = cast(MaskedStreamTransformer, self.encoder)
+            for parameter in trunk.blocks[-1].parameters():
                 parameter.requires_grad = True
-            for parameter in self.encoder.ln_final.parameters():
+            for parameter in trunk.ln_final.parameters():
                 parameter.requires_grad = True
             self.encoder.train()
         else:

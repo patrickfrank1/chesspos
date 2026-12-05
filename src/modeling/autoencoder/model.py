@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from src.dataset.token_stream import PAD
+from src.dataset.token_stream import EMPTY, PAD
 from src.modeling.autoencoder.bottleneck import AttentionBottleneck
 from src.modeling.autoencoder.config import AttentionAutoencoderConfig
 from src.modeling.autoencoder.decoder import LatentDecoder
@@ -91,6 +91,53 @@ class AttentionAutoencoderModel(nn.Module):
                 return (per_token * w).sum() / total
         return per_token.mean()
 
+    def _chunked_cross_entropy(
+        self,
+        hidden: torch.Tensor,
+        gold: torch.Tensor,
+        weights: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Run the vocab head one chunk of tokens at a time.
+
+        Scoring every supervised token at once materialises ``[tokens, vocab]``
+        logits on top of the gathered hidden states. With the shipped 52-token
+        vocabulary that tensor is small (~55 MiB bf16 at a 524k-token batch), so
+        this is a guard rather than a big win; it matters for wide vocabularies
+        and keeps eval memory flat. The chunk count is fixed so the loop is a
+        static unrolled graph instead of a data-dependent trip count.
+        """
+        if hidden.shape[0] == 0:
+            return hidden.new_zeros(())
+        chunks = self.config.loss_chunks
+        if chunks == 1:
+            return self._weighted_cross_entropy(self.head(hidden), gold, weights)
+        hidden_parts = torch.tensor_split(hidden, chunks)
+        gold_parts = torch.tensor_split(gold, chunks)
+        weight_parts = (
+            (None,) * chunks if weights is None else torch.tensor_split(weights, chunks)
+        )
+        total = hidden.new_zeros(())
+        unweighted = hidden.new_zeros(())
+        weight_total = hidden.new_zeros(())
+        count = 0
+        for hidden_part, gold_part, weight_part in zip(
+            hidden_parts, gold_parts, weight_parts
+        ):
+            if hidden_part.shape[0] == 0:
+                continue
+            per_token = F.cross_entropy(
+                self.head(hidden_part), gold_part, reduction="none"
+            )
+            unweighted = unweighted + per_token.sum()
+            if weight_part is not None:
+                w = weight_part.to(per_token.dtype)
+                total = total + (per_token * w).sum()
+                weight_total = weight_total + w.sum()
+            count += per_token.shape[0]
+        if weights is not None and weight_total > 0:
+            return total / weight_total
+        return unweighted / count
+
     def loss_from_logits(
         self,
         logits: torch.Tensor,
@@ -99,11 +146,16 @@ class AttentionAutoencoderModel(nn.Module):
         padding_mask: torch.Tensor | None = None,
         weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Weighted cross entropy over every non-padding position."""
+        """Weighted cross entropy over every content position.
+
+        Structural tokens (``CLS``/``SEP``) are excluded: they are determined
+        by the position alone, training weights them at zero, and the head has
+        no gradient signal that would ever predict them.
+        """
         if padding_mask is None:
             padding_mask = tokens.ne(PAD)
         gold = restoration_targets(tokens, targets)
-        valid = padding_mask.bool() & gold.ne(PAD)
+        valid = padding_mask.bool() & gold.ge(EMPTY)
         if not valid.any():
             return logits.new_zeros(())
         return self._weighted_cross_entropy(
@@ -132,17 +184,70 @@ class AttentionAutoencoderModel(nn.Module):
             output["logits"] = self.head(hidden)
             return output
         gold = restoration_targets(tokens, targets)
-        supervised = padding_mask.bool() & gold.ne(PAD)
-        # The vocabulary head runs only on real tokens; the padded tail never
-        # needs logits, which keeps the [batch * seq, vocab] tensor small.
-        logits = self.head(flatten_valid(hidden, supervised))
+        # Structural CLS/SEP carry no content, are weighted zero in training
+        # and are never predicted, so scoring them only inflates the metric
+        # (measured: 2.3 % of tokens, CE 14-19, 45-58 % of the reported loss).
+        supervised = padding_mask.bool() & gold.ge(EMPTY)
+        # The vocabulary head runs only on supervised tokens, which keeps the
+        # [tokens, vocab] tensor small; chunking keeps it bounded in memory.
+        flat_hidden = flatten_valid(hidden, supervised)
         flat_gold = torch.masked_select(gold, supervised)
         flat_weights = (
             None if weights is None else torch.masked_select(weights, supervised)
         )
-        output["loss"] = self._weighted_cross_entropy(logits, flat_gold, flat_weights)
+        output["loss"] = self._chunked_cross_entropy(
+            flat_hidden, flat_gold, flat_weights
+        )
         output["n_supervised"] = int(supervised.sum().item())
         return output
+
+    def encode(
+        self,
+        tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the window latent as a one-slot segment tensor, with gradients.
+
+        ``embed`` is the inference version of this recipe and runs under
+        ``torch.no_grad()``; fine-tuning uses ``encode`` so task gradients reach
+        the encoder blocks and the bottleneck.
+        """
+        return self.encode_content(tokens, segment_ids, padding_mask)
+
+    def encode_decoder(
+        self,
+        tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pool the decoder's per-token states into per-segment embeddings.
+
+        The decoder is conditioned only on the bottleneck latent plus
+        segment/slot embeddings — it never sees the input token identities — so
+        this readout is still a function of the latent alone. Gradients from a
+        downstream head reach the decoder blocks, the bottleneck and the
+        encoder.
+        """
+        if padding_mask is None:
+            padding_mask = tokens.ne(PAD)
+        latent = self.encode_latent(tokens, segment_ids, padding_mask)
+        hidden = self.decode(latent, tokens, segment_ids, padding_mask)
+        valid = padding_mask.bool() & tokens.ge(EMPTY)
+        width = hidden.shape[-1]
+        segments = int(segment_ids.max().item()) + 1
+        weights = valid.to(hidden.dtype)
+        sums = hidden.new_zeros((tokens.shape[0], segments, width))
+        sums.scatter_add_(
+            1,
+            segment_ids.unsqueeze(-1).expand(-1, -1, width),
+            hidden * weights.unsqueeze(-1),
+        )
+        counts = weights.new_zeros((tokens.shape[0], segments))
+        counts.scatter_add_(1, segment_ids, weights)
+        pooled = sums / counts.clamp_min(1.0).unsqueeze(-1)
+        present = counts.any(dim=0)
+        return pooled[:, present], counts[:, present] > 0
 
     def encode_content(
         self,

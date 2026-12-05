@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import Any, cast
 
 import chess
 import numpy as np
@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from bdd import given, then, when
 from src.dataset.token_stream import (
+    EMPTY,
     PAD,
     SEP,
     VOCAB_SIZE,
@@ -25,7 +26,14 @@ from src.modeling.autoencoder import (
     restoration_targets,
 )
 from src.modeling.factory import build_model, model_config_from_dict
+from src.modeling.frozen import embedding_dim
 from src.modeling.masking import IGNORE_INDEX, MaskingConfig, mask_stream
+from src.modeling.puzzle_classifier import (
+    FrozenEncoderClassifier,
+    PoolingClassifier,
+    PoolingClassifierConfig,
+)
+from src.modeling.shared.layers import VarlenTransformerLayer
 from src.training.objectives import AuxiliaryLossConfig, compute_training_loss
 from src.training.window_dataset import WindowDataset, WindowDatasetConfig
 
@@ -197,10 +205,11 @@ class TestReconstructionLoss:
             assert restored.tolist() == [[3, 4, 5, 17, 2, 0]]
         return
 
-    def test_loss_supervises_every_non_pad_token(self):
+    def test_loss_supervises_every_content_token(self):
         with given("a masked window"):
             model = AttentionAutoencoderModel(tiny_config())
             batch, tokens_np = masked_batch(game_segments())
+            content = (tokens_np != PAD) & (tokens_np >= EMPTY)
 
         with when("the reconstruction loss is computed"):
             output = model(
@@ -211,9 +220,92 @@ class TestReconstructionLoss:
                 weights=torch.ones_like(batch["weights"]),
             )
 
-        with then("all non-pad positions are supervised"):
-            assert output["n_supervised"] == int((tokens_np != PAD).sum())
+        with then("every content position is supervised exactly once"):
+            assert output["n_supervised"] == int(content.sum())
             assert output["loss"].item() > 0
+        return
+
+    def test_loss_ignores_cls_and_sep_positions(self):
+        with given("a masked window and a model"):
+            model = AttentionAutoencoderModel(tiny_config()).eval()
+            batch, tokens_np = masked_batch(game_segments())
+            gold = restoration_targets(batch["tokens"], batch["targets"])
+            content = (gold != PAD) & (gold >= EMPTY)
+
+        with when("the model loss and a content-only CE are computed"):
+            with torch.no_grad():
+                output = model(
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    padding_mask=batch["padding_mask"],
+                    targets=batch["targets"],
+                    weights=torch.ones_like(batch["weights"]),
+                )
+                logits = model.head(output["hidden_states"])
+                expected = F.cross_entropy(logits[content], gold[content])
+
+        with then("the structural tokens do not contribute to the loss"):
+            assert output["loss"].item() == pytest.approx(expected.item(), rel=1e-6)
+        return
+
+    def test_weighted_training_loss_is_unchanged_by_the_exclusion(self):
+        with given("balanced-v1 style weights that zero the structural tokens"):
+            model = AttentionAutoencoderModel(tiny_config()).eval()
+            batch, _ = masked_batch(game_segments())
+            gold = restoration_targets(batch["tokens"], batch["targets"])
+            weights = torch.ones_like(gold, dtype=torch.float32)
+            weights[(gold < EMPTY)] = 0.0
+
+        with when("the weighted loss is computed with and without those tokens"):
+            with torch.no_grad():
+                output = model(
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    padding_mask=batch["padding_mask"],
+                    targets=batch["targets"],
+                    weights=weights,
+                )
+                logits = model.head(output["hidden_states"])
+                valid = (gold != PAD) & (gold >= EMPTY)
+                per_token = F.cross_entropy(
+                    logits[valid], gold[valid], reduction="none"
+                )
+                expected = (per_token * weights[valid]).sum() / weights[valid].sum()
+
+        with then("training is numerically unaffected"):
+            assert output["loss"].item() == pytest.approx(expected.item(), rel=1e-6)
+        return
+
+    def test_loss_from_logits_ignores_structural_tokens(self):
+        with given("logits for a masked window"):
+            model = AttentionAutoencoderModel(tiny_config()).eval()
+            batch, _ = masked_batch(game_segments())
+            gold = restoration_targets(batch["tokens"], batch["targets"])
+            content = (gold != PAD) & (gold >= EMPTY)
+
+        with when("the loss is computed from full logits"):
+            with torch.no_grad():
+                hidden = model.decode(
+                    model.encode_latent(
+                        batch["tokens"],
+                        batch["segment_ids"],
+                        batch["padding_mask"],
+                    ),
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    batch["padding_mask"],
+                )
+                logits = model.head(hidden)
+                loss = model.loss_from_logits(
+                    logits,
+                    batch["tokens"],
+                    batch["targets"],
+                    batch["padding_mask"],
+                )
+                expected = F.cross_entropy(logits[content], gold[content])
+
+        with then("only content positions are scored"):
+            assert loss.item() == pytest.approx(expected.item(), rel=1e-6)
         return
 
     def test_padding_does_not_change_the_loss(self):
@@ -283,6 +375,177 @@ class TestReconstructionLoss:
         return
 
 
+class TestChunkedReconstructionLoss:
+    def _pair(self, chunks: int) -> tuple[AttentionAutoencoderModel, ...]:
+        reference = AttentionAutoencoderModel(tiny_config(loss_chunks=1)).eval()
+        chunked = AttentionAutoencoderModel(tiny_config(loss_chunks=chunks)).eval()
+        chunked.load_state_dict(reference.state_dict())
+        return reference, chunked
+
+    def test_chunked_loss_matches_the_single_pass_value(self):
+        with given("two identical autoencoders, one scoring everything at once"):
+            reference, chunked = self._pair(chunks=4)
+            batch, _ = masked_batch(game_segments())
+
+        with when("the same window is scored one-shot and in four chunks"):
+            with torch.no_grad():
+                whole = reference(
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    padding_mask=batch["padding_mask"],
+                    targets=batch["targets"],
+                    weights=batch["weights"],
+                )
+                pieces = chunked(
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    padding_mask=batch["padding_mask"],
+                    targets=batch["targets"],
+                    weights=batch["weights"],
+                )
+
+        with then("the loss is numerically the same"):
+            assert pieces["loss"].item() == pytest.approx(
+                whole["loss"].item(), rel=1e-5
+            )
+            assert pieces["n_supervised"] == whole["n_supervised"]
+        return
+
+    def test_chunked_loss_matches_the_single_pass_gradients(self):
+        with given("two identical trainable autoencoders"):
+            reference, chunked = self._pair(chunks=4)
+            batch, _ = masked_batch(game_segments())
+
+        with when("both losses are backpropagated"):
+            outputs = []
+            for model in (reference, chunked):
+                model.zero_grad(set_to_none=True)
+                output = model(
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    padding_mask=batch["padding_mask"],
+                    targets=batch["targets"],
+                    weights=batch["weights"],
+                )
+                output["loss"].backward()
+                outputs.append(output)
+
+        with then("the head and trunk gradients agree"):
+            assert reference.head.weight.grad is not None
+            assert chunked.head.weight.grad is not None
+            assert torch.allclose(
+                reference.head.weight.grad,
+                chunked.head.weight.grad,
+                atol=1e-6,
+                rtol=1e-4,
+            )
+            reference_grad = reference.encoder.embedding.token_embedding.weight.grad
+            chunked_grad = chunked.encoder.embedding.token_embedding.weight.grad
+            assert reference_grad is not None
+            assert chunked_grad is not None
+            assert torch.allclose(
+                reference_grad,
+                chunked_grad,
+                atol=1e-6,
+                rtol=1e-4,
+            )
+        return
+
+    def test_head_never_scores_more_than_one_chunk(self):
+        with given("a chunked autoencoder and a spy on the vocabulary head"):
+            model = AttentionAutoencoderModel(tiny_config(loss_chunks=4)).eval()
+            batch, _ = masked_batch(game_segments())
+            rows = []
+
+            def record(_module, inputs, _output):
+                rows.append(inputs[0].shape[0])
+                return
+
+            handle = model.head.register_forward_hook(record)
+
+        with when("the reconstruction loss is computed"):
+            try:
+                with torch.no_grad():
+                    output = model(
+                        batch["tokens"],
+                        batch["segment_ids"],
+                        padding_mask=batch["padding_mask"],
+                        targets=batch["targets"],
+                        weights=batch["weights"],
+                    )
+            finally:
+                handle.remove()
+
+        with then("the head runs once per non-empty chunk"):
+            supervised = output["n_supervised"]
+            assert 1 <= len(rows) <= 4
+            assert sum(rows) == supervised
+            assert max(rows) <= -(-supervised // 4)
+        return
+
+    def test_all_zero_weights_still_fall_back_to_the_mean(self):
+        with given("identical autoencoders and an all-zero weight table"):
+            reference, chunked = self._pair(chunks=4)
+            batch, _ = masked_batch(game_segments())
+            zeros = torch.zeros_like(batch["weights"])
+
+        with when("both score the window"):
+            with torch.no_grad():
+                whole = reference(
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    padding_mask=batch["padding_mask"],
+                    targets=batch["targets"],
+                    weights=zeros,
+                )
+                pieces = chunked(
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    padding_mask=batch["padding_mask"],
+                    targets=batch["targets"],
+                    weights=zeros,
+                )
+
+        with then("chunking keeps the unweighted-mean semantics"):
+            assert pieces["loss"].item() == pytest.approx(
+                whole["loss"].item(), rel=1e-5
+            )
+        return
+
+    def test_padding_is_ignored_by_the_chunked_loss(self):
+        with given("the same window with and without trailing padding"):
+            model = AttentionAutoencoderModel(tiny_config(loss_chunks=4)).eval()
+            batch, _ = masked_batch(game_segments())
+            padded_tokens, padded_ids, padded_padding = pad_window(
+                batch["tokens"], batch["segment_ids"], extra=37
+            )
+            padded_targets = torch.full_like(padded_tokens, IGNORE_INDEX)
+            padded_targets[:, : batch["targets"].shape[1]] = batch["targets"]
+
+        with when("both variants are scored"):
+            with torch.no_grad():
+                plain = model(
+                    batch["tokens"],
+                    batch["segment_ids"],
+                    padding_mask=batch["padding_mask"],
+                    targets=batch["targets"],
+                    weights=torch.ones_like(batch["weights"]),
+                )
+                padded = model(
+                    padded_tokens,
+                    padded_ids,
+                    padding_mask=padded_padding,
+                    targets=padded_targets,
+                    weights=torch.ones_like(padded_tokens, dtype=torch.float32),
+                )
+
+        with then("the padded tail never enters a chunk"):
+            assert plain["loss"].item() == pytest.approx(
+                padded["loss"].item(), rel=1e-5
+            )
+        return
+
+
 class TestEmbeddingInterface:
     def test_embed_returns_one_vector_per_row(self):
         with given("an autoencoder and one position per row"):
@@ -296,6 +559,73 @@ class TestEmbeddingInterface:
         with then("the result matches the evaluation harness shape"):
             assert pooled.shape == (1, 1, 8)
             assert mask.tolist() == [[True]]
+        return
+
+    def test_encode_keeps_the_graph_for_fine_tuning(self):
+        with given("an autoencoder and one position per row"):
+            model = AttentionAutoencoderModel(tiny_config())
+            tokens, segment_ids, padding = pack(game_segments(1))
+
+        with when("the fine-tuning recipe encodes the window"):
+            pooled, mask = model.encode(tokens, segment_ids, padding)
+            pooled.pow(2).sum().backward()
+
+        with then("the latent is one vector per row and the encoder adapts"):
+            assert pooled.shape == (1, 1, 8)
+            assert mask.tolist() == [[True]]
+            assert model.bottleneck.query.grad is not None
+            assert model.bottleneck.query.grad.abs().sum() > 0
+        return
+
+    def test_embed_remains_an_inference_recipe(self):
+        with given("an autoencoder and one position per row"):
+            model = AttentionAutoencoderModel(tiny_config())
+            tokens, segment_ids, padding = pack(game_segments(1))
+
+        with when("the inference embedding is requested"):
+            pooled, _ = model.embed(tokens, segment_ids, padding)
+
+        with then("the returned latent carries no graph"):
+            assert not pooled.requires_grad
+        return
+
+    def test_full_feature_width_is_the_bottleneck_width(self):
+        with given("an autoencoder whose latent is narrower than its trunk"):
+            model = AttentionAutoencoderModel(tiny_config(latent_dim=8))
+
+        with when("the downstream feature widths are requested"):
+            native = embedding_dim(model, "native")
+            full = embedding_dim(model, "full")
+
+        with then("both recipes expose the bottleneck width"):
+            assert native == 8
+            assert full == 8
+        return
+
+    def test_full_finetuning_trains_the_encoder_and_bottleneck(self):
+        with given("an autoencoder wrapped for full fine-tuning"):
+            encoder = AttentionAutoencoderModel(tiny_config())
+            head = PoolingClassifier(PoolingClassifierConfig(d_model=8))
+            model = FrozenEncoderClassifier(
+                encoder, head, feature="full", unfreeze_all=True
+            )
+            tokens, segment_ids, padding = pack(game_segments(2))
+
+        with when("a binary classification step is run"):
+            model.train()
+            logits = model(tokens, segment_ids, padding)
+            loss = F.binary_cross_entropy_with_logits(logits, torch.ones_like(logits))
+            loss.backward()
+
+        with then("every parameter of the embedding path is updated"):
+            assert all(parameter.requires_grad for parameter in encoder.parameters())
+            embedding_grad = encoder.encoder.embedding.token_embedding.weight.grad
+            assert embedding_grad is not None
+            assert embedding_grad.abs().sum() > 0
+            bottleneck_grad = encoder.bottleneck.out.weight.grad
+            assert bottleneck_grad is not None
+            assert bottleneck_grad.abs().sum() > 0
+            assert model.head.classifier.weight.grad is not None
         return
 
     def test_evaluation_helper_normalizes_autoencoder_embeddings(self):
@@ -334,6 +664,7 @@ class TestConfiguration:
             invalid = (
                 {"latent_dim": 0},
                 {"n_decoder_layers": 0},
+                {"loss_chunks": 0},
             )
 
         with when("each config is constructed"):
@@ -399,7 +730,7 @@ class TestConfiguration:
             assert torch.allclose(expected, actual, atol=1e-6)
         return
 
-    def test_loss_is_the_weighted_cross_entropy_of_the_gold_sequence(self):
+    def test_loss_is_the_weighted_cross_entropy_of_the_content_sequence(self):
         with given("known logits, tokens, and targets"):
             model = AttentionAutoencoderModel(tiny_config()).eval()
             tokens = torch.tensor([[3, 4, 1, 17, 2]])
@@ -411,8 +742,9 @@ class TestConfiguration:
         with when("the model loss is evaluated on those logits"):
             loss = model.loss_from_logits(logits, tokens, targets, padding)
 
-        with then("it matches full-sequence cross entropy"):
-            expected = F.cross_entropy(logits[0], gold[0])
+        with then("it matches cross entropy over the content positions only"):
+            content = gold[0] >= EMPTY
+            expected = F.cross_entropy(logits[0][content], gold[0][content])
             assert loss.item() == pytest.approx(expected.item(), rel=1e-5)
         return
 
@@ -535,4 +867,62 @@ class TestFlashCompatibleAttention:
 
         with then("the varlen stream ignores the padded tail exactly"):
             assert torch.allclose(plain, padded, atol=1e-6)
+        return
+
+
+class TestDecoderReadout:
+    def test_decoder_readout_pools_per_segment_and_keeps_gradients(self):
+        with given("an autoencoder and a two-position packed window"):
+            model = AttentionAutoencoderModel(tiny_config())
+            tokens, segment_ids, padding = pack(game_segments(2))
+
+        with when("the decoder readout is requested"):
+            pooled, mask = model.encode_decoder(tokens, segment_ids, padding)
+            pooled.pow(2).sum().backward()
+
+        with then("one vector per position comes back with decoder gradients"):
+            assert pooled.shape == (1, 2, 16)
+            assert mask.tolist() == [[True, True]]
+            block = cast(VarlenTransformerLayer, model.decoder.blocks[0])
+            gradient = block.qkv.weight.grad
+            assert gradient is not None
+            assert gradient.abs().sum() > 0
+        return
+
+    def test_decoder_feature_width_is_the_block_width(self):
+        with given("an autoencoder whose latent is narrower than its blocks"):
+            model = AttentionAutoencoderModel(tiny_config(latent_dim=8))
+
+        with when("the feature widths are requested"):
+            widths = {
+                feature: embedding_dim(model, feature)
+                for feature in ("native", "full", "decoder")
+            }
+
+        with then("the decoder recipe exposes the block width"):
+            assert widths == {"native": 8, "full": 8, "decoder": 16}
+        return
+
+    def test_decoder_feature_finetuning_trains_the_whole_stack(self):
+        with given("an autoencoder wrapped with the decoder readout"):
+            encoder = AttentionAutoencoderModel(tiny_config())
+            head = PoolingClassifier(PoolingClassifierConfig(d_model=16))
+            model = FrozenEncoderClassifier(
+                encoder, head, feature="decoder", unfreeze_all=True
+            )
+            tokens, segment_ids, padding = pack(game_segments(1))
+
+        with when("a binary classification step is run"):
+            model.train()
+            logits = model(tokens, segment_ids, padding)
+            loss = F.binary_cross_entropy_with_logits(logits, torch.ones_like(logits))
+            loss.backward()
+
+        with then("the decoder and the encoder both receive gradients"):
+            decoder_block = cast(VarlenTransformerLayer, encoder.decoder.blocks[0])
+            decoder_grad = decoder_block.qkv.weight.grad
+            encoder_grad = encoder.encoder.embedding.token_embedding.weight.grad
+            assert decoder_grad is not None and decoder_grad.abs().sum() > 0
+            assert encoder_grad is not None and encoder_grad.abs().sum() > 0
+            assert model.head.classifier.weight.grad is not None
         return

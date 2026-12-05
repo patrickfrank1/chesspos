@@ -111,3 +111,29 @@ def expected_calibration_error(
     valid = counts > 0
     gaps = np.abs(bins["prediction_mean"][valid] - bins["target_mean"][valid])
     return float((gaps * counts[valid]).sum() / counts.sum())
+
+
+def regression_metrics(
+    predictions: np.ndarray | list[float],
+    targets: np.ndarray | list[float],
+) -> dict[str, float]:
+    """Generic regression metrics for unbounded targets such as Elo or length."""
+    predictions, targets = _as_arrays(predictions, targets)
+    residuals = predictions - targets
+    mse = float(np.mean(residuals**2))
+    target_variance = float(np.mean((targets - targets.mean()) ** 2))
+    if target_variance > 0:
+        r2 = 1.0 - mse / target_variance
+    else:
+        r2 = 1.0 if mse == 0 else 0.0
+    return {
+        "mse": mse,
+        "mae": float(np.mean(np.abs(residuals))),
+        "rmse": float(np.sqrt(mse)),
+        "r2": float(r2),
+        "pearson": _correlation(predictions, targets),
+        "n": float(predictions.size),
+        "target_mean": float(targets.mean()),
+        "prediction_mean": float(predictions.mean()),
+        "prediction_std": float(predictions.std()),
+    }

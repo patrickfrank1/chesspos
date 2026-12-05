@@ -24,13 +24,13 @@ from src.dataset.game_outcomes import (
     split_for_game,
 )
 from src.modeling.factory import build_model, model_config_from_dict
-from src.modeling.transformer import MaskedStreamTransformer
-from src.modeling.frozen import embedding_dim
+from src.modeling.frozen import FEATURE_RECIPES, embedding_dim
 from src.modeling.score_head import (
     FrozenEncoderScore,
     ScoreHead,
     ScoreHeadConfig,
 )
+from src.modeling.transformer import MaskedStreamTransformer
 from src.training.autocast import autocast_context
 from src.training.early_stop import is_at_chance
 from src.training.score_metrics import score_metrics
@@ -64,9 +64,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--head-hidden-dim", type=int, default=256)
     parser.add_argument("--pooling", choices=("mean", "attention"), default="mean")
-    parser.add_argument(
-        "--feature", choices=("native", "full", "native_positions"), default="native"
-    )
+    parser.add_argument("--feature", choices=FEATURE_RECIPES, default="native")
     parser.add_argument("--loss", choices=("mse", "huber"), default="mse")
     parser.add_argument("--amp", choices=("none", "bf16"), default="none")
     parser.add_argument(
@@ -322,7 +320,7 @@ def save_checkpoint(
 ) -> None:
     torch.save(
         {
-            "encoder_config": asdict(model.encoder.config),
+            "encoder_config": asdict(cast(Any, model.encoder).config),
             "encoder_state": model.encoder.state_dict(),
             "head_config": asdict(model.head.config),
             "head_state": model.head.state_dict(),

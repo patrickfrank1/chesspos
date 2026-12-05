@@ -52,6 +52,7 @@ class WindowDatasetConfig:
     prefetch_shards: int = 0
     resume_step: int = 0
     batch_size: int = 1
+    accum_steps: int = 1
     num_workers: int = 1
     remote_repo: str | None = None
     remote_split: str = "train"
@@ -69,6 +70,11 @@ class WindowDatasetConfig:
         if self.max_segments is None:
             raise ValueError("max_segments was not resolved")
         return self.max_segments
+
+    @property
+    def effective_batch_size(self) -> int:
+        """Windows consumed per optimizer step (micro-batch x accumulation)."""
+        return self.batch_size * self.accum_steps
 
 
 class WindowSample(TypedDict):
@@ -737,7 +743,7 @@ class StreamingWindowDataset(IterableDataset):
         worker_id = 0 if info is None else info.id
         skip = worker_skip_windows(
             self.config.resume_step,
-            self.config.batch_size,
+            self.config.effective_batch_size,
             self.config.num_workers,
             worker_id,
         )

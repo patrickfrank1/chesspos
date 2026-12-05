@@ -43,6 +43,19 @@ def apply_compile(model: torch.nn.Module, enabled: bool) -> torch.nn.Module:
     return cast(nn.Module, torch.compile(model, dynamic=True))
 
 
+def limit_gpu_memory(fraction: float, device: torch.device) -> bool:
+    """Cap this process's share of ``device`` so an OOM raises instead of
+    taking the machine down with it.
+
+    ``fraction <= 0`` disables the cap, and non-CUDA devices are untouched.
+    Returns whether the cap was applied.
+    """
+    if fraction <= 0 or device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    torch.cuda.set_per_process_memory_fraction(fraction, device.index)
+    return True
+
+
 def make_logger(path: str | None):
     file = open(path, "a", encoding="utf-8") if path else None
 

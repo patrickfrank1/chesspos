@@ -40,6 +40,13 @@ class EmbeddingEncoder(Protocol):
         padding_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
+    def encode_decoder(
+        self,
+        tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
     def encode_views(
         self,
         tokens: torch.Tensor,

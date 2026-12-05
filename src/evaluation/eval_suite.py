@@ -20,6 +20,7 @@ from src.dataset.token_stream import (
 from src.evaluation.core.embeddings import embed_tokens
 from src.modeling.interfaces import TrainableModel
 from src.modeling.masking import IGNORE_INDEX, MaskingConfig
+from src.modeling.shared.heads import chunked_argmax
 from src.training.window_dataset import (
     WindowDataset,
     WindowDatasetConfig,
@@ -35,6 +36,14 @@ MODE_CONFIGS = {
     ),
     "span": MaskingConfig(
         p_random=0.0, p_board=0.0, p_span=1.0, p_rect=0.0, p_skip_gram=0.0
+    ),
+    # The two modes the training mixture actually draws, so a mixture change
+    # can be read per mode instead of only through the aggregate.
+    "rect": MaskingConfig(
+        p_random=0.0, p_board=0.0, p_span=0.0, p_rect=1.0, p_skip_gram=0.0
+    ),
+    "skip_gram": MaskingConfig(
+        p_random=0.0, p_board=0.0, p_span=0.0, p_rect=0.0, p_skip_gram=1.0
     ),
 }
 SCALAR_CLASS_BOUNDS = {
@@ -113,10 +122,9 @@ def mlm_breakdown(
                     targets=batch["targets"],
                 )
                 valid = batch["targets"].ne(IGNORE_INDEX)
-                predictions = (
-                    cast(TrainableModel, model)
-                    .head(output["hidden_states"][valid])
-                    .argmax(-1)
+                predictions = chunked_argmax(
+                    cast(TrainableModel, model).head,
+                    output["hidden_states"][valid],
                 )
             correct = predictions == batch["targets"][valid]
             targets = batch["targets"][valid]

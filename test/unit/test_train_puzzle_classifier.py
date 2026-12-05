@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from src.run.classify_position import classify_fen, load_classifier
 from src.run.train_puzzle_classifier import (
     build_optimizer,
     build_validation_plan,
+    load_parent_encoder,
     parse_args,
     train_epoch,
 )
@@ -59,6 +61,34 @@ def make_training_parquet(path: Path) -> None:
             "puzzle_id": pa.array(puzzle_ids, type=pa.string()),
             "packed": pa.array(packed, type=pa.list_(pa.int16())),
             "sacrifice": pa.array(labels, type=pa.int8()),
+        }
+    )
+    pq.write_table(table, path)
+    return
+
+
+def make_mate_parquet(path: Path) -> None:
+    encoder = TokenStreamEncoder()
+    puzzle_ids = []
+    packed = []
+    mate = []
+    smothered = []
+    for index in range(200):
+        board = chess.Board()
+        segments = []
+        for uci in ("e2e4", "e7e5", "g1f3"):
+            board.push_uci(uci)
+            segments.append(encoder.encode(board))
+        puzzle_ids.append(f"mate-{index}")
+        packed.append(pack_stream(segments).tolist())
+        mate.append(1 if index % 2 == 0 else 0)
+        smothered.append(1 if index % 4 == 0 else 0)
+    table = pa.table(
+        {
+            "puzzle_id": pa.array(puzzle_ids, type=pa.string()),
+            "packed": pa.array(packed, type=pa.list_(pa.int16())),
+            "mate": pa.array(mate, type=pa.int8()),
+            "smotheredMate": pa.array(smothered, type=pa.int8()),
         }
     )
     pq.write_table(table, path)
@@ -794,6 +824,42 @@ class TestFineTuneOptions:
             assert all_parameters.unfreeze_last_block is False
         return
 
+    def test_parse_args_exposes_early_stop_patience(self):
+        with given("an early-stop patience on the command line"):
+            argv = ["train_puzzle_classifier.py", "--early-stop-patience", "2"]
+
+        with when("the arguments are parsed"):
+            with patch("sys.argv", argv):
+                args = parse_args()
+
+        with then("the trainer receives the patience"):
+            assert args.early_stop_patience == 2
+        return
+
+    def test_parse_args_exposes_the_validation_limit(self):
+        with given("a validation limit on the command line"):
+            argv = ["train_puzzle_classifier.py", "--val-limit", "200000"]
+
+        with when("the arguments are parsed"):
+            with patch("sys.argv", argv):
+                args = parse_args()
+
+        with then("the trainer receives the cap"):
+            assert args.val_limit == 200000
+        return
+
+    def test_parse_args_exposes_torch_compile(self):
+        with given("the torch.compile flag on the command line"):
+            argv = ["train_puzzle_classifier.py", "--compile"]
+
+        with when("the arguments are parsed"):
+            with patch("sys.argv", argv):
+                args = parse_args()
+
+        with then("the trainer is asked to compile"):
+            assert args.compile is True
+        return
+
     def test_unfreeze_flags_are_mutually_exclusive(self):
         with given("both fine-tuning flags on the command line"):
             argv = [
@@ -956,4 +1022,386 @@ class TestFineTuneOptions:
             assert checkpoint["unfreeze_all"] is True
             assert checkpoint["unfreeze_last_block"] is False
             assert checkpoint["encoder_lr"] == 1e-3
+        return
+
+
+class TestResume:
+    def test_resume_skips_the_completed_epochs(self, tmp_path, capsys):
+        with given("a first run that completed one epoch"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+            ]
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                assert cli.main() == 0
+            capsys.readouterr()
+
+        with when("training resumes from that checkpoint for a second epoch"):
+            resumed = argv + [
+                "--epochs",
+                "2",
+                "--resume",
+                str(tmp_path / "out" / "last.pt"),
+            ]
+            with patch("sys.argv", resumed):
+                exit_code = cli.main()
+            output = capsys.readouterr().out
+
+        with then("only the missing epoch runs and the planner advances"):
+            assert exit_code == 0
+            assert "resumed from" in output
+            assert "epoch=1 " not in output
+            assert "epoch=2 " in output
+            checkpoint = torch.load(
+                tmp_path / "out" / "last.pt", map_location="cpu", weights_only=False
+            )
+            assert checkpoint["epoch"] == 2
+            assert checkpoint["planner_state"]["epoch"] == 2
+        return
+
+    def test_resume_rejects_a_different_freeze_level(self, tmp_path):
+        with given("a checkpoint written by a frozen-encoder run"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+            ]
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                assert cli.main() == 0
+
+        with when("a full fine-tuning run tries to resume it"):
+            resumed = argv + [
+                "--epochs",
+                "2",
+                "--feature",
+                "full",
+                "--unfreeze-all",
+                "--resume",
+                str(tmp_path / "out" / "last.pt"),
+            ]
+            with patch("sys.argv", resumed):
+                with pytest.raises(ValueError, match="different fine-tuning level"):
+                    cli.main()
+        return
+
+    def test_resume_keeps_a_better_best_checkpoint(self, tmp_path):
+        with given("a run whose stored best is far better than its last epoch"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+            ]
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                assert cli.main() == 0
+            last_path = tmp_path / "out" / "last.pt"
+            best_path = tmp_path / "out" / "best.pt"
+            last = torch.load(last_path, map_location="cpu", weights_only=False)
+            last["metrics"]["pr_auc"] = 0.10
+            torch.save(last, last_path)
+            best = torch.load(best_path, map_location="cpu", weights_only=False)
+            best["metrics"]["pr_auc"] = 0.95
+            torch.save(best, best_path)
+
+        with when("a resumed epoch scores below the stored best"):
+            resumed = argv + ["--epochs", "2", "--resume", str(last_path)]
+            with patch("sys.argv", resumed):
+                assert cli.main() == 0
+
+        with then("the stored best checkpoint survives the resume"):
+            assert (
+                torch.load(best_path, map_location="cpu", weights_only=False)["epoch"]
+                == 1
+            )
+        return
+
+
+class TestSinglePositionInput:
+    def test_training_records_the_single_position_input(self, tmp_path):
+        with given("a tiny encoder, a labeled shard and single-position input"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+                "--single-position",
+                "--position-index",
+                "0",
+            ]
+
+        with when("the training entry point runs"):
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                exit_code = cli.main()
+
+        with then("the checkpoint records the ablated input mode"):
+            assert exit_code == 0
+            checkpoint = torch.load(
+                tmp_path / "out" / "best.pt", map_location="cpu", weights_only=False
+            )
+            assert checkpoint["single_position"] is True
+            assert checkpoint["position_index"] == 0
+            assert checkpoint["planner_state"]["epoch"] == 1
+        return
+
+    def test_training_records_the_balanced_single_position_input(self, tmp_path):
+        with given("a tiny encoder, a labeled shard and balanced single positions"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+                "--balanced-single-position",
+                "--position-index",
+                "0",
+            ]
+
+        with when("the training entry point runs"):
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                exit_code = cli.main()
+
+        with then("the checkpoint records the balanced input mode"):
+            assert exit_code == 0
+            checkpoint = torch.load(
+                tmp_path / "out" / "best.pt", map_location="cpu", weights_only=False
+            )
+            assert checkpoint["single_position"] is True
+            assert checkpoint["balanced_single_position"] is True
+            assert checkpoint["position_index"] == 0
+            assert checkpoint["planner_state"]["epoch"] == 1
+            history = json.loads((tmp_path / "out" / "history.json").read_text())
+            assert len(history) == 1
+            assert history[0]["epoch"] == 1
+            assert "pr_auc" in history[0]
+            assert "auroc" in history[0]
+        return
+
+    def test_single_and_balanced_modes_are_mutually_exclusive(self):
+        with given("both single-position input flags on the command line"):
+            argv = [
+                "train_puzzle_classifier.py",
+                "--single-position",
+                "--balanced-single-position",
+            ]
+
+        with when("the arguments are parsed"):
+            with patch("sys.argv", argv):
+                with pytest.raises(SystemExit):
+                    parse_args()
+
+        with then("argparse rejects the pair"):
+            assert True
+        return
+
+    def test_resume_rejects_a_different_input_mode(self, tmp_path):
+        with given("a checkpoint written from window inputs"):
+            save_encoder_checkpoint(tmp_path / "encoder.pt")
+            make_training_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--checkpoint",
+                str(tmp_path / "encoder.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+            ]
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                assert cli.main() == 0
+
+        with when("a single-position run tries to resume it"):
+            resumed = argv + [
+                "--epochs",
+                "2",
+                "--single-position",
+                "--resume",
+                str(tmp_path / "out" / "last.pt"),
+            ]
+            with patch("sys.argv", resumed):
+                with pytest.raises(ValueError, match="different input mode"):
+                    cli.main()
+        return
+
+
+class TestMateHierarchyInputs:
+    def test_parent_encoder_loads_the_classifier_encoder(self, tmp_path):
+        with given("a saved classifier checkpoint"):
+            save_classifier_checkpoint(tmp_path / "parent.pt")
+            saved = torch.load(
+                tmp_path / "parent.pt", map_location="cpu", weights_only=False
+            )
+
+        with when("the parent encoder is loaded"):
+            encoder = load_parent_encoder(
+                str(tmp_path / "parent.pt"), torch.device("cpu")
+            )
+
+        with then("the encoder weights match the parent checkpoint"):
+            loaded = encoder.state_dict()
+            for key, value in saved["encoder_state"].items():
+                assert torch.equal(loaded[key], value)
+        return
+
+    def test_training_records_restrict_theme_and_parent_source(self, tmp_path):
+        with given("a mate-only shard and a parent classifier"):
+            save_classifier_checkpoint(tmp_path / "parent.pt")
+            make_mate_parquet(tmp_path / "part.parquet")
+            argv = [
+                "train_puzzle_classifier.py",
+                "--data-dir",
+                str(tmp_path),
+                "--theme",
+                "smotheredMate",
+                "--restrict-theme",
+                "mate",
+                "--parent-checkpoint",
+                str(tmp_path / "parent.pt"),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "8",
+                "--num-workers",
+                "0",
+                "--device",
+                "cpu",
+                "--val-ratio",
+                "0.2",
+                "--balanced-single-position",
+                "--position-index",
+                "0",
+            ]
+
+        with when("the child training entry point runs"):
+            import src.run.train_puzzle_classifier as cli
+
+            with patch("sys.argv", argv):
+                exit_code = cli.main()
+
+        with then("the checkpoint records the parent restriction and source"):
+            assert exit_code == 0
+            checkpoint = torch.load(
+                tmp_path / "out" / "best.pt", map_location="cpu", weights_only=False
+            )
+            assert checkpoint["restrict_theme"] == "mate"
+            assert checkpoint["parent_checkpoint"] == str(tmp_path / "parent.pt")
+        return
+
+    def test_parse_args_exposes_hierarchy_options(self):
+        with given("restrict-theme and parent-checkpoint flags"):
+            argv = [
+                "train_puzzle_classifier.py",
+                "--restrict-theme",
+                "mate",
+                "--parent-checkpoint",
+                "parent.pt",
+            ]
+
+        with when("the arguments are parsed"):
+            with patch("sys.argv", argv):
+                args = parse_args()
+
+        with then("both values reach the trainer"):
+            assert args.restrict_theme == "mate"
+            assert args.parent_checkpoint == "parent.pt"
         return
