@@ -547,13 +547,29 @@ def unwrap_model(model):
         model = inner
 
 
-def _motif_training_loss(
+@dataclass(frozen=True)
+class TrainingLossParts:
+    """The weighted objective split into its reconstruction and auxiliary terms.
+
+    ``total`` is what is differentiated during training. ``reconstruction`` and
+    ``auxiliary`` are the two terms as they enter that total, so their
+    gradients add up to the total gradient. ``auxiliary`` is ``None`` when the
+    objective is pure reconstruction.
+    """
+
+    total: torch.Tensor
+    reconstruction: torch.Tensor | None
+    auxiliary: torch.Tensor | None
+    components: dict[str, torch.Tensor]
+
+
+def _motif_loss_parts(
     encoder,
     output: dict,
     batch: dict[str, torch.Tensor],
     config: AuxiliaryLossConfig,
     step: int,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+) -> TrainingLossParts:
     """Motif + metadata objective with a clean short-window view.
 
     Long windows keep the masked-pass readout on fully visible positions. Short
@@ -568,10 +584,16 @@ def _motif_training_loss(
     alpha = motif_config.alpha_at(step)
     if alpha == 0.0:
         recon_loss = config.mlm_weight * output["loss"]
-        return recon_loss, {
-            "mlm": recon_loss.detach(),
-            "alpha": recon_loss.new_tensor(0.0),
-        }
+        return TrainingLossParts(
+            total=recon_loss,
+            reconstruction=recon_loss,
+            auxiliary=None,
+            components={
+                "mlm": recon_loss.detach(),
+                "alpha": recon_loss.new_tensor(0.0),
+                "recon_scaled": recon_loss.detach(),
+            },
+        )
     if "motif_targets" not in batch or "motif_mask" not in batch:
         raise ValueError(
             "the motif objective requires feature targets; enable feature reading "
@@ -644,8 +666,9 @@ def _motif_training_loss(
         + motif_config.metadata_weight * meta.loss
     )
     recon_loss = config.mlm_weight * output["loss"]
-    total = (1.0 - alpha) * recon_loss / motif_config.recon_scale
-    total = total + alpha * aux / motif_config.aux_scale
+    recon_term = (1.0 - alpha) * recon_loss / motif_config.recon_scale
+    aux_term = alpha * aux / motif_config.aux_scale
+    total = recon_term + aux_term
 
     components: dict[str, torch.Tensor] = {
         "mlm": recon_loss.detach(),
@@ -653,15 +676,22 @@ def _motif_training_loss(
         "meta": meta.loss.detach(),
         "aux": aux.detach(),
         "alpha": recon_loss.new_tensor(alpha),
+        "recon_scaled": recon_term.detach(),
+        "aux_scaled": aux_term.detach(),
     }
     for key, value in result.components.items():
         components[f"motif_{key}"] = value.detach()
     for key, value in meta.components.items():
         components[f"meta_{key}"] = value.detach()
-    return total, components
+    return TrainingLossParts(
+        total=total,
+        reconstruction=recon_term,
+        auxiliary=aux_term,
+        components=components,
+    )
 
 
-def compute_training_loss(
+def compute_training_loss_parts(
     model,
     batch: dict[str, torch.Tensor],
     config: AuxiliaryLossConfig,
@@ -670,8 +700,8 @@ def compute_training_loss(
     encode_views_fn=None,
     encode_views_alone_fn=None,
     content_hidden_fn=None,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Run the model and return the weighted total loss plus components."""
+) -> TrainingLossParts:
+    """Run the model and return the weighted objective split into terms."""
     tokens = batch["tokens"]
     segment_ids = batch["segment_ids"]
     padding_mask = batch["padding_mask"]
@@ -684,9 +714,14 @@ def compute_training_loss(
     )
     mlm_loss = output["loss"]
     if config.motif is not None:
-        return _motif_training_loss(unwrap_model(model), output, batch, config, step)
+        return _motif_loss_parts(unwrap_model(model), output, batch, config, step)
     if not config.auxiliary_enabled():
-        return mlm_loss, {"mlm": mlm_loss.detach()}
+        return TrainingLossParts(
+            total=mlm_loss,
+            reconstruction=mlm_loss,
+            auxiliary=None,
+            components={"mlm": mlm_loss.detach()},
+        )
 
     encoder = unwrap_model(model)
     scale = config.auxiliary_scale(step)
@@ -804,13 +839,19 @@ def compute_training_loss(
         )
         if alone_tokens.shape[0] == 0:
             total = config.mlm_weight * mlm_loss
+            reconstruction = total
             components = {"mlm": mlm_loss.detach()}
+            auxiliary = None
             if visible_identity is not None:
-                total = (
-                    total + config.visible_identity_weight * scale * visible_identity
-                )
+                auxiliary = config.visible_identity_weight * scale * visible_identity
+                total = total + auxiliary
                 components["visible_identity"] = visible_identity.detach()
-            return total, components
+            return TrainingLossParts(
+                total=total,
+                reconstruction=reconstruction,
+                auxiliary=auxiliary,
+                components=components,
+            )
         use_content_views = (
             config.content_pooling or config.use_supcon or config.heads_enabled()
         )
@@ -894,4 +935,34 @@ def compute_training_loss(
         components.update(aux_components)
         total = total + scale * aux_total
 
-    return total, {key: value.detach() for key, value in components.items()}
+    reconstruction = config.mlm_weight * mlm_loss
+    return TrainingLossParts(
+        total=total,
+        reconstruction=reconstruction,
+        auxiliary=total - reconstruction,
+        components={key: value.detach() for key, value in components.items()},
+    )
+
+
+def compute_training_loss(
+    model,
+    batch: dict[str, torch.Tensor],
+    config: AuxiliaryLossConfig,
+    step: int = 0,
+    generator: torch.Generator | None = None,
+    encode_views_fn=None,
+    encode_views_alone_fn=None,
+    content_hidden_fn=None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Run the model and return the weighted total loss plus components."""
+    parts = compute_training_loss_parts(
+        model,
+        batch,
+        config,
+        step=step,
+        generator=generator,
+        encode_views_fn=encode_views_fn,
+        encode_views_alone_fn=encode_views_alone_fn,
+        content_hidden_fn=content_hidden_fn,
+    )
+    return parts.total, parts.components

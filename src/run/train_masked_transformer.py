@@ -88,7 +88,9 @@ from src.training.hard_negatives import (
     collect_hard_negatives,
     write_hard_negatives,
 )
+from src.training.grad_probe import gradient_balance
 from src.training.motif_loss import MotifLossConfig
+from src.training.motif_probe import motif_probe
 from src.training.objectives import AuxiliaryLossConfig, compute_training_loss
 from src.training.preflight import check_dependencies
 from src.training.window_dataset import (
@@ -736,6 +738,26 @@ def parse_args() -> argparse.Namespace:
         action="store_false",
         dest="motif_short_clean",
         help="Disable the clean second encoder pass for short windows",
+    )
+    parser.add_argument(
+        "--grad-probe-every",
+        type=int,
+        default=0,
+        help="Log the Gate G1 reconstruction/auxiliary gradient balance every N "
+        "steps (0 disables)",
+    )
+    parser.add_argument(
+        "--grad-probe-rows",
+        type=int,
+        default=8,
+        help="Rows of the current batch used for the gradient probe",
+    )
+    parser.add_argument(
+        "--motif-probe-batches",
+        type=int,
+        default=4,
+        help="Validation batches scored by the motif AUC probe at each "
+        "evaluation (0 disables)",
     )
     args = parser.parse_args()
     resolve_model_args(args)
@@ -1657,6 +1679,14 @@ def main() -> None:
             context=context,
             log=log,
         )
+    if loss_config.motif is not None:
+        log(
+            "motif scales: "
+            f"recon={loss_config.motif.recon_scale:.4f} "
+            f"aux={loss_config.motif.aux_scale:.4f} "
+            f"alpha={loss_config.motif.alpha:.3f} "
+            f"warmup={loss_config.motif.alpha_warmup}"
+        )
     target_generator = torch.Generator(device=device).manual_seed(
         args.seed + context.rank
     )
@@ -1732,6 +1762,36 @@ def main() -> None:
         torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         optimizer.step()
         scheduler.step()
+
+        if (
+            args.grad_probe_every > 0
+            and step % args.grad_probe_every == 0
+            and context.is_primary
+            and loss_config.motif is not None
+            and loss_config.motif.alpha_at(step) > 0
+        ):
+            # The step already consumed these gradients; releasing them leaves
+            # room for the probe's own graph.
+            optimizer.zero_grad(set_to_none=True)
+            probe_metrics = gradient_balance(
+                raw_model,
+                micro_batches[0],
+                loss_config,
+                step,
+                max_rows=args.grad_probe_rows,
+                bf16=bf16,
+            )
+            log(
+                f"step={step} "
+                + " ".join(
+                    f"grad_{key}={value:.4g}"
+                    for key, value in sorted(probe_metrics.items())
+                )
+            )
+            tracker.log_metrics(
+                {f"grad_{key}": value for key, value in probe_metrics.items()},
+                step=step,
+            )
 
         if step % args.log_every == 0:
             elapsed = time.time() - start
@@ -1872,6 +1932,35 @@ def main() -> None:
             log(f"step={step} token_rank_effective={token_rank:.2f}")
             extras["token_rank_effective"] = token_rank
             tracker.log_metrics({"token_rank_effective": token_rank}, step=step)
+            if loss_config.motif is not None and args.motif_probe_batches > 0:
+                probe_batches = []
+                for index, batch in enumerate(val_loader):
+                    if index >= args.motif_probe_batches:
+                        break
+                    probe_batches.append(
+                        move_batch_to_device(batch, device, non_blocking=pin_memory)
+                    )
+                motif_metrics = motif_probe(raw_model, probe_batches, device, bf16=bf16)
+                log(
+                    f"step={step} "
+                    + " ".join(
+                        f"motif_probe_{key}={value:.4f}"
+                        for key, value in sorted(motif_metrics.items())
+                    )
+                )
+                extras.update(
+                    {
+                        f"motif_probe_{key}": value
+                        for key, value in motif_metrics.items()
+                    }
+                )
+                tracker.log_metrics(
+                    {
+                        f"motif_probe_{key}": float(value)
+                        for key, value in motif_metrics.items()
+                    },
+                    step=step,
+                )
             if retrieval_benchmark is not None:
                 retrieval_metrics = evaluate_retrieval(
                     raw_model,

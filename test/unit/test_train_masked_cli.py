@@ -1115,3 +1115,55 @@ class TestOptimizedFlags:
             assert seen["motif_schema_hash"] == "schema1"
             assert seen["streaming"] is True
         return
+
+
+class TestGateProbeArgs:
+    def test_gradient_probe_is_off_by_default(self, monkeypatch):
+        with given("no gate-probe flag"):
+            monkeypatch.setattr("sys.argv", ["train_masked_transformer"])
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("the gradient probe does not run"):
+            assert args.grad_probe_every == 0
+        return
+
+    def test_gradient_probe_interval_parses(self, monkeypatch):
+        with given("a gradient probe every 50 steps"):
+            monkeypatch.setattr(
+                "sys.argv",
+                ["train_masked_transformer", "--grad-probe-every", "50"],
+            )
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("the interval reaches the training loop"):
+            assert args.grad_probe_every == 50
+        return
+
+    def test_motif_probe_batches_default_to_four(self, monkeypatch):
+        with given("no motif-probe flag"):
+            monkeypatch.setattr("sys.argv", ["train_masked_transformer"])
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("four validation batches are probed"):
+            assert args.motif_probe_batches == 4
+        return
+
+    def test_motif_probe_can_be_disabled(self, monkeypatch):
+        with given("an explicit zero motif-probe batch count"):
+            monkeypatch.setattr(
+                "sys.argv",
+                ["train_masked_transformer", "--motif-probe-batches", "0"],
+            )
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("the probe is disabled"):
+            assert args.motif_probe_batches == 0
+        return
