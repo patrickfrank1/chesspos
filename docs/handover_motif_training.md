@@ -36,15 +36,27 @@ environmental when a Ray head runs on the same host), CPU one-step smoke,
 120-step data/worker sweeps on local shards, and a FlashAttention-4 A/B (§7,
 §8.7).
 
-Gate G1 is **done** — see `docs/experiments/gate_g1_2026-12-06.md`.
-Balance and reconstruction pass; the motif head reaches macro AUC 0.521 and
-plateaus, so α stays 0.5 and the U diagnostic is the next step.
+Gate G1 is **done and passes** — see `docs/experiments/gate_g1_2026-12-06.md`.
+Reconstruction, gradient balance, and motif learning all clear their criteria
+(P1 macro AUC **0.794**, 99 % of supervised binary features above chance), so
+α stays 0.5.
+
+**Architecture decision:** keep the single window bottleneck and P1 readout
+(ADR-0002). A per-position readout control scored 0.792, no better than the
+latent; the proposed per-position-latent variant is shelved.
+
+**Instrumentation correction:** the motif probe was indexing the 489 head
+logits with schema channel ids instead of scalar-logit positions, so every
+`motif_probe_*` line logged before `b205fc9` is invalid (~0.5 for any model).
+The probe is fixed and covered by a regression test.
 
 Not done yet:
 
-- U diagnostic (encoder-hidden readout) and an optional support-mask variant,
-  before deciding whether the 20M screening uses the current objective.
+- Optional held-out diagnostic: a slot-conditioned probe on `z` to see whether
+  the latent carries the ten held-out motifs (the encoder does; the trained
+  head does not).
 - The 20M batch/VRAM sweep on the target GPU (needed before any 20–25M run).
+- Data volume for 100k-step main runs.
 - P2 ablation and frozen linear probes.
 
 ---
@@ -458,11 +470,11 @@ pulls `nvidia-cutlass-dsl`, `quack-kernels`, `apache-tvm-ffi` and
 |---|---|---|
 | Reconstruction | val loss 0.873→0.705, occupancy AUC 0.705→0.787, swap delta 0.164→0.612 | pass |
 | Gradient balance | encoder median 1.25 (50/51 in band), bottleneck 1.30 (49/51) | pass |
-| Motif signal | macro AUC 0.507→0.521, plateau from step 2,000; held-out 0.498 | weak |
+| Motif signal | P1 macro AUC **0.794**, 99.1 % of 104 binary features above chance | pass |
 
-Keep `α = 0.5`. The motif plateau is not gradient starvation (3,000 extra
-steps at full α moved the macro by 0.002). Next: U diagnostic to separate
-bottleneck loss from readout/label problems. Details and per-family numbers:
+Keep `α = 0.5` and the single bottleneck (ADR-0002). The per-position readout
+control scored 0.792, equivalent to the latent. The earlier 0.521 reading was
+a probe-indexing bug, not a model failure. Details:
 `docs/experiments/gate_g1_2026-12-06.md`.
 
 ### 11.2 Not ready yet: 20–25M runs
@@ -492,26 +504,27 @@ shorten the main run and accept fewer optimizer steps per game.
 
 ### 11.3 Recommended sequence
 
-1. ~~G1: 5,000 steps~~ — done, α stays 0.5.
-2. ~~U diagnostic~~ — done: encoder hidden states decode motifs at 0.855
-   macro AUC (held-out 0.893) versus P1's 0.521, so the **window bottleneck is
-   the limit**. Next: widen the latent (192 → 512) and/or shorten windows at
-   2M, or add per-position latents, before scaling.
-3. 20-step 20M batch/VRAM sweep on the target GPU; pick batch and workers.
-4. 20–30k-step 20M screening (one seed) on the current 46-shard slice.
-5. Only then decide on the 100k main runs and the data expansion.
+1. ~~G1: 5,000 steps~~ — done and passing; α stays 0.5.
+2. ~~U diagnostic and architecture decision~~ — done: encoder hidden states
+   decode motifs at 0.855 (held-out 0.893) and the corrected P1 is 0.794, so
+   the single bottleneck is kept (ADR-0002). The per-position control adds
+   nothing.
+3. Optional: slot-conditioned probe on `z` for held-out transfer.
+4. 20-step 20M batch/VRAM sweep on the target GPU; pick batch and workers.
+5. 20–30k-step 20M screening (one seed) on the current 46-shard slice.
+6. Only then decide on the 100k main runs and the data expansion.
 
 ---
 
 ## 12. Open decisions
 
-1. G1 result: whether α stays at 0.5 or moves to keep the gradient ratio in
-   `[1/3, 3]`.
-2. Tier 2 data scope: whether the pinned revision (46 shards) is the screening
+1. G1 result: **passed**; α stays at 0.5.
+2. Architecture: **decided** — one window bottleneck (ADR-0002).
+3. Tier 2 data scope: whether the pinned revision (46 shards) is the screening
    pool or more shards are produced first.
-3. 20M config: `d512 6+3 ff1024` (20.6M) vs the deeper `7+3` (22.7M) for the
+4. 20M config: `d512 6+3 ff1024` (20.6M) vs the deeper `7+3` (22.7M) for the
    screening sweep.
-4. Token weighting for main runs: G1 uses `--no-freq-weighting` (skips a CPU
+5. Token weighting for main runs: G1 uses `--no-freq-weighting` (skips a CPU
    unigram pass); main runs may want `--token-weight-preset invfreq`.
-5. Data expansion: keep the 46-shard slice for screening only, or produce the
+6. Data expansion: keep the 46-shard slice for screening only, or produce the
    full 58 GB train split before the 100k-step main runs.
