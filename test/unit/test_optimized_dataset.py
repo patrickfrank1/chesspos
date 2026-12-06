@@ -34,14 +34,18 @@ from src.dataset.optimized_dataset import (
     feature_table,
     game_id_to_int,
     int_to_game_id,
+    load_staging_manifest,
     marker_path,
     merge_parquet_parts,
     plan_shards,
     process_source_shard,
     result_to_id,
     sha256_file,
+    staged_output_paths,
+    staging_manifest_path,
     token_path,
     token_table,
+    write_staging_manifest,
 )
 from src.dataset.token_stream import CLS, SEGMENT_LEN, SEP
 
@@ -758,6 +762,7 @@ class TestConfig:
                 {"token_layout": "unknown"},
                 {"source_revision": ""},
                 {"optimized_repo": ""},
+                {"upload_mode": "sometimes"},
             ]
 
         with when("each config is built"):
@@ -789,4 +794,127 @@ class TestConfig:
             assert plans[0].feature_path == (
                 f"features/{config.schema_hash}/abc123/test/source_a/batch_0000.parquet"
             )
+        return
+
+
+class TestPerRunUpload:
+    """Deferred uploads: one Hub commit per driver invocation."""
+
+    def test_per_run_upload_defers_until_a_single_commit(self, tmp_path):
+        with given("an uploading ETL config that batches commits per run"):
+            source_root = tmp_path / "source"
+            make_source_corpus(source_root)
+            config = make_etl_config(tmp_path, upload=True, upload_mode="per_run")
+            relative = "test/source_a/batch_0000.parquet"
+            uploaded: list[str] = []
+
+        with when("the shard is processed"):
+            result = process_source_shard(
+                config,
+                relative,
+                source_path=source_root / relative,
+                upload_file=lambda local, path: uploaded.append(path),
+            )
+
+        with then("nothing is uploaded yet and the staged files survive"):
+            assert uploaded == []
+            assert result["tokens_written"] is True
+            assert result["features_written"] is True
+
+        with then("both trees' parquet and marker files are staged"):
+            staged = staged_output_paths(config, relative, ("tokens", "features"))
+            assert len(staged) == 4
+            for local, path_in_repo in staged:
+                assert local.exists(), local
+                assert path_in_repo.endswith(
+                    ("batch_0000.parquet", "batch_0000.complete.json")
+                )
+        return
+
+    def test_per_run_stages_only_the_requested_trees(self, tmp_path):
+        with given("a shard that only needs its feature tree"):
+            source_root = tmp_path / "source"
+            make_source_corpus(source_root)
+            config = make_etl_config(tmp_path, upload=True, upload_mode="per_run")
+            relative = "test/source_a/batch_0000.parquet"
+
+        with when("the shard is processed for features only"):
+            process_source_shard(
+                config,
+                relative,
+                source_path=source_root / relative,
+                trees=("features",),
+            )
+
+        with then("only the feature parquet and marker are staged"):
+            staged = staged_output_paths(config, relative, ("features",))
+            assert len(staged) == 2
+            assert all(local.exists() for local, _ in staged)
+            assert not (
+                Path(config.work_dir)
+                / relative.removesuffix(".parquet")
+                / token_path(config.source_revision, relative)
+            ).exists()
+        return
+
+
+class TestStagingManifest:
+    """The per-run staging manifest survives a failed or crashed commit."""
+
+    def test_staging_manifest_round_trips_repo_paths(self, tmp_path):
+        with given("a staged parquet file recorded in the manifest"):
+            config = make_etl_config(tmp_path, upload=True, upload_mode="per_run")
+            relative = "test/source_a/batch_0000.parquet"
+            repo_path = token_path(config.source_revision, relative)
+            local = tmp_path / "stage" / repo_path
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_bytes(b"staged")
+
+        with when("the manifest is written and read back"):
+            write_staging_manifest(config, {repo_path: local})
+            loaded = load_staging_manifest(config)
+
+        with then("the repo path maps to the staged file"):
+            assert loaded == {repo_path: local}
+            assert staging_manifest_path(config).exists()
+        return
+
+    def test_staging_manifest_ignores_missing_files(self, tmp_path):
+        with given("a manifest entry whose local file has disappeared"):
+            config = make_etl_config(tmp_path, upload=True, upload_mode="per_run")
+            repo_path = token_path(
+                config.source_revision, "test/source_a/batch_0000.parquet"
+            )
+            missing = tmp_path / "stage" / "gone.parquet"
+
+        with when("the manifest is loaded"):
+            write_staging_manifest(config, {repo_path: missing})
+            loaded = load_staging_manifest(config)
+
+        with then("the stale entry is dropped"):
+            assert loaded == {}
+        return
+
+    def test_staging_manifest_ignores_a_different_source_revision(self, tmp_path):
+        with given("a manifest written for another source revision"):
+            config = make_etl_config(tmp_path, upload=True, upload_mode="per_run")
+            other = make_etl_config(
+                tmp_path,
+                upload=True,
+                upload_mode="per_run",
+                source_revision="def456",
+            )
+            repo_path = token_path(
+                config.source_revision, "test/source_a/batch.parquet"
+            )
+            local = tmp_path / "stage" / "batch.parquet"
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_bytes(b"staged")
+            write_staging_manifest(other, {repo_path: local})
+
+        with when("a different revision loads the manifest"):
+            loaded = load_staging_manifest(config)
+
+        with then("nothing is reused"):
+            assert loaded == {}
         return

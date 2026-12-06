@@ -618,7 +618,16 @@ Resource/concurrency guidance:
   ~80%.
 - `max_retries=2`; a failed shard is retried. For train shards (~5 h each),
   per-tree parts make retries cheap.
-- Upload concurrency 2–4; use a queue/semaphore in the driver.
+- Upload behaviour is controlled by `upload_mode`:
+  - `per_shard` (default): each shard commits its parquet + marker (four
+    commits) as it finishes. Durable and resumable, but the Hub caps
+    repository commits at **128 per hour**, so a run that completes more than
+    ~30 shards per hour must be paced or it will hit HTTP 429.
+  - `per_run` (rare, one-off): shard tasks stage their outputs under
+    `work_dir` and the driver creates a **single commit** for the whole
+    invocation. Use it only when a run is otherwise blocked by the commit
+    limit; it keeps no Hub resume markers until the end and stages the whole
+    run's output on disk.
 - Start the disk watchdog from the Ray skill before a long run:
   `setsid /tmp/opencode/disk_watch.sh >/dev/null 2>&1 < /dev/null &`.
 - Monitor with `ray job logs`, `ray status`, and `df -h /`; never restart a

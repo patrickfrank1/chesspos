@@ -109,6 +109,10 @@ class MotifEtlConfig:
     max_retries: int = 2
     zstd_level: int = 9
     upload: bool = True
+    # "per_shard" uploads each shard's four files as it finishes (durable,
+    # resumable default). "per_run" stages them on disk and has the driver
+    # create a single Hub commit at the end; use it only for rare one-offs.
+    upload_mode: str = "per_shard"
     use_ray: bool = True
     cache_dir: str = "data/motif-etl/cache"
     work_dir: str = "data/motif-etl/work"
@@ -150,6 +154,11 @@ class MotifEtlConfig:
             raise ValueError(
                 f"unsupported token layout {self.token_layout!r}; "
                 f"expected {TOKEN_LAYOUT!r}"
+            )
+        if self.upload_mode not in ("per_shard", "per_run"):
+            raise ValueError(
+                f"unsupported upload_mode {self.upload_mode!r}; "
+                "expected 'per_shard' or 'per_run'"
             )
         return
 
@@ -335,6 +344,34 @@ def marker_path(parquet_path: str | Path) -> str:
     if not path.endswith(".parquet"):
         raise ValueError(f"not a Parquet path: {path}")
     return path.removesuffix(".parquet") + ".complete.json"
+
+
+def staged_output_paths(
+    config: MotifEtlConfig,
+    relative_path: str,
+    trees: Sequence[str],
+) -> list[tuple[Path, str]]:
+    """Local staging paths paired with repo paths for one shard's trees.
+
+    Used by ``upload_mode == "per_run"``: the shard task leaves the merged
+    Parquet and marker files under ``config.work_dir``; the driver commits
+    every shard in one go and then deletes the staged files.
+    """
+    work_root = Path(config.work_dir) / relative_path.removesuffix(".parquet")
+    items: list[tuple[Path, str]] = []
+    for tree in trees:
+        if tree == "tokens":
+            repo_path = token_path(config.source_revision, relative_path)
+        elif tree == "features":
+            repo_path = feature_path(
+                config.schema_hash, config.source_revision, relative_path
+            )
+        else:
+            raise ValueError(f"unknown tree: {tree!r}")
+        output = work_root / repo_path
+        items.append((output, repo_path))
+        items.append((output.with_suffix(".complete.json"), marker_path(repo_path)))
+    return items
 
 
 def feature_path_from_token_path(token: str, schema_hash: str) -> str:
@@ -577,6 +614,51 @@ def update_manifest(
         raise ValueError(f"manifest {path} has a non-object shards field")
     shards[shard] = dict(entry)
     _write_json_atomic(path, payload)
+    return
+
+
+def staging_manifest_path(config: MotifEtlConfig) -> Path:
+    """Path of the per-run staging manifest (``upload_mode == "per_run"``)."""
+    return Path(config.work_dir) / "_per_run_staged.json"
+
+
+def load_staging_manifest(config: MotifEtlConfig) -> dict[str, Path]:
+    """Return repo path -> staged file from an earlier per-run invocation.
+
+    Entries from a different source revision/schema or whose local file has
+    since disappeared are ignored, so a stale manifest cannot block a run.
+    """
+    payload = _load_json(staging_manifest_path(config))
+    if payload is None:
+        return {}
+    if payload.get("source_revision") != config.source_revision:
+        return {}
+    if payload.get("schema_hash") != config.schema_hash:
+        return {}
+    files = payload.get("files")
+    if not isinstance(files, dict):
+        return {}
+    staged: dict[str, Path] = {}
+    for repo_path, local in files.items():
+        path = Path(str(local))
+        if path.exists():
+            staged[str(repo_path)] = path
+    return staged
+
+
+def write_staging_manifest(
+    config: MotifEtlConfig,
+    files: Mapping[str, str | Path],
+) -> None:
+    """Record repo path -> staged local file for a later single commit."""
+    _write_json_atomic(
+        staging_manifest_path(config),
+        {
+            "source_revision": config.source_revision,
+            "schema_hash": config.schema_hash,
+            "files": {repo_path: str(local) for repo_path, local in files.items()},
+        },
+    )
     return
 
 
@@ -868,28 +950,23 @@ def process_source_shard(
         outputs[tree] = output
 
     if config.upload:
-        upload = upload_file or _default_upload(config)
-        for tree in requested:
-            upload(
-                outputs[tree],
-                (
+        local_markers = {
+            tree: outputs[tree].with_suffix(".complete.json") for tree in requested
+        }
+        for tree, local_marker in local_markers.items():
+            _write_json_atomic(local_marker, markers[tree])
+        if config.upload_mode == "per_shard":
+            upload = upload_file or _default_upload(config)
+            for tree in requested:
+                repo_path = (
                     token_path(config.source_revision, relative_path)
                     if tree == "tokens"
                     else feature_path(
                         config.schema_hash, config.source_revision, relative_path
                     )
-                ),
-            )
-            marker_path_in_repo = marker_path(
-                token_path(config.source_revision, relative_path)
-                if tree == "tokens"
-                else feature_path(
-                    config.schema_hash, config.source_revision, relative_path
                 )
-            )
-            local_marker = outputs[tree].with_suffix(".complete.json")
-            _write_json_atomic(local_marker, markers[tree])
-            upload(local_marker, marker_path_in_repo)
+                upload(outputs[tree], repo_path)
+                upload(local_markers[tree], marker_path(repo_path))
     else:
         for tree, marker in markers.items():
             repo_path = (
@@ -927,7 +1004,7 @@ def process_source_shard(
     update_manifest(config.manifest_path, config, relative_path, entry)
 
     shutil.rmtree(parts_root, ignore_errors=True)
-    if config.upload:
+    if config.upload and config.upload_mode == "per_shard":
         for output in outputs.values():
             output.unlink(missing_ok=True)
             output.with_suffix(".complete.json").unlink(missing_ok=True)

@@ -9,7 +9,17 @@ import pytest
 
 from bdd import given, then, when
 from optimized_support import make_etl_config
-from src.dataset.optimized_dataset import MotifEtlConfig, plan_shards
+from src.dataset.optimized_dataset import (
+    MotifEtlConfig,
+    feature_path,
+    load_staging_manifest,
+    marker_path,
+    plan_shards,
+    staged_output_paths,
+    staging_manifest_path,
+    token_path,
+    write_staging_manifest,
+)
 from src.run.build_optimized_dataset import (
     PlanOutcome,
     config_from_dict,
@@ -109,6 +119,7 @@ class TestConfigLoading:
             assert config.upload is False
             assert config.max_positions == 500
             assert config.schema_hash
+            assert config.upload_mode == "per_shard"
         return
 
     def test_list_fields_become_tuples(self):
@@ -439,4 +450,220 @@ class TestRunPlan:
 
         with then("the manifest marks the shard failed"):
             assert manifest["shards"][plan.path]["status"] == "failed"
+        return
+
+
+class TestPerRunCommit:
+    """Opt-in one-commit-per-run uploads (rare, one-off recoveries)."""
+
+    def expected_repo_paths(self, config: MotifEtlConfig, plans) -> set[str]:
+        paths: set[str] = set()
+        for plan in plans:
+            token = token_path(config.source_revision, plan.path)
+            feature = feature_path(
+                config.schema_hash, config.source_revision, plan.path
+            )
+            paths.update({token, marker_path(token), feature, marker_path(feature)})
+        return paths
+
+    def test_all_shards_are_committed_once(self, tmp_path):
+        with given("two shards and an opt-in per-run uploading config"):
+            config = make_etl_config(tmp_path, upload=True, upload_mode="per_run")
+            plans = plan_shards(
+                [
+                    "test/source_a/batch_0000.parquet",
+                    "test/source_a/batch_0001.parquet",
+                ],
+                config,
+            )
+            executor = FakeExecutor()
+            commits: list[list[tuple[Path, str]]] = []
+
+            def commit(cfg, items):
+                commits.append(list(items))
+                return
+
+        with when("the plan is run"):
+            outcome = run_plan(
+                plans,
+                executor=executor,
+                marker_loader=lambda path: None,
+                config=config,
+                commit_files=commit,
+            )
+
+        with then("one commit carries every shard's parquet and marker"):
+            assert outcome.upload_error is None
+            assert len(commits) == 1
+            assert {path for _, path in commits[0]} == self.expected_repo_paths(
+                config, plans
+            )
+            assert len(commits[0]) == 8
+        return
+
+    def test_commit_failure_is_reported_and_keeps_results(self, tmp_path):
+        with given("a per-run config whose single commit fails"):
+            config = make_etl_config(tmp_path, upload=True, upload_mode="per_run")
+            plan = plan_shards(["test/source_a/batch_0000.parquet"], config)[0]
+            executor = FakeExecutor()
+
+            def commit(cfg, items):
+                raise RuntimeError("429 Too Many Requests")
+                return
+
+        with when("the plan is run"):
+            outcome = run_plan(
+                [plan],
+                executor=executor,
+                marker_loader=lambda path: None,
+                config=config,
+                commit_files=commit,
+            )
+
+        with then("the shard result survives and the upload error is recorded"):
+            assert [result["shard"] for result in outcome.processed] == [plan.path]
+            assert outcome.upload_error is not None
+            assert "429" in outcome.upload_error
+        return
+
+    def test_per_shard_mode_does_not_use_the_run_commit(self, tmp_path):
+        with given("an uploading config using the default per-shard mode"):
+            config = make_etl_config(tmp_path, upload=True)
+            plan = plan_shards(["test/source_a/batch_0000.parquet"], config)[0]
+            executor = FakeExecutor()
+            commits: list[object] = []
+
+        with when("the plan is run"):
+            run_plan(
+                [plan],
+                executor=executor,
+                marker_loader=lambda path: None,
+                config=config,
+                commit_files=lambda cfg, items: commits.append(items),
+            )
+
+        with then("the batch commit is never invoked"):
+            assert commits == []
+        return
+
+    def test_staged_files_are_removed_after_a_successful_commit(self, tmp_path):
+        with given("staged parquet and marker files written to disk"):
+            from src.dataset.optimized_dataset import staged_output_paths
+
+            config = make_etl_config(tmp_path, upload=True, upload_mode="per_run")
+            plan = plan_shards(["test/source_a/batch_0000.parquet"], config)[0]
+            executor = FakeExecutor()
+            staged = staged_output_paths(config, plan.path, ("tokens", "features"))
+            for local, _ in staged:
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_bytes(b"staged")
+
+        with when("the plan is run and the single commit succeeds"):
+            run_plan(
+                [plan],
+                executor=executor,
+                marker_loader=lambda path: None,
+                config=config,
+                commit_files=lambda cfg, items: None,
+            )
+
+        with then("the staged files are cleaned up"):
+            assert all(not local.exists() for local, _ in staged)
+        return
+
+
+def repo_paths_for(config: MotifEtlConfig, plans) -> set[str]:
+    paths: set[str] = set()
+    for plan in plans:
+        token = token_path(config.source_revision, plan.path)
+        feature = feature_path(config.schema_hash, config.source_revision, plan.path)
+        paths.update({token, marker_path(token), feature, marker_path(feature)})
+    return paths
+
+
+class TestPerRunRecovery:
+    """A failed commit must not discard staged extraction work."""
+
+    def stage_shard(self, config, plan, trees=("tokens", "features")):
+        staged = staged_output_paths(config, plan.path, trees)
+        for local, repo_path in staged:
+            local.parent.mkdir(parents=True, exist_ok=True)
+            if repo_path.endswith(".complete.json"):
+                tree = "tokens" if repo_path.startswith("tokens/") else "features"
+                local.write_text(json.dumps(complete(plan.path, tree, config)))
+            else:
+                local.write_bytes(b"staged")
+        write_staging_manifest(
+            config, {repo_path: local for local, repo_path in staged}
+        )
+        return staged
+
+    def test_failed_commit_keeps_files_and_manifest(self, tmp_path):
+        with given("a staged shard and a commit that fails"):
+            config = make_etl_config(tmp_path, upload=True, upload_mode="per_run")
+            plan = plan_shards(["test/source_a/batch_0000.parquet"], config)[0]
+            staged = self.stage_shard(config, plan)
+            executor = FakeExecutor()
+
+            def commit(cfg, items):
+                raise RuntimeError("429 Too Many Requests")
+                return
+
+        with when("the plan is run"):
+            outcome = run_plan(
+                [plan],
+                executor=executor,
+                marker_loader=lambda path: None,
+                config=config,
+                commit_files=commit,
+            )
+
+        with then("the staged files and manifest survive for a later retry"):
+            assert outcome.upload_error is not None
+            assert all(local.exists() for local, _ in staged)
+            assert set(load_staging_manifest(config)) == {
+                repo_path for _, repo_path in staged
+            }
+        return
+
+    def test_rerun_commits_staged_shards_without_re_extracting(self, tmp_path):
+        with given("one shard already staged and one still missing"):
+            config = make_etl_config(tmp_path, upload=True, upload_mode="per_run")
+            plans = plan_shards(
+                [
+                    "test/source_a/batch_0000.parquet",
+                    "test/source_a/batch_0001.parquet",
+                ],
+                config,
+            )
+            staged = self.stage_shard(config, plans[0])
+            executor = FakeExecutor()
+            commits: list[list[tuple[Path, str]]] = []
+
+            def commit(cfg, items):
+                commits.append(list(items))
+                return
+
+        with when("the plan is run again"):
+            outcome = run_plan(
+                plans,
+                executor=executor,
+                marker_loader=lambda path: None,
+                config=config,
+                commit_files=commit,
+            )
+
+        with then("only the missing shard is extracted"):
+            assert executor.submitted == [(plans[1].path, ("tokens", "features"))]
+
+        with then("one commit carries the staged and new files"):
+            assert outcome.upload_error is None
+            assert len(commits) == 1
+            assert {repo_path for _, repo_path in commits[0]} == repo_paths_for(
+                config, plans
+            )
+
+        with then("the staged files and manifest are cleaned up"):
+            assert all(not local.exists() for local, _ in staged)
+            assert not staging_manifest_path(config).exists()
         return

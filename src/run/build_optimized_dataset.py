@@ -23,9 +23,13 @@ from src.dataset.optimized_dataset import (
     TREES,
     MotifEtlConfig,
     ShardPlan,
+    load_staging_manifest,
     plan_shards,
     process_source_shard,
+    staged_output_paths,
+    staging_manifest_path,
     update_manifest,
+    write_staging_manifest,
 )
 
 
@@ -86,6 +90,7 @@ class PlanOutcome:
     processed: list[dict[str, Any]] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     failed: dict[str, str] = field(default_factory=dict)
+    upload_error: str | None = None
 
 
 class ShardExecutor(Protocol):
@@ -149,6 +154,30 @@ class RayExecutor:
         return self._ray.get(handle)
 
 
+def _default_commit(
+    config: MotifEtlConfig,
+    items: Sequence[tuple[Path, str]],
+) -> None:
+    """Upload every staged file in a single Hub commit."""
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    api = HfApi()
+    operations = [
+        CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(local))
+        for local, repo_path in items
+    ]
+    api.create_commit(
+        repo_id=config.optimized_repo,
+        repo_type="dataset",
+        operations=operations,
+        commit_message=(
+            f"Add {len(operations)} optimized token/feature files "
+            f"({config.source_revision[:12]})"
+        ),
+    )
+    return
+
+
 def run_plan(
     plans: Sequence[ShardPlan],
     *,
@@ -156,13 +185,27 @@ def run_plan(
     marker_loader: Callable[[str], Mapping[str, Any] | None],
     config: MotifEtlConfig,
     log: Callable[[str], None] | None = None,
+    commit_files: Callable[[MotifEtlConfig, Sequence[tuple[Path, str]]], None]
+    | None = None,
 ) -> PlanOutcome:
     """Run every plan with a bounded in-flight window and retries."""
     log = log or (lambda message: None)
     outcome = PlanOutcome()
+    per_run = config.upload and config.upload_mode == "per_run"
+    staged: dict[str, Path] = load_staging_manifest(config) if per_run else {}
+    hub_marker_loader = marker_loader
+
+    def marker_lookup(path: str) -> Mapping[str, Any] | None:
+        local = staged.get(path)
+        if local is not None and local.exists():
+            with open(local, encoding="utf-8") as handle:
+                payload = json.load(handle)
+            return payload if isinstance(payload, dict) else None
+        return hub_marker_loader(path)
+
     pending: list[tuple[ShardPlan, tuple[str, ...], int]] = []
     for plan in plans:
-        trees = completed_trees(plan, marker_loader, config)
+        trees = completed_trees(plan, marker_lookup, config)
         if not trees:
             outcome.skipped.append(plan.path)
             log(f"skip complete shard: {plan.path}")
@@ -186,7 +229,7 @@ def run_plan(
                 result = executor.result(handle)
             except Exception as error:  # noqa: BLE001 - surfaced in the summary
                 message = f"{type(error).__name__}: {error}"
-                remaining = completed_trees(plan, marker_loader, config)
+                remaining = completed_trees(plan, marker_lookup, config)
                 if remaining and attempt < config.max_retries:
                     log(
                         f"retry {plan.path} (attempt {attempt + 2}/"
@@ -207,11 +250,32 @@ def run_plan(
             entry["status"] = "complete"
             update_manifest(config.manifest_path, config, plan.path, entry)
             outcome.processed.append(result)
+            if per_run:
+                for local, repo_path in staged_output_paths(config, plan.path, trees):
+                    staged[repo_path] = local
+                write_staging_manifest(
+                    config,
+                    {repo_path: local for repo_path, local in staged.items()},
+                )
             log(
                 f"done {plan.path}: {result['rows']} games, "
                 f"{result['positions']} positions, "
                 f"{result.get('ms_per_position', 0.0):.3f} ms/position"
             )
+
+    if per_run and staged:
+        items = [(staged[repo_path], repo_path) for repo_path in sorted(staged)]
+        commit = commit_files or _default_commit
+        try:
+            commit(config, items)
+        except Exception as error:  # noqa: BLE001 - surfaced in the summary
+            outcome.upload_error = f"{type(error).__name__}: {error}"
+            log(f"batch commit failed: {outcome.upload_error}")
+        else:
+            for local, _ in items:
+                local.unlink(missing_ok=True)
+            staging_manifest_path(config).unlink(missing_ok=True)
+            log(f"committed {len(items)} files in one Hub commit")
     return outcome
 
 
@@ -312,6 +376,8 @@ def run(
     *,
     local: bool = False,
     log: Callable[[str], None] = print,
+    commit_files: Callable[[MotifEtlConfig, Sequence[tuple[Path, str]]], None]
+    | None = None,
 ) -> PlanOutcome:
     """Plan, execute and summarise one ETL invocation."""
     shards = _select_shards(_list_source_shards(config), config)
@@ -332,11 +398,14 @@ def run(
         marker_loader=_make_marker_loader(config),
         config=config,
         log=log,
+        commit_files=commit_files,
     )
     log(
         f"summary: {len(outcome.processed)} processed, "
         f"{len(outcome.skipped)} skipped, {len(outcome.failed)} failed"
     )
+    if outcome.upload_error:
+        log(f"upload failed: {outcome.upload_error}")
     _refresh_dataset_card(config, log)
     for shard, message in outcome.failed.items():
         log(f"failed: {shard}: {message}")
@@ -371,7 +440,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     config = config_from_dict(load_yaml_config(config_path))
     outcome = run(config, local=args.local)
-    return 1 if outcome.failed else 0
+    return 1 if outcome.failed or outcome.upload_error else 0
 
 
 if __name__ == "__main__":
