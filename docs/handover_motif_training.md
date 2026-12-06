@@ -52,7 +52,16 @@ The probe is fixed and covered by a regression test.
 
 Not done yet:
 
-- Optional held-out diagnostic: a slot-conditioned probe on `z` to see whether
+- **Motif-extractor definitions (deferred, do not fix during the screening).**
+  `2b3f0e1` changed `LIN-07` (`bishop_diagonal_open`) and `ACT-27`
+  (`bishop_outside_pawn_chain`) from "pawns anywhere on the diagonal" (the
+  spec) to "the first blocker is a pawn", and `SPA-12` diverges on multi-queen
+  positions. The pinned dataset was built before that commit with the old,
+  spec-correct definitions, so it is kept as the contract: labels are valid,
+  just slightly inaccurate for those channels. Re-running the ETL today would
+  silently change them; a future run must either restore the whole-ray scan or
+  document the new definition explicitly. A semantic audit of 17,761 positions
+  found mismatches only in these six channels.- Optional held-out diagnostic: a slot-conditioned probe on `z` to see whether
   the latent carries the ten held-out motifs (the encoder does; the trained
   head does not).
 - The 20M batch/VRAM sweep on the target GPU (needed before any 20–25M run).
@@ -94,6 +103,45 @@ Box gotchas:
   the CPUs. It is not part of training; do not kill it.
 - `python3 -m src.run.train_masked_transformer --help` and the trainer import
   `mlflow` unconditionally; it must be installed even with tracking off.
+
+### 2.1 New pod (provisioned 2026-12-06, replaces the 5070 box)
+
+| Item | Value |
+|---|---|
+| Provider / instance | vast.ai instance `64441720`, offer `64068264`, `ssh://root@115.78.134.198:53007` |
+| GPUs | 2× RTX 5070 Ti, 16,303 MiB each (32 GB total), **sm_120**, PCIe x16 |
+| Price | **$0.317/h** (≈$0.49 per 1M training windows at batch 64) |
+| CPUs / RAM | 20 cores, 62 GB |
+| Disk | 200 GB overlay requested (3.2 TB available) |
+| Network | ~890 Mb/s down/up; reliability 0.9947, Vietnam |
+| Driver / CUDA | 595.104.02 / CUDA 13.2 |
+| Python | conda env `/opt/conda/envs/chess` (3.11) |
+| torch | 2.14.1+cu130 (triton 3.8); gcc 11.4 + `libcuda.so` symlink installed for `torch.compile` |
+| Attention | `attention=native`, `flash=False` |
+| Code | `/workspace/chesspos`, tip `adbc30c` |
+| Data | `/workspace/g1-data/datasets--patrickfrank1--chess-positions-with-features/snapshots/612ce78efca57a7563496d03c1c37f4e4410d7c6` |
+
+**The `pytorch/pytorch` image's system Python is 3.10 and cannot import the
+repo** (`typing.NotRequired`). Use the conda env explicitly:
+
+```bash
+export PYTHONPATH=/workspace/chesspos
+/opt/conda/envs/chess/bin/python -m src.run.train_masked_transformer ...
+```
+
+Measured 20.68M (`d512`, 6 enc + 3 dec, 8 heads, `ff1024`, latent 256),
+`seq 2048`, bf16, `torch.compile`, grad checkpointing, local 53-shard data:
+
+| Global batch | Per GPU | Peak VRAM | Padded tok/s | Note |
+|---|---|---|---|---|
+| 48 | 24 | 7.67 GB | 354,799 | |
+| 64 | 32 | 9.97 GB | **369,009** | chosen: 5.5 GB eval headroom |
+| 96 | 48 | 14.27 GB | 359,944 | 1.2 GB headroom, too tight |
+| 112 | 56 | — | OOM | |
+
+Throughput is flat from 48 to 96 (compute-bound, as expected). 369k padded
+tok/s is ~2.4× the 2× RTX 5070 box (152k), i.e. **~180 windows/s**: 1M windows
+≈ 1.5 h ≈ $0.49, a 30k-step screening run at batch 64 ≈ 3 h ≈ $0.95.
 
 ---
 
@@ -143,12 +191,17 @@ cd /workspace/chesspos
 **Pinned source revision:** `d6e84d428b85aa4fdb0d7febb8d006aeb5993cc6`
 **Motif schema hash:** `ff4f1e76ad6e2864290814b5c0be733c6f80c4eef5e5fa0ba7d02eefd0d12d29`
 
-| Split | Shards | Games | Features | Tokens | Positions (est.) |
+| Split | Shards | Games | Tokens | Features | Positions |
 |---|---|---|---|---|---|
-| train | 46 | 1,639,671 | 8.37 GB | 0.65 GB | ~21.6M |
-| test | 30 | — | 1.74 GB | 0.13 GB | ~4.5M |
+| train | 53 | 2,293,562 | 0.91 GB | 11.72 GB | 176.2M |
+| test | 39 | 639,387 | 0.25 GB | 3.28 GB | 49.4M |
 
-Coverage of the pinned revision: `2023-01…04`, `2024-01…04/06/07` standard
+Measured on the new box, 2026-12-06 (the earlier table in this document
+understated the corpus by ~8× in positions; 257 game ids collide, 0.01 %).
+One epoch is **one window per game**, not one per position: the streaming
+reader yields ~2.29M windows per pass, each sampling a single span of a game.
+
+Coverage of the pinned revision: `2023-01…05`, `2024-01…04/06/07` standard
 rated, plus elite `2014-02…12` and `2015-01…12`. (The ETL config is named
 "2023" but the revision also carries the elite and 2024 shards.)
 
@@ -407,7 +460,7 @@ pulls `nvidia-cutlass-dsl`, `quack-kernels`, `apache-tvm-ffi` and
 
 Measured on the pod with the 20.59M config (`d512`, 6 enc + 3 dec, 8 heads,
 `ff1024`, latent 256), `seq 2048`, bf16, `torch.compile`, grad checkpointing on,
-local 46-shard data:
+local 53-shard data:
 
 | Batch (global) | Per GPU | VRAM | Padded tok/s | Note |
 |---|---|---|---|---|
@@ -515,26 +568,28 @@ a probe-indexing bug, not a model failure. Details:
 
 | Prerequisite | Status | Action |
 |---|---|---|
-| Target GPU known (VRAM, sm, torch) | **missing** | inspect the new box; the numbers here are for 12 GB RTX 5070s |
-| 20M batch/VRAM sweep | done | batch 32 (5.96 GB, ~152k tok/s steady); batch 64 uses 9.94 GB |
+| Target GPU known (VRAM, sm, torch) | **done** (§2.1) | 2× RTX 5070 Ti, 32 GB total, sm_120, torch 2.14.1+cu130 |
+| 20M batch/VRAM sweep | **done** (§2.1) | batch 64 (9.97 GB, 369k padded tok/s, ~180 windows/s) |
 | α from G1 | done | keep 0.5; the ratio is inside `[1/3, 3]` |
 | Data volume for the target run | **decision needed** | see below |
 | Eval/probe memory at 20M | not measured | part of the batch sweep |
 | Checkpoint upload to the HF bucket | not exercised | the first G1 save verifies it |
 
-**Data volume is the main gap.** The pinned revision has ~21.6M positions
-(1.64M games, 46 shards) ≈ 1.1M windows per pass at ~19 positions/window:
+**Data volume is no longer the constraint.** Measured on the new box: 53 train
+shards, 2,293,562 games, 176.2M positions. A pass is **one window per game**
+(~2.29M windows), and each window samples one span of a ~77-position game:
 
-| Run | Windows | Passes over the corpus |
+| Run | Windows | Epochs over the games |
 |---|---|---|
-| G1, 5k × 128 | 640k | 0.6 |
-| Screening, 20k × 48 | 960k | 0.9 |
-| Main, 100k × 240 | 24M | ~21 |
+| G1, 5k × 128 | 640k | 0.28 |
+| Screening, 20k × 64 | 1.28M | 0.56 |
+| Screening, 30k × 64 | 1.92M | 0.84 |
+| Main, 100k × 64 | 6.4M | 2.8 |
+| Main, 100k × 240 | 24M | 10.5 |
 
-The screening runs are feasible on the current slice; the plan's 100k-step
-main run would see the same games ~21 times. Either produce/attach ~10–20×
-more shards (the full `patrickfrank1/chess-positions` train split is 58 GB) or
-shorten the main run and accept fewer optimizer steps per game.
+The screening runs see no game twice. The main run repeats games ~3× at batch
+64 and ~10× at batch 240, so producing more shards is optional rather than a
+blocker.
 
 ### 11.3 Recommended sequence
 
@@ -545,7 +600,7 @@ shorten the main run and accept fewer optimizer steps per game.
    nothing.
 3. Optional: slot-conditioned probe on `z` for held-out transfer.
 4. 20-step 20M batch/VRAM sweep on the target GPU; pick batch and workers.
-5. 20–30k-step 20M screening (one seed) on the current 46-shard slice.
+5. 20–30k-step 20M screening (one seed) on the current 53-shard slice.
 6. Only then decide on the 100k main runs and the data expansion.
 
 ---
@@ -554,11 +609,12 @@ shorten the main run and accept fewer optimizer steps per game.
 
 1. G1 result: **passed**; α stays at 0.5.
 2. Architecture: **decided** — one window bottleneck (ADR-0002).
-3. Tier 2 data scope: whether the pinned revision (46 shards) is the screening
-   pool or more shards are produced first.
+3. Tier 2 data scope: **resolved** for screening — the pinned revision has 53
+   shards / 2.29M games, enough for <1 epoch per screening run.
 4. 20M config: `d512 6+3 ff1024` (20.6M) vs the deeper `7+3` (22.7M) for the
    screening sweep.
 5. Token weighting for main runs: G1 uses `--no-freq-weighting` (skips a CPU
    unigram pass); main runs may want `--token-weight-preset invfreq`.
-6. Data expansion: keep the 46-shard slice for screening only, or produce the
-   full 58 GB train split before the 100k-step main runs.
+6. Data expansion: optional, not blocking. The current slice gives ~3 epochs
+   at batch 64 for a 100k-step main run; more shards would only help the
+   batch-240 variant (~10.5 epochs).

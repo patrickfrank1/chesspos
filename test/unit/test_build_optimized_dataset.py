@@ -22,6 +22,7 @@ from src.dataset.optimized_dataset import (
 )
 from src.run.build_optimized_dataset import (
     PlanOutcome,
+    WorkItem,
     config_from_dict,
     load_yaml_config,
     run_plan,
@@ -47,8 +48,8 @@ def complete(path: str, tree: str, config: MotifEtlConfig) -> dict:
 
 
 class FakeHandle:
-    def __init__(self, plan) -> None:
-        self.plan = plan
+    def __init__(self, item: WorkItem) -> None:
+        self.item = item
         self.attempt = 0
         return
 
@@ -56,18 +57,25 @@ class FakeHandle:
 class FakeExecutor:
     """Minimal stand-in for the Ray executor used by ``run_plan``."""
 
-    def __init__(self, failures: dict[str, int] | None = None) -> None:
+    def __init__(
+        self,
+        failures: dict[str, int] | None = None,
+        chunk_failures: dict[tuple[str, int], int] | None = None,
+    ) -> None:
         self.failures = dict(failures or {})
+        self.chunk_failures = dict(chunk_failures or {})
         self.submitted: list[tuple[str, tuple[str, ...]]] = []
+        self.chunk_order: list[int | None] = []
         self.pending: list[FakeHandle] = []
         self.in_flight = 0
         self.max_in_flight = 0
         return
 
-    def submit(self, plan, trees):
-        self.submitted.append((plan.path, tuple(trees)))
-        handle = FakeHandle(plan)
-        handle.attempt = sum(1 for path, _ in self.submitted if path == plan.path)
+    def submit(self, item: WorkItem):
+        self.submitted.append((item.plan.path, tuple(item.trees)))
+        self.chunk_order.append(item.chunk_index)
+        handle = FakeHandle(item)
+        handle.attempt = sum(1 for path, _ in self.submitted if path == item.plan.path)
         self.pending.append(handle)
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
@@ -80,7 +88,21 @@ class FakeExecutor:
 
     def result(self, handle):
         self.in_flight -= 1
-        path = handle.plan.path
+        item = handle.item
+        path = item.plan.path
+        if item.chunk_index is not None:
+            key = (path, item.chunk_index)
+            remaining = self.chunk_failures.get(key, 0)
+            if remaining > 0:
+                self.chunk_failures[key] = remaining - 1
+                raise RuntimeError(f"boom {path} chunk {item.chunk_index}")
+            return {
+                "shard": path,
+                "chunk_index": item.chunk_index,
+                "chunk_count": item.chunk_count,
+                "rows": 10,
+                "positions": 100,
+            }
         remaining = self.failures.get(path, 0)
         if remaining > 0:
             self.failures[path] = remaining - 1
@@ -666,4 +688,83 @@ class TestPerRunRecovery:
         with then("the staged files and manifest are cleaned up"):
             assert all(not local.exists() for local, _ in staged)
             assert not staging_manifest_path(config).exists()
+        return
+
+
+class TestChunkedRunPlan:
+    """One shard is split into chunk tasks followed by a finalize task."""
+
+    def test_chunks_are_submitted_before_the_finalize(self, tmp_path):
+        with given("a config that splits each shard into two chunks"):
+            config = make_etl_config(tmp_path, chunks_per_shard=2)
+            plan = plan_shards(["test/source_a/batch_0000.parquet"], config)[0]
+            executor = FakeExecutor()
+
+        with when("the plan is run"):
+            outcome = run_plan(
+                [plan],
+                executor=executor,
+                marker_loader=lambda path: None,
+                config=config,
+            )
+
+        with then("both chunks run, then one finalize"):
+            assert executor.chunk_order == [0, 1, None]
+            assert [result["shard"] for result in outcome.processed] == [plan.path]
+            assert outcome.failed == {}
+        return
+
+    def test_a_permanently_failed_chunk_skips_the_finalize(self, tmp_path):
+        with given("a chunk that always fails"):
+            config = make_etl_config(tmp_path, chunks_per_shard=2, max_retries=0)
+            plan = plan_shards(["test/source_a/batch_0000.parquet"], config)[0]
+            executor = FakeExecutor(chunk_failures={(plan.path, 0): 99})
+
+        with when("the plan is run"):
+            outcome = run_plan(
+                [plan],
+                executor=executor,
+                marker_loader=lambda path: None,
+                config=config,
+            )
+
+        with then("the shard fails and no finalize is submitted"):
+            assert plan.path in outcome.failed
+            assert None not in executor.chunk_order
+        return
+
+    def test_completed_chunks_are_not_resubmitted(self, tmp_path):
+        with given("chunk manifests for both chunks of a shard"):
+            from src.dataset.optimized_dataset import chunk_manifest_path
+
+            config = make_etl_config(tmp_path, chunks_per_shard=2)
+            plan = plan_shards(["test/source_a/batch_0000.parquet"], config)[0]
+            for index in range(2):
+                path = chunk_manifest_path(config, plan.path, index, 2)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    json.dumps(
+                        {
+                            "chunk_index": index,
+                            "chunk_count": 2,
+                            "source_revision": config.source_revision,
+                            "schema_hash": config.schema_hash,
+                            "trees": ["tokens", "features"],
+                            "parts": {},
+                        }
+                    )
+                )
+            executor = FakeExecutor()
+
+        with when("the plan is run"):
+            outcome = run_plan(
+                [plan],
+                executor=executor,
+                marker_loader=lambda path: None,
+                config=config,
+            )
+
+        with then("only the finalize task is submitted"):
+            assert executor.chunk_order == [None]
+            assert [result["shard"] for result in outcome.processed] == [plan.path]
         return

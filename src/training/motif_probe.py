@@ -87,12 +87,26 @@ def summarize_channel_aucs(
     return summary
 
 
+def _binary_target_channels(layout: MotifLayout) -> torch.Tensor:
+    """Schema channel ids of the binary scalar logits, in logit order.
+
+    ``motif_targets`` is stored in schema channel order, while the readout
+    logits are ordered by scalar position. Selecting targets with the scalar
+    positions silently pairs every feature with another feature's label (the
+    two agree for only 4 of the 120 binary channels).
+    """
+    positions, _ = _binary_channels(layout)
+    return layout.scalar_channels[torch.tensor(positions, dtype=torch.long)].long()
+
+
 def _binary_channels(layout: MotifLayout) -> tuple[list[int], list[str]]:
     """Return binary channel positions in the scalar logits, plus their names.
 
     The readout's logits are ordered by ``layout.scalar_channels`` (compacted),
     not by schema channel id. Selecting logits with schema ids silently
-    misaligns predictions and targets; use the scalar positions here.
+    misaligns predictions and targets; use the scalar positions here. Targets
+    must be selected with :func:`_binary_target_channels`, not with these
+    positions.
     """
     indices: list[int] = []
     names: list[str] = []
@@ -119,6 +133,7 @@ def motif_probe(
     layout = encoder.motif.layout
     channel_list, names = _binary_channels(layout)
     binary = torch.tensor(channel_list, dtype=torch.long)
+    target_channels = _binary_target_channels(layout)
     held_out = layout.scalar_held_out.cpu()[binary].numpy()
 
     was_training = encoder.training
@@ -152,7 +167,7 @@ def motif_probe(
                 targets = (
                     batch["motif_targets"][:, :slots]
                     .to(device)
-                    .index_select(-1, channels)
+                    .index_select(-1, target_channels.to(device))
                 )
                 mask = batch["motif_mask"][:, :slots].to(device).bool()
                 include = predictions.valid & mask

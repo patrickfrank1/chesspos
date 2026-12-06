@@ -108,6 +108,7 @@ class MotifEtlConfig:
     schema_hash: str = field(default_factory=lambda: MotifSchema.default().hash)
     games_per_batch: int = 2000
     concurrency: int = 8
+    chunks_per_shard: int = 1
     task_memory_bytes: int = 1_000_000_000
     max_retries: int = 2
     zstd_level: int = 9
@@ -143,6 +144,8 @@ class MotifEtlConfig:
             raise ValueError("games_per_batch must be positive")
         if self.concurrency <= 0:
             raise ValueError("concurrency must be positive")
+        if self.chunks_per_shard < 1:
+            raise ValueError("chunks_per_shard must be at least 1")
         if self.task_memory_bytes <= 0:
             raise ValueError("task_memory_bytes must be positive")
         if self.max_retries < 0:
@@ -432,6 +435,100 @@ def plan_shards(
             )
         )
     return plans
+
+
+def chunk_manifest_path(
+    config: MotifEtlConfig,
+    relative_path: str,
+    chunk_index: int,
+    chunk_count: int,
+) -> Path:
+    """Path of one chunk's completion manifest under the shard's parts dir."""
+    work_root = Path(config.work_dir) / relative_path.removesuffix(".parquet")
+    return (
+        work_root
+        / "_parts"
+        / "chunks"
+        / f"chunk_{chunk_index:03d}_of_{chunk_count:03d}.json"
+    )
+
+
+def chunk_batch_range(
+    num_rows: int,
+    games_per_batch: int,
+    chunk_index: int,
+    chunk_count: int,
+) -> tuple[int, int]:
+    """Half-open batch range owned by one chunk of a source shard."""
+    total_batches = (num_rows + games_per_batch - 1) // games_per_batch
+    start = total_batches * chunk_index // chunk_count
+    end = total_batches * (chunk_index + 1) // chunk_count
+    return start, end
+
+
+def _load_combined_parts(
+    config: MotifEtlConfig,
+    relative_path: str,
+) -> dict[str, Any]:
+    """Merge the legacy parts manifest with every completed chunk manifest."""
+    parts_root = (
+        Path(config.work_dir) / relative_path.removesuffix(".parquet") / "_parts"
+    )
+    combined = _load_parts_manifest(parts_root / "parts.json")
+    combined.setdefault("parts", {})
+    chunks_dir = parts_root / "chunks"
+    if not chunks_dir.is_dir():
+        return combined
+    for path in sorted(chunks_dir.glob("*.json")):
+        payload = _load_json(path)
+        if payload is None:
+            continue
+        if payload.get("source_revision") != config.source_revision:
+            continue
+        if payload.get("schema_hash") != config.schema_hash:
+            continue
+        entries = payload.get("parts")
+        if not isinstance(entries, dict):
+            continue
+        for key, entry in entries.items():
+            combined["parts"].setdefault(str(key), entry)
+    return combined
+
+
+def chunk_is_complete(
+    config: MotifEtlConfig,
+    relative_path: str,
+    chunk_index: int,
+    chunk_count: int,
+    trees: Sequence[str],
+) -> bool:
+    """Whether a chunk's manifest and part files are still valid."""
+    payload = _load_json(
+        chunk_manifest_path(config, relative_path, chunk_index, chunk_count)
+    )
+    if payload is None:
+        return False
+    if payload.get("chunk_index") != chunk_index:
+        return False
+    if payload.get("chunk_count") != chunk_count:
+        return False
+    if payload.get("source_revision") != config.source_revision:
+        return False
+    if payload.get("schema_hash") != config.schema_hash:
+        return False
+    manifest_trees = set(payload.get("trees", []))
+    if not set(trees).issubset(manifest_trees):
+        return False
+    entries = payload.get("parts")
+    if not isinstance(entries, dict):
+        return True
+    parts_root = (
+        Path(config.work_dir) / relative_path.removesuffix(".parquet") / "_parts"
+    )
+    return all(
+        _reusable_parts(parts_root, int(key), entry, trees)
+        for key, entry in entries.items()
+    )
 
 
 def sha256_file(path: str | Path, chunk_size: int = 1 << 20) -> str:
@@ -927,7 +1024,7 @@ def process_source_shard(
     parts_manifest_path = parts_root / "parts.json"
     reuse_parts = config.max_positions is None
     if reuse_parts:
-        parts_manifest = _load_parts_manifest(parts_manifest_path)
+        parts_manifest = _load_combined_parts(config, relative_path)
         parts_manifest["shard"] = relative_path
         parts_manifest["source_revision"] = config.source_revision
         parts_manifest.setdefault("parts", {})
@@ -1103,4 +1200,122 @@ def process_source_shard(
         "max_positions": config.max_positions,
         "elapsed_seconds": elapsed,
         "ms_per_position": (1000.0 * elapsed / positions if positions else 0.0),
+    }
+
+
+def process_source_chunk(
+    config: MotifEtlConfig,
+    relative_path: str,
+    chunk_index: int,
+    chunk_count: int,
+    *,
+    source_path: str | Path | None = None,
+    trees: Sequence[str] = TREES,
+) -> dict[str, Any]:
+    """Process one batch range of a source shard and record its own manifest.
+
+    Chunk tasks never merge or upload; ``process_source_shard`` runs afterwards,
+    reuses every chunk's parts and writes the merged Parquet + marker. Each
+    chunk writes only parts for its own batch range and its own manifest, so
+    concurrent chunks for one shard cannot corrupt shared state.
+    """
+    if config.max_positions is not None:
+        raise ValueError("chunked processing is not supported with max_positions")
+    if chunk_count < 1 or not 0 <= chunk_index < chunk_count:
+        raise ValueError(
+            f"invalid chunk {chunk_index}/{chunk_count} for {relative_path}"
+        )
+    requested = tuple(dict.fromkeys(trees))
+    unknown = set(requested) - set(TREES)
+    if unknown:
+        raise ValueError(f"unknown tree(s): {sorted(unknown)}")
+
+    local_source = (
+        Path(source_path)
+        if source_path is not None
+        else _fetch_source(config, relative_path)
+    )
+    codec = MotifFeatureCodec(MotifSchema.default())
+    if codec.schema_hash != config.schema_hash:
+        raise ValueError(
+            "configured schema_hash does not match MotifSchema.default(): "
+            f"{config.schema_hash} != {codec.schema_hash}"
+        )
+
+    parquet = pq.ParquetFile(local_source)
+    start, end = chunk_batch_range(
+        parquet.metadata.num_rows,
+        config.games_per_batch,
+        chunk_index,
+        chunk_count,
+    )
+    parts_root = (
+        Path(config.work_dir) / relative_path.removesuffix(".parquet") / "_parts"
+    )
+    combined = _load_combined_parts(config, relative_path)
+    chunk_entries: dict[str, dict[str, int]] = {}
+    row_index = start * config.games_per_batch
+    rows = 0
+    positions = 0
+    for batch_index, batch in enumerate(
+        parquet.iter_batches(
+            batch_size=config.games_per_batch, columns=list(SOURCE_COLUMNS)
+        )
+    ):
+        if batch_index < start:
+            continue
+        if batch_index >= end:
+            break
+        entry = combined["parts"].get(str(batch_index))
+        if _reusable_parts(parts_root, batch_index, entry, requested):
+            assert entry is not None
+            rows += int(entry["rows"])
+            positions += int(entry["positions"])
+            row_index += int(entry["rows"])
+            chunk_entries[str(batch_index)] = dict(entry)
+            continue
+        token_table, feature_table = build_tables(
+            batch, codec, start_row_index=row_index, trees=requested
+        )
+        for tree, table in (("tokens", token_table), ("features", feature_table)):
+            if table is None:
+                continue
+            part = parts_root / tree / f"part_{batch_index:05d}.parquet"
+            write_parquet_part(
+                table,
+                part,
+                metadata=_tree_metadata(config, tree),
+                compression_level=config.zstd_level,
+            )
+        batch_positions = sum(batch.column("n_positions").to_pylist())
+        chunk_entries[str(batch_index)] = {
+            "rows": batch.num_rows,
+            "positions": batch_positions,
+        }
+        rows += batch.num_rows
+        positions += batch_positions
+        row_index += batch.num_rows
+
+    _write_json_atomic(
+        chunk_manifest_path(config, relative_path, chunk_index, chunk_count),
+        {
+            "chunk_index": chunk_index,
+            "chunk_count": chunk_count,
+            "batch_start": start,
+            "batch_end": end,
+            "rows": rows,
+            "positions": positions,
+            "source_revision": config.source_revision,
+            "schema_hash": config.schema_hash,
+            "trees": list(requested),
+            "parts": chunk_entries,
+        },
+    )
+    return {
+        "shard": relative_path,
+        "chunk_index": chunk_index,
+        "chunk_count": chunk_count,
+        "rows": rows,
+        "positions": positions,
+        "trees": list(requested),
     }

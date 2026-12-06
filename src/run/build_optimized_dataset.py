@@ -23,9 +23,11 @@ from src.dataset.optimized_dataset import (
     TREES,
     MotifEtlConfig,
     ShardPlan,
+    chunk_is_complete,
     commit_hub_files,
     load_staging_manifest,
     plan_shards,
+    process_source_chunk,
     process_source_shard,
     staged_output_paths,
     staging_manifest_path,
@@ -94,10 +96,21 @@ class PlanOutcome:
     upload_error: str | None = None
 
 
+@dataclass(frozen=True)
+class WorkItem:
+    """One unit the driver submits: a shard finalize or one of its chunks."""
+
+    plan: ShardPlan
+    trees: tuple[str, ...]
+    chunk_index: int | None = None
+    chunk_count: int = 1
+    attempt: int = 0
+
+
 class ShardExecutor(Protocol):
     """Minimal asynchronous executor used by :func:`run_plan`."""
 
-    def submit(self, plan: ShardPlan, trees: Sequence[str]) -> Any: ...
+    def submit(self, item: WorkItem) -> Any: ...
 
     def wait(
         self, handles: Sequence[Any], num_returns: int = 1, timeout=None
@@ -111,13 +124,12 @@ class LocalExecutor:
 
     def __init__(self, config: MotifEtlConfig) -> None:
         self.config = config
-        self.pending: list[tuple[ShardPlan, tuple[str, ...]]] = []
+        self.pending: list[WorkItem] = []
         return
 
-    def submit(self, plan: ShardPlan, trees: Sequence[str]) -> Any:
-        handle = (plan, tuple(trees))
-        self.pending.append(handle)
-        return handle
+    def submit(self, item: WorkItem) -> Any:
+        self.pending.append(item)
+        return item
 
     def wait(self, handles, num_returns: int = 1, timeout=None):
         ready = self.pending[:num_returns]
@@ -125,28 +137,52 @@ class LocalExecutor:
         return ready, list(self.pending)
 
     def result(self, handle) -> dict[str, Any]:
-        plan, trees = handle
-        return process_source_shard(self.config, plan.path, trees=tuple(trees))
+        item: WorkItem = handle
+        if item.chunk_index is not None:
+            return process_source_chunk(
+                self.config,
+                item.plan.path,
+                item.chunk_index,
+                item.chunk_count,
+                trees=tuple(item.trees),
+            )
+        return process_source_shard(
+            self.config, item.plan.path, trees=tuple(item.trees)
+        )
 
 
 class RayExecutor:
-    """Executor backed by ``ray.remote`` shard tasks."""
+    """Executor backed by ``ray.remote`` shard/chunk tasks."""
 
     def __init__(self, config: MotifEtlConfig) -> None:
         import ray
 
         self._config = config
         self._ray = ray
-        task: Any = ray.remote(
+        self._chunk_task: Any = ray.remote(
+            num_cpus=1,
+            memory=config.task_memory_bytes,
+            max_retries=config.max_retries,
+        )(process_source_chunk)
+        self._final_task: Any = ray.remote(
             num_cpus=1,
             memory=config.task_memory_bytes,
             max_retries=config.max_retries,
         )(process_source_shard)
-        self._task = task
         return
 
-    def submit(self, plan: ShardPlan, trees: Sequence[str]) -> Any:
-        return self._task.remote(self._config, plan.path, trees=tuple(trees))
+    def submit(self, item: WorkItem) -> Any:
+        if item.chunk_index is not None:
+            return self._chunk_task.remote(
+                self._config,
+                item.plan.path,
+                item.chunk_index,
+                item.chunk_count,
+                trees=tuple(item.trees),
+            )
+        return self._final_task.remote(
+            self._config, item.plan.path, trees=tuple(item.trees)
+        )
 
     def wait(self, handles, num_returns: int = 1, timeout=None):
         return self._ray.wait(list(handles), num_returns=num_returns, timeout=timeout)
@@ -189,39 +225,104 @@ def run_plan(
             return payload if isinstance(payload, dict) else None
         return hub_marker_loader(path)
 
-    pending: list[tuple[ShardPlan, tuple[str, ...], int]] = []
+    chunked = config.chunks_per_shard > 1 and config.max_positions is None
+    pending: list[WorkItem] = []
+    chunk_remaining: dict[str, int] = {}
+    finalize_items: dict[str, WorkItem] = {}
+    failed_shards: set[str] = set()
     for plan in plans:
         trees = completed_trees(plan, marker_lookup, config)
         if not trees:
             outcome.skipped.append(plan.path)
             log(f"skip complete shard: {plan.path}")
             continue
-        pending.append((plan, trees, 0))
+        if not chunked:
+            pending.append(WorkItem(plan, trees))
+            continue
+        missing = [
+            index
+            for index in range(config.chunks_per_shard)
+            if not chunk_is_complete(
+                config, plan.path, index, config.chunks_per_shard, trees
+            )
+        ]
+        finalize_items[plan.path] = WorkItem(plan, trees)
+        chunk_remaining[plan.path] = len(missing)
+        if not missing:
+            pending.append(finalize_items.pop(plan.path))
+            continue
+        for index in missing:
+            pending.append(
+                WorkItem(
+                    plan,
+                    trees,
+                    chunk_index=index,
+                    chunk_count=config.chunks_per_shard,
+                )
+            )
+        log(
+            f"plan {plan.path}: {len(missing)}/{config.chunks_per_shard} "
+            f"chunk(s) to process"
+        )
 
     in_flight: list[Any] = []
-    handles: dict[Any, tuple[ShardPlan, tuple[str, ...], int]] = {}
+    handles: dict[Any, WorkItem] = {}
     while pending or in_flight:
         while pending and len(in_flight) < config.concurrency:
-            plan, trees, attempt = pending.pop(0)
-            handle = executor.submit(plan, trees)
-            handles[handle] = (plan, trees, attempt)
+            item = pending.pop(0)
+            handle = executor.submit(item)
+            handles[handle] = item
             in_flight.append(handle)
         if not in_flight:
             continue
         ready, in_flight = executor.wait(in_flight, num_returns=1)
         for handle in ready:
-            plan, trees, attempt = handles.pop(handle)
+            item = handles.pop(handle)
+            plan = item.plan
             try:
                 result = executor.result(handle)
             except Exception as error:  # noqa: BLE001 - surfaced in the summary
                 message = f"{type(error).__name__}: {error}"
+                if item.chunk_index is not None:
+                    if item.attempt < config.max_retries:
+                        log(
+                            f"retry {plan.path} chunk {item.chunk_index}/"
+                            f"{item.chunk_count} (attempt {item.attempt + 2}/"
+                            f"{config.max_retries + 1}) after {message}"
+                        )
+                        pending.append(
+                            WorkItem(
+                                plan,
+                                item.trees,
+                                item.chunk_index,
+                                item.chunk_count,
+                                item.attempt + 1,
+                            )
+                        )
+                        continue
+                    failed_shards.add(plan.path)
+                    outcome.failed[plan.path] = message
+                    update_manifest(
+                        config.manifest_path,
+                        config,
+                        plan.path,
+                        {"status": "failed", "error": message},
+                    )
+                    log(f"failed {plan.path} chunk {item.chunk_index}: {message}")
+                    continue
                 remaining = completed_trees(plan, marker_lookup, config)
-                if remaining and attempt < config.max_retries:
+                if remaining and item.attempt < config.max_retries:
                     log(
-                        f"retry {plan.path} (attempt {attempt + 2}/"
+                        f"retry {plan.path} (attempt {item.attempt + 2}/"
                         f"{config.max_retries + 1}) after {message}"
                     )
-                    pending.append((plan, remaining, attempt + 1))
+                    pending.append(
+                        WorkItem(
+                            plan,
+                            tuple(remaining),
+                            attempt=item.attempt + 1,
+                        )
+                    )
                     continue
                 outcome.failed[plan.path] = message
                 update_manifest(
@@ -232,12 +333,22 @@ def run_plan(
                 )
                 log(f"failed {plan.path}: {message}")
                 continue
+            if item.chunk_index is not None:
+                remaining = chunk_remaining.get(plan.path, 0) - 1
+                chunk_remaining[plan.path] = remaining
+                if remaining <= 0 and plan.path not in failed_shards:
+                    finalize = finalize_items.pop(plan.path, None)
+                    if finalize is not None:
+                        pending.append(finalize)
+                continue
             entry = dict(result)
             entry["status"] = "complete"
             update_manifest(config.manifest_path, config, plan.path, entry)
             outcome.processed.append(result)
             if per_run:
-                for local, repo_path in staged_output_paths(config, plan.path, trees):
+                for local, repo_path in staged_output_paths(
+                    config, plan.path, item.trees
+                ):
                     staged[repo_path] = local
                 write_staging_manifest(
                     config,

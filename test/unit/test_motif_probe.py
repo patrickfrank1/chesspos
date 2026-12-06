@@ -356,3 +356,82 @@ class TestProbeChannelAlignment:
                 assert layout.schema.channels[channel].name == name
                 assert layout.schema.channels[channel].kind is MotifKind.BINARY
         return
+
+    def test_probe_targets_follow_the_schema_channel_ids(self):
+        from src.training.motif_probe import (
+            _binary_channels,
+            _binary_target_channels,
+        )
+
+        with given("the default motif layout, whose scalar positions are compacted"):
+            layout = build_motif_layout()
+
+        with when("the probe selects its binary target channels"):
+            positions, _ = _binary_channels(layout)
+            target_channels = _binary_target_channels(layout)
+
+        with then("it uses the schema channel id of each scalar logit"):
+            assert target_channels.tolist() == [
+                int(layout.scalar_channels[position]) for position in positions
+            ]
+
+        with then("that mapping is not the identity, so the bug is observable"):
+            assert target_channels.tolist() != positions
+        return
+
+    def test_probe_scores_logits_against_their_own_labels(self):
+        from types import SimpleNamespace
+
+        from src.training.motif_probe import motif_probe
+
+        class _Predictions:
+            def __init__(self, logits: torch.Tensor, valid: torch.Tensor) -> None:
+                self.logits = logits
+                self.valid = valid
+
+        class _SpyModel(torch.nn.Module):
+            """Logits keyed by schema channel id, so misalignment shows up."""
+
+            def __init__(self, layout) -> None:
+                super().__init__()
+                self.motif = SimpleNamespace(layout=layout)
+                self.config = SimpleNamespace(motif_input="latent")
+                self._channels = layout.scalar_channels
+
+            def encode_latent(self, tokens, segment_ids, padding_mask):
+                return torch.zeros(tokens.shape[0], 8)
+
+            def predict_motifs(self, features, segment_ids):
+                slots = 8
+                index = torch.arange(slots).view(1, slots, 1)
+                wanted = (self._channels.view(1, 1, -1) % 4) == (index % 4)
+                scalar = wanted.float() * 2.0 - 1.0
+                scalar = scalar * 5.0
+                pad = features.new_zeros(
+                    features.shape[0],
+                    slots,
+                    self.motif.layout.total_outputs - self.motif.layout.n_scalar,
+                )
+                valid = torch.ones(features.shape[0], slots, dtype=torch.bool)
+                return _Predictions(torch.cat([scalar, pad], dim=-1), valid)
+
+        with given("a model that encodes the schema channel id into its logits"):
+            layout = build_motif_layout()
+            model = _SpyModel(layout)
+            batch = motif_batch(positions=8)
+            targets = torch.zeros(1, 8, layout.n_features)
+            for channel in range(layout.n_features):
+                for position in range(8):
+                    targets[0, position, channel] = float(
+                        (position % 4) == (channel % 4)
+                    )
+            batch["motif_targets"] = targets
+            batch["motif_mask"] = torch.ones(1, 8, dtype=torch.bool)
+
+        with when("the motif probe scores the head"):
+            metrics = motif_probe(model, [batch], torch.device("cpu"), min_positives=1)
+
+        with then("every channel is separated, so the labels were not scrambled"):
+            assert metrics["macro_auc"] == pytest.approx(1.0)
+            assert metrics["share_above_chance"] == pytest.approx(1.0)
+        return

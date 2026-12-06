@@ -27,6 +27,7 @@ from src.dataset.optimized_dataset import (
     EncodedGame,
     MotifEtlConfig,
     build_tables,
+    chunk_manifest_path,
     commit_hub_files,
     complete_marker,
     encode_game,
@@ -39,6 +40,7 @@ from src.dataset.optimized_dataset import (
     marker_path,
     merge_parquet_parts,
     plan_shards,
+    process_source_chunk,
     process_source_shard,
     result_to_id,
     retry_after_seconds,
@@ -877,6 +879,7 @@ class TestConfig:
                 {"source_revision": ""},
                 {"optimized_repo": ""},
                 {"upload_mode": "sometimes"},
+                {"chunks_per_shard": 0},
             ]
 
         with when("each config is built"):
@@ -1031,4 +1034,53 @@ class TestStagingManifest:
 
         with then("nothing is reused"):
             assert loaded == {}
+        return
+
+
+class TestChunkedProcessing:
+    """Chunk tasks + finalize must match a single-task run exactly."""
+
+    def test_chunk_tasks_then_finalize_match_a_single_task(self, tmp_path):
+        with given("one source shard processed in three chunks and as one task"):
+            source_root = tmp_path / "source"
+            relative = "test/source_a/batch_0000.parquet"
+            games = [make_game_row(seed, 2) for seed in range(5)]
+            write_source_shard(source_root, relative, games)
+            chunked_root = tmp_path / "chunked"
+            chunked_root.mkdir()
+            single_root = tmp_path / "single"
+            single_root.mkdir()
+            chunked = make_etl_config(
+                chunked_root, chunks_per_shard=3, games_per_batch=2
+            )
+            single = make_etl_config(single_root, chunks_per_shard=1, games_per_batch=2)
+
+        with when("the three chunk tasks run"):
+            for index in range(3):
+                process_source_chunk(
+                    chunked,
+                    relative,
+                    index,
+                    3,
+                    source_path=source_root / relative,
+                )
+
+        with then("each chunk left its own manifest"):
+            for index in range(3):
+                assert chunk_manifest_path(chunked, relative, index, 3).exists()
+
+        with when("the finalize task runs"):
+            process_source_shard(chunked, relative, source_path=source_root / relative)
+
+        with when("the same shard runs as a single task"):
+            process_source_shard(single, relative, source_path=source_root / relative)
+
+        with then("the merged tables match row for row"):
+            for repo in (
+                token_path(chunked.source_revision, relative),
+                feature_path(chunked.schema_hash, chunked.source_revision, relative),
+            ):
+                assert read_parquet_rows(
+                    Path(chunked.output_dir) / repo
+                ) == read_parquet_rows(Path(single.output_dir) / repo)
         return

@@ -280,3 +280,45 @@ class TestTargetWidth:
             assert torch.isfinite(loss)
             assert components["motif"].item() > 0.0
         return
+
+
+class TestMotifLossChannelAlignment:
+    def test_scalar_targets_are_selected_with_scalar_channels(self):
+        from src.dataset.motifs import MotifKind
+        from src.modeling.autoencoder.motif_readout import (
+            MotifPredictions,
+            build_motif_layout,
+        )
+        from src.training.motif_loss import motif_loss
+
+        with given("a readout layout whose scalar positions are compacted"):
+            layout = build_motif_layout()
+            n_scalar = layout.n_scalar
+
+        with when("every scalar logit agrees with the label of its own channel"):
+            index = torch.arange(n_scalar)
+            positive = index % 3 == 0
+            logits = torch.zeros(1, 1, layout.total_outputs)
+            logits[0, 0, :n_scalar] = torch.where(
+                positive, torch.tensor(20.0), torch.tensor(-20.0)
+            )
+            targets = torch.zeros(1, 1, layout.n_features)
+            targets[0, 0, layout.scalar_channels] = positive.float()
+            predictions = MotifPredictions(
+                logits=logits,
+                valid=torch.ones(1, 1, dtype=torch.bool),
+                n_positions=torch.ones(1, dtype=torch.long),
+            )
+            result = motif_loss(
+                predictions,
+                targets,
+                torch.ones(1, 1, dtype=torch.bool),
+                layout,
+                config=MotifLossConfig(),
+            )
+
+        with then("the binary loss is zero, so no channel is scrambled"):
+            assert len(layout.scalar_kinds) == n_scalar
+            assert any(kind is MotifKind.BINARY for kind in layout.scalar_kinds)
+            assert float(result.components["binary"]) < 1e-3
+        return
