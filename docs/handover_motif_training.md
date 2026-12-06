@@ -493,9 +493,10 @@ shorten the main run and accept fewer optimizer steps per game.
 ### 11.3 Recommended sequence
 
 1. ~~G1: 5,000 steps~~ — done, α stays 0.5.
-2. U diagnostic on the pilot checkpoint (encoder-hidden readout) plus an
-   optional support-mask or per-kind reweighting experiment; decide whether the
-   current objective is worth scaling.
+2. ~~U diagnostic~~ — done: encoder hidden states decode motifs at 0.855
+   macro AUC (held-out 0.893) versus P1's 0.521, so the **window bottleneck is
+   the limit**. Next: widen the latent (192 → 512) and/or shorten windows at
+   2M, or add per-position latents, before scaling.
 3. 20-step 20M batch/VRAM sweep on the target GPU; pick batch and workers.
 4. 20–30k-step 20M screening (one seed) on the current 46-shard slice.
 5. Only then decide on the 100k main runs and the data expansion.
