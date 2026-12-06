@@ -37,9 +37,13 @@ def apply_compile(model: torch.nn.Module, enabled: bool) -> torch.nn.Module:
 
     ``dynamic=True`` lets the varlen valid-token count vary across batches
     without triggering a recompilation for every new shape.
+    ``capture_scalar_outputs`` keeps the autoencoder's ``n_supervised``
+    ``.item()`` inside the graph; without it Dynamo breaks the graph and
+    synchronizes with the host on every forward.
     """
     if not enabled:
         return model
+    torch._dynamo.config.capture_scalar_outputs = True
     # torch.compile returns an OptimizedModule; the stubs only model a Callable.
     return cast(nn.Module, torch.compile(model, dynamic=True))
 
