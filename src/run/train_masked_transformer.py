@@ -1315,6 +1315,7 @@ def main() -> None:
     attention_backend = select_varlen_backend(
         is_cuda=device.type == "cuda",
         dtype=torch.bfloat16 if bf16 else torch.float32,
+        head_dim=args.d_model // args.n_heads,
     )
     log(
         f"device={device} params={n_params / 1e6:.2f}M bf16={bf16} "
