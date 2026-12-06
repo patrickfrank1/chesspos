@@ -1,0 +1,420 @@
+# Handover: motif-supervised autoencoder training
+
+**Date:** 2026-12-06
+**Branch:** `feature/motif-supervised-bottleneck` (tip `02113e9`)
+**Scope:** moving the 2.01M Gate G1 pilot and the planned 20–25M main runs to a
+new GPU box.
+
+---
+
+## 1. Status at handover
+
+Implemented and verified on the current box:
+
+- P1 web readout: `MLP(z) → per-slot FiLM → grouped per-feature heads`
+  (489 logits → 426 motif channels) plus result/Elo/plies metadata heads.
+- Motif + metadata losses with a per-position visibility gate; the ten held-out
+  motifs are excluded from supervision and reported separately.
+- Clean second encoder pass for short windows (`N < 8`); masked pass stays
+  reconstruction-only there; one `backward()` for the combined objective.
+- 50/50 calibrated objective: `(1−α)·L_recon/s_recon + α·L_aux/s_aux`,
+  α ramp 0→0.5 over 2,000 steps, `s_recon`/`s_aux` measured on 4 validation
+  batches and frozen. Scales are stored in `last.pt` and reused on `--resume`.
+- Gate G1 instrumentation:
+  - `--grad-probe-every N`: `‖g_recon‖`, `‖g_aux‖`, ratio, cosine, and the same
+    per parameter group (`encoder`, `bottleneck`, `decoder`, `head`, `motif`,
+    `metadata_heads`), plus `ratio_normalized` that removes α and the scales.
+  - `--motif-probe-batches K`: binary-feature AUC on a clean pass, split into
+    supervised, held-out and per-family means.
+- Native varlen attention (`torch.nn.attention.varlen`, works on sm_120) since
+  flash-attn has no wheel for torch 2.14.
+- `torch.compile` with `dynamic=True` and `capture_scalar_outputs=True`.
+
+Verified: 1,406 unit tests pass (4 `test_archive_pipeline.py` failures are
+environmental when a Ray head runs on the same host), CPU one-step smoke,
+2-GPU one-step smoke with bf16 + compile + native attention + both probes, and
+a 24-step throughput run.
+
+Not done yet:
+
+- The 5,000-step Gate G1 run itself. The launch recipe is in §6; the final
+  batch/worker choice was measured in a sweep that must be re-checked on the
+  new box (§7).
+- P2 ablation, U diagnostic, frozen linear probes.
+
+---
+
+## 2. Current pod specification
+
+| Item | Value |
+|---|---|
+| Provider / instance | vast.ai instance `64398795`, `ssh9.vast.ai:25990` |
+| GPUs | 2× RTX 5070, 12,227 MiB each (24.4 GB total), **sm_120 (Blackwell consumer)** |
+| CPUs | 128 vCPU (AMD EPYC 7702) |
+| RAM | 64 GB |
+| Disk | 100 GB overlay, 50 GB used at handover |
+| Network | ~730 Mb/s down / ~295 Mb/s up (measured by vast.ai) |
+| Driver / CUDA | 595.91.07 / CUDA 13.0 |
+| Python | 3.11.18, `uv`-managed venv at `/workspace/chesspos/.venv` |
+| torch | 2.14.1+cu130 (triton 3.8.0) |
+| flash-attn | **not installed** (2.x has no torch 2.14 wheel; the FA4 beta wheel does not expose `flash_attn_varlen_func`) |
+| Attention path | `attention=native` (torch varlen FlashAttention kernel) |
+
+Paths on the box:
+
+- Code: `/workspace/chesspos`
+- venv: `/workspace/chesspos/.venv` (run project modules with
+  `PYTHONPATH=/workspace/chesspos .venv/bin/python -m src.run.…`)
+- HF token: `/root/.hf_token` (never printed; `export HF_TOKEN=$(cat /root/.hf_token)`)
+- Local full dataset snapshot: `/workspace/g1-data/datasets--patrickfrank1--chess-positions-with-features/snapshots/0c4166da459e1844adba5eff0ed0185288be506a` (11 GB)
+- Legacy streaming cache: `/workspace/chesspos/data/hf-optimized`
+
+Box gotchas:
+
+- `/tmp` is a 16 GB tmpfs with a per-user quota that fails (`EDQUOT`) even with
+  GBs free. Use `/workspace` or `/var/tmp`.
+- A Ray ETL job (2024 feature extraction) may be running and using ~30–40 % of
+  the CPUs. It is not part of training; do not kill it.
+- `python3 -m src.run.train_masked_transformer --help` and the trainer import
+  `mlflow` unconditionally; it must be installed even with tracking off.
+
+---
+
+## 3. Code deployment
+
+```bash
+# on the new box
+cd /workspace
+git clone https://github.com/patrickfrank1/chesspos.git
+cd chesspos
+git fetch origin feature/motif-supervised-bottleneck
+git reset --hard origin/feature/motif-supervised-bottleneck   # 02113e9
+```
+
+Environment (system python; do not `uv sync`, the project pins a CPU torch
+index):
+
+```bash
+export PYTHONPATH=/workspace/chesspos
+export HF_TOKEN=$(cat /root/.hf_token)
+export TORCHINDUCTOR_COMPILE_THREADS=1        # keeps compile workers sane in containers
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+```
+
+Dependencies (image `pytorch/pytorch`; check the installed torch first):
+
+```bash
+python3 -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_capability())"
+# sm_120 (12, 0) needs torch >= 2.8; this project pins 2.14.1
+pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130
+pip install -q chess pyarrow huggingface_hub datasets ray einops mlflow
+pip install -q -U brotli zstandard          # stale codecs break HF downloads
+```
+
+Verification (must print `attention=native` and `flash=False`):
+
+```bash
+cd /workspace/chesspos
+.venv/bin/python -c "from torch.nn.attention.varlen import varlen_attn; print('native varlen ok')"
+```
+
+---
+
+## 4. Training data
+
+**Repo:** private dataset `patrickfrank1/chess-positions-with-features`
+**Pinned source revision:** `d6e84d428b85aa4fdb0d7febb8d006aeb5993cc6`
+**Motif schema hash:** `ff4f1e76ad6e2864290814b5c0be733c6f80c4eef5e5fa0ba7d02eefd0d12d29`
+
+| Split | Shards | Games | Features | Tokens | Positions (est.) |
+|---|---|---|---|---|---|
+| train | 46 | 1,639,671 | 8.37 GB | 0.65 GB | ~21.6M |
+| test | 30 | — | 1.74 GB | 0.13 GB | ~4.5M |
+
+Coverage of the pinned revision: `2023-01…04`, `2024-01…04/06/07` standard
+rated, plus elite `2014-02…12` and `2015-01…12`. (The ETL config is named
+"2023" but the revision also carries the elite and 2024 shards.)
+
+Layout:
+
+```
+tokens/<source_revision>/<split>/lichess_.../batch_XXXX.parquet   # uint8_packed_v1, one blob per game
+features/<schema_hash>/<source_revision>/<split>/lichess_.../batch_XXXX.parquet
+  # one packed blob per game: n_positions × 387-byte fixed records, float32 features
+  # + .complete.json markers; partial shards are never used
+```
+
+- 426 motif channels: 120 binary (bit-packed), 273 count (uint8), 22 numeric
+  (float32), 9 categorical + 2 ordinal class ids.
+- 10 held-out motifs (18 channels: 8 binary + 10 count): `MAT-06`, `PAW-07`,
+  `SPA-02`, `STA-05`, `END-05` (clear); `KIN-30`, `PAW-06`, `ACT-25`, `LIN-22`,
+  `TAC-17` (subtle).
+
+**Recommendation: pre-download the snapshot and use `--optimized-dir`.**
+
+On-the-fly streaming from the Hub has two problems in multi-rank runs:
+
+1. Both ranks fetch the same shard into the same cache directory, and
+   `optimized_delete=True` lets one rank delete a file the other still needs.
+2. We observed HF downloads stalling at 0 B/s (0-byte `.incomplete` files, no
+   HTTPS connections) while direct `hf_hub_download` was fast.
+
+Pre-download once:
+
+```python
+from src.training.optimized_data import download_optimized_split
+repo = "patrickfrank1/chess-positions-with-features"
+rev = "d6e84d428b85aa4fdb0d7febb8d006aeb5993cc6"
+schema = "ff4f1e76ad6e2864290814b5c0be733c6f80c4eef5e5fa0ba7d02eefd0d12d29"
+train_root, _ = download_optimized_split(repo, rev, "train", motif_schema_hash=schema,
+                                         cache_dir="/workspace/g1-data", log=print)
+test_root, _ = download_optimized_split(repo, rev, "test", motif_schema_hash=schema,
+                                        cache_dir="/workspace/g1-data", log=print)
+print(train_root)   # use this as --optimized-dir
+```
+
+Both calls return the same snapshot root; `--optimized-dir <that root>` with
+`--streaming` reads local shards, disables fetch/delete, and keeps the GPU off
+the network.
+
+---
+
+## 5. Model specification
+
+### 5.1 Gate G1 pilot (2.01M)
+
+| Setting | Value |
+|---|---|
+| Architecture | `attention_autoencoder` |
+| Width / depth | `d_model 192`, 3 encoder + 1 decoder block, 6 heads (`head_dim 32`) |
+| FFN / latent | `d_ff 640`, `latent_dim 192` |
+| Motif head | `motif_hidden 192` |
+| Slots | 30 at `--max-seq-len 2048` |
+| Params | 2.009M (encoder 1.22M, bottleneck 0.15M, decoder 0.45M, LM head 10k, motif 181k, metadata 1k) |
+
+Token stream: `CLS + (64 square tokens + turn + castle + en-passant + SEP) × N`,
+vocab 52, packed as `uint8_packed_v1`; decoder reconstructs every content token
+from the window latent only.
+
+### 5.2 Upscale candidates (20–25M)
+
+| Recipe | Params |
+|---|---|
+| `d448`, 6 enc + 3 dec, 8 heads, `ff1280`, latent 256, motif hidden 384 | 19.03M |
+| `d512`, 6 enc + 3 dec, 8 heads, `ff1024`, latent 256, motif hidden 384 | 20.59M |
+| `d512`, 7 enc + 3 dec, 8 heads, `ff1024`, latent 256, motif hidden 384 | 22.70M |
+| `d512`, 6 enc + 3 dec, 8 heads, `ff1280`, latent 256, motif hidden 512 | 23.17M |
+| `d512`, 7 enc + 3 dec, 8 heads, `ff1152`, latent 256, motif hidden 512 | 24.23M |
+| production preset (`8+4`, DCA both, checkpointing) | 27.24M |
+
+Recommendation: start screening at **20.6M** (`d512 6+3 ff1024`) because it
+keeps the 2:1 encoder/decoder ratio of the production recipe and `head_dim 64`;
+it is the cheapest config that is a real capacity step from 2M.
+
+---
+
+## 6. Training recipe
+
+### 6.1 Objective
+
+- Long windows (`N ≥ 8`): masked reconstruction + motif loss only on positions
+  where all 67 tokens are unmasked.
+- Short windows (`N < 8`, ~20 % of windows): masked pass for reconstruction; a
+  second clean pass supervises every position.
+- `L_aux = 0.9·L_motif + 0.1·L_meta`.
+- Loss kinds: BCE (binary), `log1p` MSE (counts), scaled MSE (numeric),
+  cross-entropy (categorical/ordinal).
+- `α` ramps 0→0.5 over 2,000 steps; `s_recon`/`s_aux` calibrated on 4
+  validation batches (`recon≈4.23`, `aux≈2.10` on this box) and frozen.
+- Masking defaults: `p_rect 0.3` (30–70 % of squares, synchronized),
+  `p_skip_gram 0.7` (10–50 % of boards visible), `p_single 0.15`,
+  `p_few 0.09`.
+
+### 6.2 Gate G1 launch (2M)
+
+```bash
+cd /workspace/chesspos
+SNAP=/workspace/g1-data/datasets--patrickfrank1--chess-positions-with-features/snapshots/0c4166da459e1844adba5eff0ed0185288be506a
+.venv/bin/python -u -m src.run.train_masked_transformer \
+  --devices 2 --streaming \
+  --optimized-dir "$SNAP" \
+  --source-revision d6e84d428b85aa4fdb0d7febb8d006aeb5993cc6 \
+  --motif-schema-hash ff4f1e76ad6e2864290814b5c0be733c6f80c4eef5e5fa0ba7d02eefd0d12d29 \
+  --model-arch attention_autoencoder --motif \
+  --d-model 192 --n-layers 3 --n-heads 6 --d-ff 640 --latent-dim 192 \
+  --n-decoder-layers 1 --motif-hidden 192 \
+  --steps 5000 --batch-size 128 --max-seq-len 2048 --num-workers 8 \
+  --lr 2e-4 --warmup 200 --bf16 --compile \
+  --motif-alpha 0.5 --motif-alpha-warmup 2000 --motif-calibrate-batches 4 \
+  --grad-probe-every 50 --grad-probe-rows 8 --motif-probe-batches 8 \
+  --log-every 25 --eval-every 500 --eval-batches 8 \
+  --eval-pool-games 512 --eval-pool-size 256 --eval-counterfactual 0 --no-full-eval \
+  --save-every 1000 --no-freq-weighting \
+  --upload-bucket patrickfrank1/chesspos-checkpoints --upload-prefix g1_2m_2023 \
+  --checkpoint-dir /workspace/g1_2m_2023 --log-file /workspace/g1_2m_2023/train.log
+```
+
+Gate acceptance (§5.2 of `docs/plan_motif_supervised_bottleneck.md`):
+
+- `‖g_aux‖/‖g_recon‖ ∈ [1/3, 3]` at the shared encoder/bottleneck, read at
+  α≈0.5; `grad_ratio_normalized` makes the ramp steps comparable.
+- `L_recon` and reconstruction accuracy/occupancy AUC improve.
+- Motif macro AUC rises above chance; report the share of features above 0.5
+  and the held-out AUC. `motif_probe_n_features` should be ~112 (binary,
+  supervised) and `heldout_n_features` 8.
+- If the ratio is outside the band, adjust `α`; the ratio moves roughly
+  linearly with α for small changes.
+
+---
+
+## 7. Measured performance (current 2×5070 box)
+
+| Config | Padded tok/s | VRAM / GPU | Notes |
+|---|---|---|---|
+| 2M, batch 96, 8 workers/rank | ~900k | 3.4 GB | GPU util oscillating 30–90 %, data/network-bound |
+| 2M, batch 256, 12 workers/rank | ~400k | 9.8 GB | worse; allocator grew to 9.8 GB, too close to eval headroom |
+| 2M, batch 128, 8 workers/rank | see sweep | — | sweep in progress at handover |
+
+Memory shape (PSS): each rank ≈ 2.0 GB, each DataLoader worker ≈ 0.5 GB.
+Total run RAM ≈ `2 × (2 + 0.5·W) GB` (≈12 GB at 8 workers/rank).
+
+`tokens/s` is computed with padded `max_seq_len` (2048). Real content is
+~1,273 tokens/window, so windows/s ≈ `tok/s ÷ 1273`.
+
+---
+
+## 8. Considerations for the 20–25M run
+
+### 8.1 VRAM is the binding constraint
+
+- Weights + gradients + AdamW states at 20M: ≈40 MB + 80 MB + 160 MB ≈ 0.3 GB.
+  **Activations dominate**, not parameters.
+- With `--grad-checkpointing` (autoencoder default) and varlen flash attention
+  (no S² mask), expect **batch 16–32 per GPU** at `seq 2048` on 12 GB. Measure
+  with a 20-step run; do not assume.
+- Leave ≥2 GB on GPU 0 for evaluation. `--memory-fraction 0.95` only caps the
+  process; it does not reserve memory for eval.
+- If the new box has 24/48 GB cards, scale batch until ~85 % VRAM at eval
+  cadence, then stop. The plan's reference is batch 240 × 2048 on 48 GB.
+
+### 8.2 The data loader stops being the bottleneck
+
+Loader cost is per window and model-independent; GPU cost is per token and
+scales ≈linearly with parameters. Going 2M → 20M makes the GPU ~10× slower per
+token, so required windows/s drops ~10×:
+
+| Model | est. tok/s (2 GPUs) | windows/s demand | loader supply @16 workers |
+|---|---|---|---|
+| 2M | ~0.9M | ~700 | 440–900 |
+| 6–7M | 250–350k | 200–275 | 440–900 |
+| 19–21M | 105–175k | 80–140 | 440–900 |
+
+So at 20M the loader is 5–10× oversupplied: keep **4–8 workers/rank** for
+latency hiding, not throughput. CPU need stays ~1 core per busy worker + ~1 per
+rank (10–20 cores); RAM stays ~12–16 GB.
+
+### 8.3 Evaluation cost scales with the model
+
+Reconstruction breakdown, latent swaps, motif AUC probe and retrieval all get
+~10× slower. For the 20M run:
+
+- `--eval-every 1000`, `--eval-batches 4`
+- keep `--no-full-eval` for training; run `full_eval` once on the final
+  checkpoint
+- keep `--motif-probe-batches 4` (8 is fine but doubles probe time)
+
+### 8.4 Time budget (2 GPUs, batch 48 global, seq 2048)
+
+| Steps | est. wall clock at ~120k padded tok/s |
+|---|---|
+| 5,000 | ~1.1 h |
+| 20,000 | ~4.5 h |
+| 30,000 | ~6.8 h |
+
+These are lower bounds on a 12 GB box; evaluation and checkpoint uploads add
+time. The plan's main runs are 100k steps.
+
+### 8.5 Checkpoints
+
+- `last.pt` ≈ 250–350 MB at 20M (weights + optimizer + scheduler + eval extras).
+- Save every 1,000–2,000 steps; upload to `patrickfrank1/chesspos-checkpoints`
+  via `--upload-bucket`/`--upload-prefix`. Keep one final `last.pt` plus
+  `best.pt`.
+- `--resume` restores the stored `motif_scales`, so a restart does not silently
+  recalibrate and shift the objective balance.
+
+### 8.6 DDP
+
+- `--devices N` re-execs under `torchrun`; `--batch-size` is **global** and is
+  split evenly across ranks.
+- Do not pass `--ddp-find-unused-params`; the motif path touches every head.
+- The gradient probe runs on rank 0 only and uses the raw model, so it does not
+  interact with the DDP reducer.
+
+### 8.7 If the new box is not sm_120
+
+- sm_89/sm_80 with torch 2.8+ can also use native varlen; check
+  `attention=native` in the startup banner.
+- If flash-attn 2.8.x has a matching wheel for the box's torch/CUDA/python, it
+  is preferred automatically (`attention=flash_attn`).
+
+---
+
+## 9. Gotchas and fixes already in the branch
+
+| Symptom | Cause / fix |
+|---|---|
+| `RuntimeError: size of tensor a (4) must match tensor b (30)` in the motif loss | fixed in `4482d4b`: short/long mixed batches kept the batch-wide target width; both views are now trimmed to the readout's slot count |
+| Resume changes the loss balance | fixed: `motif_scales` stored in `last.pt`, restored on `--resume`, recalibration skipped |
+| Training hangs before step 1 with 0-byte HF `.incomplete` files | multi-rank streaming fetch/delete race; pre-download and use `--optimized-dir` |
+| `ImportError: select_varlen_backend` | was missing before `9a59b39`; branch tip is now self-contained |
+| GPU 0 % with processes alive | check `nvidia-smi dmon` on both GPUs, `watchdog.log`, and the trainer `nohup.out`; usually data/network |
+| `OSError: [Errno 122] Disk quota exceeded` on `/tmp` | use `/workspace` or `/var/tmp` |
+| `pkill -f` kills its own ssh command | use bracket patterns, e.g. `pkill -f 'g1_2m_202[3]'`; never combine kill and relaunch in one ssh call |
+
+---
+
+## 10. Runbook on a new box
+
+1. **Provision + install** (§3). Confirm `torch.cuda.get_device_capability()`
+   and that native varlen imports.
+2. **Code**: clone, `git reset --hard origin/feature/motif-supervised-bottleneck`.
+3. **HF token**: `printf '%s' "$HF_TOKEN" | ssh … 'cat > /root/.hf_token && chmod 600 /root/.hf_token'`.
+4. **Data**: run the `download_optimized_split` snippet (§4); note the snapshot
+   root for `--optimized-dir`.
+5. **Smoke** (2 steps, batch 2, `--steps 2 --eval-every 1 --grad-probe-every 1
+   --motif-probe-batches 1`): confirm `params=2.01M`, `attention=native`,
+   `grad_ratio*` and `motif_probe_*` lines, checkpoint written.
+6. **Batch/worker sweep** at the target size: 20 steps per config, watch
+   `vram_used_gb`, `gpu_util_pct`, `tokens/s`; pick a batch that leaves ≥2 GB
+   free at eval.
+7. **Launch detached** with a watchdog (resume loop) and verify with a separate
+   ssh call:
+
+   ```bash
+   setsid nohup /workspace/watchdog_<run>.sh > /dev/null 2>&1 < /dev/null &
+   ```
+
+8. **Monitor**:
+
+   ```bash
+   tail -5 /workspace/<run>/train.log
+   tail -3 /workspace/<run>/watchdog.log
+   nvidia-smi dmon -s u -c 5 -d 1
+   ```
+
+9. **Sync + teardown** only after checkpoints are in the HF bucket; see the
+   `vastai-training` skill for the one-shot shutdown script.
+
+---
+
+## 11. Open decisions
+
+1. G1 result: whether α stays at 0.5 or moves to keep the gradient ratio in
+   `[1/3, 3]`.
+2. Tier 2 data scope: whether the pinned revision (46 shards) is the screening
+   pool or more shards are produced first.
+3. 20M config: `d512 6+3 ff1024` (20.6M) vs the deeper `7+3` (22.7M) for the
+   screening sweep.
+4. Token weighting for main runs: G1 uses `--no-freq-weighting` (skips a CPU
+   unigram pass); main runs may want `--token-weight-preset invfreq`.
