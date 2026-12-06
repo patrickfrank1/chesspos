@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+from typing import Any
+
+import chess
+import numpy as np
+import torch
+
+from bdd import given, then, when
+from src.dataset.token_stream import (
+    PAD,
+    SEP,
+    VOCAB_SIZE,
+    TokenStreamEncoder,
+    pack_stream,
+)
+from src.modeling.autoencoder.config import AttentionAutoencoderConfig
+from src.modeling.autoencoder.model import AttentionAutoencoderModel
+from src.modeling.masking import MaskingConfig, mask_stream
+from src.run.train_masked_transformer import calibrate_motif_scales
+from src.training.motif_loss import MotifLossConfig
+from src.training.objectives import AuxiliaryLossConfig, compute_training_loss
+
+
+def tiny_model() -> AttentionAutoencoderModel:
+    return AttentionAutoencoderModel(
+        AttentionAutoencoderConfig(
+            vocab_size=VOCAB_SIZE,
+            d_model=16,
+            n_heads=2,
+            n_layers=1,
+            n_decoder_layers=1,
+            d_ff=32,
+            dropout=0.0,
+            max_seq_len=512,
+            max_segments=8,
+            latent_dim=8,
+            motif_head=True,
+            motif_hidden=16,
+        )
+    )
+
+
+def short_masked_batch() -> dict[str, Any]:
+    encoder = TokenStreamEncoder()
+    board = chess.Board()
+    segments = []
+    for _ in range(3):
+        segments.append(encoder.encode(board))
+        board.push(list(board.legal_moves)[0])
+    packed = pack_stream(segments)
+    masking = MaskingConfig(
+        p_rect=1.0,
+        p_random=0.0,
+        p_board=0.0,
+        p_span=0.0,
+        p_skip_gram=0.0,
+        rect_min_rate=0.30,
+        rect_max_rate=0.30,
+    )
+    masked, targets, weights = mask_stream(packed, masking, np.random.default_rng(0))
+    batch = {
+        "tokens": torch.from_numpy(masked.astype(np.int64))[None],
+        "segment_ids": torch.from_numpy(np.cumsum(masked == SEP).astype(np.int64))[
+            None
+        ],
+        "padding_mask": torch.from_numpy(masked != PAD)[None],
+        "targets": torch.from_numpy(targets.astype(np.int64))[None],
+        "weights": torch.from_numpy(weights)[None],
+        "motif_targets": torch.zeros(1, 3, 426),
+        "motif_mask": torch.ones(1, 3, dtype=torch.bool),
+        "metadata_targets": {
+            "result": torch.tensor([0]),
+            "white_elo": torch.tensor([1600]),
+            "black_elo": torch.tensor([1500]),
+            "n_positions": torch.tensor([3]),
+        },
+        "start_index": torch.tensor([0]),
+    }
+    return batch
+
+
+class TestMotifTrainingLoss:
+    def test_short_masked_window_gets_a_clean_view(self):
+        with given("a short window whose boards are all partially masked"):
+            model = tiny_model()
+            batch = short_masked_batch()
+            config = AuxiliaryLossConfig(
+                motif=MotifLossConfig(alpha=0.5, alpha_warmup=0)
+            )
+
+        with when("the training loss is computed"):
+            loss, components = compute_training_loss(model, batch, config, step=0)
+
+        with then("the motif and metadata components are present"):
+            assert torch.isfinite(loss)
+            assert {"mlm", "motif", "meta", "aux", "alpha"} <= set(components)
+            assert components["motif"].item() > 0.0
+            assert components["meta"].item() >= 0.0
+
+        with when("the total loss is differentiated"):
+            loss.backward()
+
+        with then("gradients reach the encoder and motif readout"):
+            assert model.motif is not None
+            assert model.motif.head.weight.grad is not None
+            assert model.motif.film.weight.grad is not None
+            assert model.encoder.embedding.token_embedding.weight.grad is not None
+        return
+
+    def test_alpha_zero_reduces_to_reconstruction(self):
+        with given("a motif-enabled model and alpha zero"):
+            model = tiny_model()
+            batch = short_masked_batch()
+            config = AuxiliaryLossConfig(
+                motif=MotifLossConfig(alpha=0.0, alpha_warmup=0)
+            )
+
+        with when("the training loss is computed"):
+            loss, components = compute_training_loss(model, batch, config, step=0)
+
+        with then("the total is exactly the reconstruction term"):
+            assert torch.allclose(loss, components["mlm"], atol=1e-6)
+            assert components["alpha"].item() == 0.0
+        return
+
+    def test_scale_calibration_sets_both_normalisers(self):
+        with given("a tiny motif model and one calibration batch"):
+            model = tiny_model()
+            batch = short_masked_batch()
+            config = AuxiliaryLossConfig(
+                motif=MotifLossConfig(alpha=0.5, alpha_warmup=0)
+            )
+
+        with when("the scales are calibrated"):
+            calibrated = calibrate_motif_scales(
+                model,
+                [batch],
+                config,
+                torch.device("cpu"),
+                1,
+                log=lambda message: None,
+            )
+
+        with then("both reference scales are positive"):
+            assert calibrated.motif is not None
+            assert calibrated.motif.recon_scale > 0
+            assert calibrated.motif.aux_scale > 0
+        return
+
+    def test_metadata_heads_are_wired(self):
+        with given("a motif-enabled model"):
+            model = tiny_model()
+            latent = torch.randn(2, 8)
+
+        with when("metadata is predicted"):
+            output = model.predict_metadata(latent)
+
+        with then("all three game-level heads are present"):
+            assert output["result"].shape == (2, 3)
+            assert output["elo"].shape == (2, 2)
+            assert output["plies"].shape == (2, 1)
+        return

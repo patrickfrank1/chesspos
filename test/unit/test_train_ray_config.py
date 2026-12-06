@@ -68,12 +68,13 @@ class TestResolveConfig:
             assert config.max_seq_len == 2048
             assert config.max_segments == 30
             assert config.content_pooling is True
-            assert config.p_rect == 0.8
+            assert config.p_rect == 0.3
             assert config.p_random == 0.0
             assert config.p_board == 0.0
             assert config.p_span == 0.0
-            assert config.p_skip_gram == 0.2
-            assert config.skip_gram_unmask_rate == 0.10
+            assert config.p_skip_gram == 0.7
+            assert config.skip_gram_unmask_rate is None
+            assert config.rect_max_rate == 0.70
             assert config.inv_weight == 0.5
             assert config.var_weight == 1.0
             assert config.cov_weight == 0.1
@@ -112,8 +113,8 @@ class TestResolveConfig:
             losses = config.auxiliary_config()
 
         with then("rectangle masking, strong VICReg and InfoNCE are on"):
-            assert masking.p_rect == 0.8
-            assert masking.p_skip_gram == 0.2
+            assert masking.p_rect == 0.3
+            assert masking.p_skip_gram == 0.7
             assert masking.p_random == 0.0
             assert masking.rect_synchronize is True
             assert losses.inv_weight == 0.5
@@ -137,7 +138,7 @@ class TestResolveConfig:
         with then("rectangle masking is automatically disabled"):
             assert config.p_skip_gram == 1.0
             assert config.p_rect == 0.0
-            assert config.masking_config().skip_gram_unmask_rate == 0.10
+            assert config.masking_config().skip_gram_unmask_rate is None
         return
 
     def test_explicit_rect_skip_gram_mixture_is_preserved(self):

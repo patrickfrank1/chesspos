@@ -126,14 +126,18 @@ class RayTrainingConfig:
     content_readout: str = "attention"
     decoder_reconstruction_weight: float = 0.0
     content_pooling: bool = True
+    p_single: float = 0.15
+    p_few: float = 0.09
     p_random: float = 0.0
     p_board: float = 0.0
     p_span: float = 0.0
-    p_rect: float = 0.8
-    p_skip_gram: float = 0.2
-    skip_gram_unmask_rate: float = 0.10
+    p_rect: float = 0.3
+    p_skip_gram: float = 0.7
+    skip_gram_unmask_rate: float | None = None
+    skip_gram_min_visible: float = 0.10
+    skip_gram_max_visible: float = 0.50
     rect_min_rate: float = 0.30
-    rect_max_rate: float = 0.50
+    rect_max_rate: float = 0.70
     rect_min_side: int = 2
     rect_max_side: int = 4
     rect_synchronize: bool = True
@@ -206,6 +210,8 @@ class RayTrainingConfig:
             rect_max_side=self.rect_max_side,
             rect_synchronize=self.rect_synchronize,
             skip_gram_unmask_rate=self.skip_gram_unmask_rate,
+            skip_gram_min_visible=self.skip_gram_min_visible,
+            skip_gram_max_visible=self.skip_gram_max_visible,
         )
 
     def auxiliary_config(self) -> AuxiliaryLossConfig:
@@ -457,6 +463,8 @@ def train_loop_per_worker(config: dict) -> None:
                 read_features=train_layout.read_features,
                 max_seq_len=cfg.max_seq_len,
                 max_segments=cfg.max_segments,
+                p_single=cfg.p_single,
+                p_few=cfg.p_few,
                 masking=cfg.masking_config(),
                 seed=cfg.seed,
                 num_workers=cfg.dataloader_workers,
@@ -496,6 +504,8 @@ def train_loop_per_worker(config: dict) -> None:
                 data_dir=str(train_dir),
                 max_seq_len=cfg.max_seq_len,
                 max_segments=cfg.max_segments,
+                p_single=cfg.p_single,
+                p_few=cfg.p_few,
                 masking=cfg.masking_config(),
             )
         )
@@ -510,6 +520,8 @@ def train_loop_per_worker(config: dict) -> None:
             games=val_games,
             max_seq_len=cfg.max_seq_len,
             max_segments=cfg.max_segments,
+            p_single=cfg.p_single,
+            p_few=cfg.p_few,
             masking=cfg.masking_config(),
             seed=cfg.seed,
         )

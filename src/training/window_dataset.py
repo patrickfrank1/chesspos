@@ -48,7 +48,7 @@ class WindowDatasetConfig:
     max_seq_len: int = 2048
     max_segments: int | None = None
     p_single: float = 0.15
-    p_few: float = 0.25
+    p_few: float = 0.09
     few_min: int = 2
     few_max: int = 12
     masking: MaskingConfig = field(default_factory=MaskingConfig)
@@ -218,8 +218,8 @@ def build_mode_pattern(masking: MaskingConfig, period: int = 50) -> list[str]:
     """Deterministic per-index mode pattern matching the mode probabilities.
 
     Modes are interleaved with a largest-deficit schedule instead of being
-    grouped in blocks. The period is a multiple of the 0.34/0.66 default
-    mixture, so the default pattern contains exactly 17 rectangle and 33
+    grouped in blocks. The period is a multiple of the 0.3/0.7 default
+    mixture, so the default pattern contains exactly 15 rectangle and 35
     skip-gram slots while every short prefix stays close to the mixture.
     """
     probs = {
@@ -310,7 +310,14 @@ class WindowDataset(Dataset):
     def __init__(self, config: WindowDatasetConfig):
         self.config = config
         self.mode_pattern = build_mode_pattern(config.masking)
-        self.codec = optimized_codec(config) if optimized_mode(config) else None
+        has_feature_games = (
+            config.games is not None and config.motif_schema_hash is not None
+        )
+        self.codec = (
+            optimized_codec(config)
+            if optimized_mode(config) or has_feature_games
+            else None
+        )
         self.games: Sequence[Any]
         if config.games is not None:
             self.games = list(config.games)[config.rank :: config.world_size]

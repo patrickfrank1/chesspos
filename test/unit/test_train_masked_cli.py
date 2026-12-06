@@ -193,14 +193,16 @@ class TestStreamingFlag:
 
         with then("rectangle masking is the default and legacy modes are off"):
             reference = MaskingConfig()
-            assert config.p_rect == 0.34
+            assert config.p_rect == 0.3
             assert config.p_random == 0.0
             assert config.p_board == 0.0
             assert config.p_span == 0.0
-            assert config.p_skip_gram == 0.66
-            assert config.skip_gram_unmask_rate == reference.skip_gram_unmask_rate
+            assert config.p_skip_gram == 0.7
+            assert config.skip_gram_unmask_rate is None
+            assert config.skip_gram_min_visible == reference.skip_gram_min_visible
+            assert config.skip_gram_max_visible == reference.skip_gram_max_visible
             assert config.rect_min_rate == reference.rect_min_rate
-            assert config.rect_max_rate == reference.rect_max_rate
+            assert config.rect_max_rate == 0.70
             assert config.rect_min_side == reference.rect_min_side
             assert config.rect_max_side == reference.rect_max_side
             assert config.rect_synchronize is True
@@ -220,7 +222,9 @@ class TestStreamingFlag:
         with then("skip-gram is selected and rectangle masking is off"):
             assert config.p_skip_gram == 1.0
             assert config.p_rect == 0.0
-            assert config.skip_gram_unmask_rate == 0.10
+            assert config.skip_gram_unmask_rate is None
+            assert config.skip_gram_min_visible == 0.10
+            assert config.skip_gram_max_visible == 0.50
         return
 
     def test_skip_gram_rate_override(self, monkeypatch):
@@ -424,6 +428,57 @@ class TestAuxiliaryConfig:
             assert config.alone_var_weight == 0.4
             assert config.alone_cov_weight == 0.04
             assert config.alone_targets_per_window == 2
+        return
+
+
+class TestMotifFlags:
+    def test_motif_is_off_by_default(self, monkeypatch):
+        with given("the attention autoencoder and no motif flag"):
+            monkeypatch.setattr(
+                "sys.argv",
+                ["train_masked_transformer", "--model-arch", "attention_autoencoder"],
+            )
+            args = parse_args()
+
+        with when("the auxiliary config is built"):
+            config = auxiliary_config(args)
+
+        with then("the motif objective is disabled"):
+            assert args.motif is False
+            assert config.motif is None
+        return
+
+    def test_motif_flags_build_the_p1_objective(self, monkeypatch):
+        with given("the motif flag and custom shares"):
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--model-arch",
+                    "attention_autoencoder",
+                    "--motif",
+                    "--motif-weight",
+                    "0.8",
+                    "--motif-meta-weight",
+                    "0.2",
+                    "--motif-alpha",
+                    "0.6",
+                    "--motif-alpha-warmup",
+                    "1000",
+                ],
+            )
+            args = parse_args()
+
+        with when("the auxiliary config is built"):
+            config = auxiliary_config(args)
+
+        with then("the motif config carries the shares and ramp"):
+            assert config.motif is not None
+            assert config.motif.motif_weight == 0.8
+            assert config.motif.metadata_weight == 0.2
+            assert config.motif.alpha == 0.6
+            assert config.motif.alpha_warmup == 1000
+            assert config.motif.short_clean is True
         return
 
 

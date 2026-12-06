@@ -208,6 +208,27 @@ class TestSkipGramMasking:
             assert np.all(weights[changed] == 1.0)
         return
 
+    def test_default_skip_gram_range_leaves_ten_to_fifty_percent_visible(self):
+        with given("the default skip-gram visible range and ten boards"):
+            tokens = packed_stream(n_boards=10)
+            config = self.skip_gram_config(skip_gram_unmask_rate=None)
+
+        with when("several seeds are masked"):
+            counts = []
+            for seed in range(12):
+                _, targets, _ = mask_stream(tokens, config, np.random.default_rng(seed))
+                bounds = segment_bounds(tokens)
+                counts.append(
+                    sum(
+                        all(targets[start:end] == IGNORE_INDEX) for start, end in bounds
+                    )
+                )
+
+        with then("every window keeps one to five boards and the range varies"):
+            assert all(1 <= count <= 5 for count in counts)
+            assert len(set(counts)) > 1
+        return
+
     def test_skip_gram_is_available_in_mode_pattern(self):
         with given("a skip-gram-only masking config"):
             config = self.skip_gram_config()
@@ -221,13 +242,21 @@ class TestSkipGramMasking:
 
 
 class TestSkipGramConfigValidation:
-    def test_visible_rate_at_thirty_percent_is_rejected(self):
-        with given("a skip-gram visible rate of 30%"):
+    def test_visible_rate_at_fifty_percent_is_allowed(self):
+        with given("a skip-gram visible rate of 50%"):
+            config = MaskingConfig(skip_gram_unmask_rate=0.50)
+
+        with then("the config is accepted"):
+            assert config.skip_gram_unmask_rate == 0.50
+        return
+
+    def test_visible_rate_at_one_is_rejected(self):
+        with given("a skip-gram visible rate of 100%"):
             error = None
 
         with when("the config is constructed"):
             try:
-                MaskingConfig(skip_gram_unmask_rate=0.30)
+                MaskingConfig(skip_gram_unmask_rate=1.0)
             except ValueError as exc:
                 error = exc
 

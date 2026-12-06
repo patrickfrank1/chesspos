@@ -30,6 +30,7 @@ from src.dataset.optimized_dataset import (
 )
 from src.dataset.token_stream import CLS, SEP
 from src.training.window_dataset import (
+    OptimizedGame,
     StreamingWindowDataset,
     WindowDataset,
     WindowDatasetConfig,
@@ -196,6 +197,51 @@ class TestEagerOptimizedDataset:
             )
             assert sample["motifs"].shape[0] == 1
             assert np.array_equal(sample["motifs"][0], expected)
+        return
+
+    def test_games_path_decodes_features_for_validation(self, optimized_root):
+        with given("an optimized game supplied directly as validation data"):
+            _, games, etl = optimized_root
+            codec = MotifFeatureCodec(MotifSchema.default())
+            source = games[0]
+            blob = b"".join(
+                codec.encode(extract_features_from_segment(segment, codec.schema))
+                for segment in source["segments"]
+            )
+            game = OptimizedGame(
+                segments=source["segments"],
+                feature_blob=blob,
+                metadata={
+                    "result": 0,
+                    "white_elo": source["white_elo"],
+                    "black_elo": source["black_elo"],
+                    "n_positions": source["n_positions"],
+                },
+            )
+            config = WindowDatasetConfig(
+                games=[game],
+                motif_schema_hash=etl.schema_hash,
+                max_seq_len=4096,
+                max_segments=8,
+                p_single=1.0,
+                p_few=0.0,
+                apply_masking=False,
+                seed=0,
+            )
+
+        with when("the validation dataset is indexed"):
+            dataset = WindowDataset(config)
+            sample = dataset[0]
+
+        with then("the motif matrix is decoded from the feature blob"):
+            assert dataset.codec is not None
+            assert sample["motifs"].shape == (1, codec.schema.n_features)
+            assert np.array_equal(
+                sample["motifs"][0],
+                extract_features_from_segment(
+                    source["segments"][sample["start_index"]], codec.schema
+                ),
+            )
         return
 
 

@@ -351,6 +351,7 @@ def evaluate(
     return loss, accuracy
 
 
+@torch.no_grad()
 def reconstruction_breakdown(
     model,
     loader,
@@ -467,6 +468,7 @@ def reconstruction_breakdown(
     return metrics
 
 
+@torch.no_grad()
 def latent_swap_delta(
     model,
     loader,

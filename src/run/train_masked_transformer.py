@@ -6,7 +6,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import cast
 
@@ -33,7 +33,7 @@ from src.modeling.factory import (
 from src.modeling.masking import MaskingConfig
 from src.modeling.perceiver.config import PerceiverIOConfig
 from src.modeling.transformer import TransformerConfig
-from src.modeling.varlen import FLASH_AVAILABLE
+from src.modeling.varlen import FLASH_AVAILABLE, select_varlen_backend
 from src.training.checkpoint_hub import (
     build_metadata,
     collect_data_provenance,
@@ -88,6 +88,7 @@ from src.training.hard_negatives import (
     collect_hard_negatives,
     write_hard_negatives,
 )
+from src.training.motif_loss import MotifLossConfig
 from src.training.objectives import AuxiliaryLossConfig, compute_training_loss
 from src.training.preflight import check_dependencies
 from src.training.window_dataset import (
@@ -522,11 +523,24 @@ def parse_args() -> argparse.Namespace:
         help="Probability weight for span masking mode",
     )
     parser.add_argument(
+        "--p-single",
+        type=float,
+        default=0.15,
+        help="Probability of sampling a one-position window (default 0.15)",
+    )
+    parser.add_argument(
+        "--p-few",
+        type=float,
+        default=0.09,
+        help="Probability of sampling a 2-12 position window (default 0.09); "
+        "single + few windows below min_context_segments get the clean motif view",
+    )
+    parser.add_argument(
         "--p-rect",
         type=float,
         default=None,
         help="Probability weight for harder rectangle masking "
-        "(default 0.34, mixed with 0.66 skip-gram)",
+        "(default 0.3, mixed with 0.7 skip-gram)",
     )
     parser.add_argument(
         "--rect-min-rate",
@@ -560,14 +574,27 @@ def parse_args() -> argparse.Namespace:
         "--p-skip-gram",
         type=float,
         default=None,
-        help="Probability weight for skip-gram style masking (default 0.66); "
-        "hide all but a small fraction of whole boards",
+        help="Probability weight for skip-gram style masking (default 0.7); "
+        "hide 50-90%% of whole boards",
     )
     parser.add_argument(
         "--skip-gram-unmask-rate",
         type=float,
-        default=_masking_defaults.skip_gram_unmask_rate,
-        help="Fraction of boards left visible in skip-gram mode (must be < 0.30)",
+        default=None,
+        help="Fixed fraction of boards left visible in skip-gram mode. "
+        "Omit to sample uniformly from the visible range below",
+    )
+    parser.add_argument(
+        "--skip-gram-min-visible",
+        type=float,
+        default=_masking_defaults.skip_gram_min_visible,
+        help="Minimum fraction of boards left visible in skip-gram mode",
+    )
+    parser.add_argument(
+        "--skip-gram-max-visible",
+        type=float,
+        default=_masking_defaults.skip_gram_max_visible,
+        help="Maximum fraction of boards left visible in skip-gram mode",
     )
     parser.add_argument("--mlm-weight", type=float, default=1.0)
     parser.add_argument(
@@ -632,6 +659,84 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--aux-turn-weight", type=float, default=0.0)
     parser.add_argument("--aux-castle-weight", type=float, default=0.0)
     parser.add_argument("--aux-ep-weight", type=float, default=0.0)
+    parser.add_argument(
+        "--motif",
+        action="store_true",
+        help="Enable the P1 per-position motif readout and metadata heads",
+    )
+    parser.add_argument(
+        "--motif-hidden",
+        type=int,
+        default=512,
+        help="Width of the shared P1 trunk (default 512)",
+    )
+    parser.add_argument(
+        "--motif-weight",
+        type=float,
+        default=0.9,
+        help="Share of the auxiliary budget assigned to motifs (default 0.9)",
+    )
+    parser.add_argument(
+        "--motif-meta-weight",
+        type=float,
+        default=0.1,
+        help="Share of the auxiliary budget assigned to game metadata (default 0.1)",
+    )
+    parser.add_argument(
+        "--motif-alpha",
+        type=float,
+        default=0.5,
+        help="Final reconstruction/auxiliary share (default 0.5 = 50/50)",
+    )
+    parser.add_argument(
+        "--motif-alpha-warmup",
+        type=int,
+        default=2_000,
+        help="Steps over which the auxiliary share ramps to --motif-alpha",
+    )
+    parser.add_argument(
+        "--motif-min-segments",
+        type=int,
+        default=8,
+        help="Windows below this position count get the clean short-view pass",
+    )
+    parser.add_argument(
+        "--motif-numeric-scale",
+        type=float,
+        default=10.0,
+        help="Divisor applied to numeric motif targets before MSE",
+    )
+    parser.add_argument(
+        "--motif-min-ply-result",
+        type=int,
+        default=10,
+        help="Minimum window start ply before the result loss applies",
+    )
+    parser.add_argument(
+        "--motif-calibrate-batches",
+        type=int,
+        default=4,
+        help="Validation batches used to measure --motif-recon-scale and "
+        "--motif-aux-scale before training (0 disables)",
+    )
+    parser.add_argument(
+        "--motif-recon-scale",
+        type=float,
+        default=1.0,
+        help="Frozen reconstruction-loss normaliser for the 50/50 split",
+    )
+    parser.add_argument(
+        "--motif-aux-scale",
+        type=float,
+        default=1.0,
+        help="Frozen auxiliary-loss normaliser for the 50/50 split",
+    )
+    parser.add_argument(
+        "--no-motif-short-clean",
+        action="store_false",
+        dest="motif_short_clean",
+        help="Disable the clean second encoder pass for short windows",
+    )
     args = parser.parse_args()
     resolve_model_args(args)
     return args
@@ -743,6 +848,8 @@ def masking_config(args: argparse.Namespace) -> MaskingConfig:
         rect_max_side=args.rect_max_side,
         rect_synchronize=args.rect_synchronize,
         skip_gram_unmask_rate=args.skip_gram_unmask_rate,
+        skip_gram_min_visible=args.skip_gram_min_visible,
+        skip_gram_max_visible=args.skip_gram_max_visible,
     )
 
 
@@ -752,6 +859,20 @@ def auxiliary_config(args: argparse.Namespace) -> AuxiliaryLossConfig:
         # The autoencoder is trained by full-sequence reconstruction alone.
         # VICReg/InfoNCE need per-segment views the window bottleneck does not
         # produce, and a hard bottleneck already rules out trivial collapse.
+        motif = None
+        if getattr(args, "motif", False):
+            motif = MotifLossConfig(
+                motif_weight=args.motif_weight,
+                metadata_weight=args.motif_meta_weight,
+                alpha=args.motif_alpha,
+                alpha_warmup=args.motif_alpha_warmup,
+                short_clean=args.motif_short_clean,
+                min_segments=args.motif_min_segments,
+                numeric_scale=args.motif_numeric_scale,
+                min_ply_for_result=args.motif_min_ply_result,
+                recon_scale=args.motif_recon_scale,
+                aux_scale=args.motif_aux_scale,
+            )
         return AuxiliaryLossConfig(
             mlm_weight=args.mlm_weight,
             visible_identity_weight=0.0,
@@ -769,6 +890,7 @@ def auxiliary_config(args: argparse.Namespace) -> AuxiliaryLossConfig:
             ep_weight=0.0,
             warmup_steps=0,
             content_pooling=False,
+            motif=motif,
         )
     return AuxiliaryLossConfig(
         mlm_weight=args.mlm_weight,
@@ -794,6 +916,71 @@ def auxiliary_config(args: argparse.Namespace) -> AuxiliaryLossConfig:
         turn_weight=args.aux_turn_weight,
         castle_weight=args.aux_castle_weight,
         ep_weight=args.aux_ep_weight,
+    )
+
+
+def calibrate_motif_scales(
+    model: nn.Module,
+    loader,
+    config: AuxiliaryLossConfig,
+    device: torch.device,
+    batches: int,
+    *,
+    context=None,
+    log=print,
+) -> AuxiliaryLossConfig:
+    """Measure reconstruction/auxiliary reference scales on a frozen batch.
+
+    The 50/50 split is nominal until both terms start near 1.0. This runs the
+    initial model over a few validation batches with the final ``alpha`` and
+    replaces the two normalisers with the measured means.
+    """
+    if config.motif is None or batches <= 0:
+        return config
+    recon_total = 0.0
+    aux_total = 0.0
+    count = 0
+    was_training = model.training
+    model.train()
+    with torch.no_grad():
+        for batch in loader:
+            if count >= batches:
+                break
+            batch = move_batch_to_device(batch, device)
+            _, components = compute_training_loss(
+                model,
+                batch,
+                config,
+                step=config.motif.alpha_warmup,
+            )
+            recon_total += float(components["mlm"].item())
+            aux_total += float(components["aux"].item())
+            count += 1
+    if was_training:
+        model.train()
+    else:
+        model.eval()
+    if count == 0:
+        return config
+    recon_scale = max(recon_total / count, 1e-6)
+    aux_scale = max(aux_total / count, 1e-6)
+    if context is not None and context.enabled:
+        means = average_scalars(
+            {"recon": recon_scale, "aux": aux_scale}, context, device
+        )
+        recon_scale = means["recon"]
+        aux_scale = means["aux"]
+    log(
+        f"motif scale calibration batches={count} "
+        f"recon={recon_scale:.4f} aux={aux_scale:.4f}"
+    )
+    return replace(
+        config,
+        motif=replace(
+            config.motif,
+            recon_scale=recon_scale,
+            aux_scale=aux_scale,
+        ),
     )
 
 
@@ -838,6 +1025,8 @@ def streaming_train_config(
         data_dir=data_dir,
         max_seq_len=args.max_seq_len,
         max_segments=args.max_segments,
+        p_single=args.p_single,
+        p_few=args.p_few,
         masking=masking_config(args),
         seed=args.seed,
         shuffle_buffer=args.shuffle_buffer,
@@ -926,6 +1115,16 @@ def main() -> None:
     args.max_segments = resolve_max_segments(
         args.max_seq_len, args.max_segments, clamp=True
     )
+    if args.motif:
+        if args.model_arch != ARCH_ATTENTION_AUTOENCODER:
+            raise SystemExit("--motif is only supported by the attention autoencoder")
+        if not args.read_features:
+            raise SystemExit("--motif requires --read-features")
+        if not (args.optimized_repo or args.optimized_dir):
+            raise SystemExit(
+                "--motif requires the optimized token+feature dataset "
+                "(--optimized-repo or --optimized-dir)"
+            )
     context = context_from_env()
     if not context.enabled:
         requested = resolve_device_count(args.devices)
@@ -1030,6 +1229,9 @@ def main() -> None:
             dca_variant=args.dca_variant,
             grad_checkpointing=args.grad_checkpointing,
             loss_chunks=args.loss_chunks,
+            motif_head=args.motif,
+            motif_hidden=args.motif_hidden,
+            motif_schema_hash=args.motif_schema_hash,
         )
     else:
         model_config = TransformerConfig(
@@ -1043,6 +1245,9 @@ def main() -> None:
             content_pooling=args.content_pooling,
             aux_heads=aux_heads,
         )
+
+    if isinstance(model_config, AttentionAutoencoderConfig) and model_config.motif_head:
+        args.motif = True
 
     model: nn.Module = build_model(model_config).to(device)
     raw_model: nn.Module = model
@@ -1060,12 +1265,22 @@ def main() -> None:
         raw_model, args
     )
     n_params = sum(p.numel() for p in raw_model.parameters())
+    attention_backend = select_varlen_backend(
+        is_cuda=device.type == "cuda",
+        dtype=torch.bfloat16 if bf16 else torch.float32,
+    )
     log(
         f"device={device} params={n_params / 1e6:.2f}M bf16={bf16} "
         f"compile={args.compile} flash={FLASH_AVAILABLE} "
+        f"attention={attention_backend} "
         f"grad_checkpointing={getattr(model_config, 'grad_checkpointing', False)} "
         f"loss_chunks={getattr(model_config, 'loss_chunks', 1)}"
     )
+    if attention_backend == "native" and args.dropout > 0:
+        log(
+            f"note: native varlen attention ignores attention dropout "
+            f"(dropout={args.dropout}); residual/FFN dropout still apply"
+        )
     if args.require_flash and not (FLASH_AVAILABLE and device.type == "cuda"):
         raise SystemExit(
             "--require-flash needs CUDA and the flash-attn varlen kernel "
@@ -1179,6 +1394,8 @@ def main() -> None:
                     data_dir=str(train_dir),
                     max_seq_len=args.max_seq_len,
                     max_segments=args.max_segments,
+                    p_single=args.p_single,
+                    p_few=args.p_few,
                     masking=masking_config(args),
                     full_reconstruction_weights=full_reconstruction_weights(args),
                     rank=context.rank,
@@ -1202,6 +1419,13 @@ def main() -> None:
             f"(pool cap={args.eval_pool_games}, "
             f"prefetch_shards={args.prefetch_shards})"
         )
+    val_feature_fields: dict = {}
+    if optimized_active:
+        assert val_layout is not None
+        val_feature_fields = {
+            "motif_schema_hash": val_layout.motif_schema_hash,
+            "read_features": val_layout.read_features,
+        }
     val_dataset = WindowDataset(
         WindowDatasetConfig(
             games=val_games,
@@ -1210,6 +1434,7 @@ def main() -> None:
             masking=masking_config(args),
             seed=args.seed,
             full_reconstruction_weights=full_reconstruction_weights(args),
+            **val_feature_fields,
         )
     )
     if optimized_active:
@@ -1420,6 +1645,16 @@ def main() -> None:
 
     start = time.time()
     loss_config = auxiliary_config(args)
+    if args.motif and args.motif_calibrate_batches > 0:
+        loss_config = calibrate_motif_scales(
+            model,
+            val_loader,
+            loss_config,
+            device,
+            args.motif_calibrate_batches,
+            context=context,
+            log=log,
+        )
     target_generator = torch.Generator(device=device).manual_seed(
         args.seed + context.rank
     )
