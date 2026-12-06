@@ -403,6 +403,39 @@ dropout, and the first call JIT-compiles kernels (~6 s per shape). The package
 pulls `nvidia-cutlass-dsl`, `quack-kernels`, `apache-tvm-ffi` and
 `torch-c-dlpack-ext` into the venv.
 
+### 8.9 20M hardware sizing and throughput levers (2× RTX 5070)
+
+Measured on the pod with the 20.59M config (`d512`, 6 enc + 3 dec, 8 heads,
+`ff1024`, latent 256), `seq 2048`, bf16, `torch.compile`, grad checkpointing on,
+local 46-shard data:
+
+| Batch (global) | Per GPU | VRAM | Padded tok/s | Note |
+|---|---|---|---|---|
+| 32 | 16 | 5.96 GB | ~50k | chosen: 5.5 GB headroom for eval |
+| 64 | 32 | 9.94 GB | ~52k | no throughput gain, 4 GB less headroom |
+
+- The model is **compute-bound** (GPU 100 %). Larger batches do not raise
+  tokens/s and only consume headroom.
+- 50k padded tok/s ≈ 31k real tokens/s (1,273 tokens/window); a batch-32 step
+  is ~1.3 s. Budgets: 20k steps ≈ 7.3 h, 30k ≈ 11 h, plus evals every 2k.
+- VRAM is activations, not parameters (weights + grads + AdamW ≈ 0.4 GB).
+  Grad checkpointing is on by default; a no-checkpointing + `--loss-chunks 1`
+  probe at batch 32 is the remaining throughput test (expect ~9–10 GB if it
+  fits; it removes the backward recompute).
+- `torch.compile` is on (`dynamic=True`). Inductor logs *“Not enough SMs to use
+  max_autotune_gemm mode”* on the 5070, so compile-mode tuning is not promising;
+  keep the default.
+- FA4 ties native varlen in forward and is 20 % slower in backward at
+  `head_dim 64` (§8.7). Keep native.
+- DataLoader: 4 workers/rank is enough (GPU-bound); ~4 CPU cores total.
+- Padding is not a lever: encoder and decoder are varlen, so padded positions
+  add no FLOPs. Reducing `max_seq_len` only changes window sampling.
+- Evaluation gets expensive at 20M: use `--eval-every 2000 --eval-batches 4
+  --motif-probe-batches 4 --no-full-eval`, full eval on the final checkpoint.
+- Scaling to a larger card: VRAM grows ~0.12 GB per global batch unit (5.96 GB
+  at 32, 9.94 GB at 64), so 24 GB ≈ batch 120, 48 GB ≈ batch 240 at the eval
+  cadence. Throughput then follows the card's compute.
+
 ### 8.8 If the new box is not sm_120
 
 - sm_89/sm_80 with torch 2.8+ can also use native varlen; check
@@ -482,7 +515,7 @@ a probe-indexing bug, not a model failure. Details:
 | Prerequisite | Status | Action |
 |---|---|---|
 | Target GPU known (VRAM, sm, torch) | **missing** | inspect the new box; the numbers here are for 12 GB RTX 5070s |
-| 20M batch/VRAM sweep | not run | 20 steps at 2–3 batch sizes; leave ≥2 GB free on GPU 0 for eval |
+| 20M batch/VRAM sweep | done | batch 32 (5.96 GB, ~50k tok/s); batch 64 no faster |
 | α from G1 | done | keep 0.5; the ratio is inside `[1/3, 3]` |
 | Data volume for the target run | **decision needed** | see below |
 | Eval/probe memory at 20M | not measured | part of the batch sweep |
