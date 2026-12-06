@@ -12,6 +12,7 @@ loop, so CPU training and tests exercise the identical math.
 
 from __future__ import annotations
 
+import os
 
 import torch
 import torch.nn.functional as F
@@ -34,6 +35,22 @@ except ImportError:  # pragma: no cover - older torch
     native_varlen_attn = None
     NATIVE_VARLEN_AVAILABLE = False
 
+# FlashAttention-4 (CuTe DSL) is opt-in: it is a beta with a different API and
+# no attention dropout, and importing cutlass is expensive.
+if os.environ.get("CHESSPOS_FLASH_ATTN4") == "1":
+    try:  # pragma: no cover - only on CUDA hosts with flash-attn-4 installed
+        from flash_attn.cute import (  # ty: ignore[import-not-found]
+            flash_attn_varlen_func as flash_attn4_varlen_func,
+        )
+
+        FLASH_ATTN4_AVAILABLE = True
+    except ImportError:  # pragma: no cover - optional dependency
+        flash_attn4_varlen_func = None
+        FLASH_ATTN4_AVAILABLE = False
+else:
+    flash_attn4_varlen_func = None
+    FLASH_ATTN4_AVAILABLE = False
+
 
 def select_varlen_backend(
     *,
@@ -42,17 +59,21 @@ def select_varlen_backend(
     head_dim: int,
     flash_available: bool | None = None,
     native_available: bool | None = None,
+    flash4_available: bool | None = None,
 ) -> str:
     """Pick the attention kernel for the current tensors.
 
-    ``flash-attn`` (when installed) wins, then torch's native varlen kernel,
-    and the portable per-segment SDPA loop is the last resort for CPU and
-    float32 tensors.
+    FlashAttention-4 (opt-in) wins when enabled, then ``flash-attn``, then
+    torch's native varlen kernel, and the portable per-segment SDPA loop is the
+    last resort for CPU and float32 tensors.
     """
     flash = FLASH_AVAILABLE if flash_available is None else flash_available
     native = NATIVE_VARLEN_AVAILABLE if native_available is None else native_available
+    flash4 = FLASH_ATTN4_AVAILABLE if flash4_available is None else flash4_available
     if not is_cuda or dtype not in (torch.float16, torch.bfloat16) or head_dim % 8 != 0:
         return "sdpa"
+    if flash4:
+        return "flash_attn4"
     if flash:
         return "flash_attn"
     if native:
@@ -174,7 +195,22 @@ def varlen_attention(
         head_dim=q.shape[-1],
         flash_available=FLASH_AVAILABLE,
         native_available=NATIVE_VARLEN_AVAILABLE,
+        flash4_available=FLASH_ATTN4_AVAILABLE,
     )
+    if (
+        backend == "flash_attn4" and k.dtype in flash_dtypes and v.dtype in flash_dtypes
+    ):  # pragma: no cover - requires CUDA and flash-attn-4
+        assert flash_attn4_varlen_func is not None
+        return flash_attn4_varlen_func(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            cu_seqlens_q=cu_seqlens_q.to(torch.int32),
+            cu_seqlens_k=cu_seqlens_k.to(torch.int32),
+            max_seqlen_q=int(max_seqlen_q),
+            max_seqlen_k=int(max_seqlen_k),
+            causal=False,
+        )
     if (
         backend == "flash_attn" and k.dtype in flash_dtypes and v.dtype in flash_dtypes
     ):  # pragma: no cover - requires CUDA

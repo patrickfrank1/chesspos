@@ -218,6 +218,40 @@ class TestBackendSelection:
             assert backend == "flash_attn"
         return
 
+    def test_flash_attn4_wins_when_opted_in(self):
+        # Given flash-attn-4 enabled alongside the other kernels
+        # When the backend is selected
+        backend = select_varlen_backend(
+            is_cuda=True,
+            dtype=torch.bfloat16,
+            head_dim=64,
+            flash_available=False,
+            native_available=True,
+            flash4_available=True,
+        )
+
+        # Then the opt-in kernel has priority
+        with then("flash-attn-4 is selected"):
+            assert backend == "flash_attn4"
+        return
+
+    def test_flash_attn4_is_ignored_when_unavailable(self):
+        # Given flash-attn-4 not installed but flash-attn available
+        # When the backend is selected
+        backend = select_varlen_backend(
+            is_cuda=True,
+            dtype=torch.bfloat16,
+            head_dim=64,
+            flash_available=True,
+            native_available=True,
+            flash4_available=False,
+        )
+
+        # Then the stable flash-attn kernel is used
+        with then("flash-attn keeps priority over the native kernel"):
+            assert backend == "flash_attn"
+        return
+
     def test_uses_native_varlen_when_flash_attn_is_missing(self):
         # Given CUDA bf16 tensors without the flash-attn package
         # When the backend is selected
