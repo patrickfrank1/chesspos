@@ -14,9 +14,17 @@ from src.dataset.token_stream import (
     SEGMENT_LEN,
     TURN_WHITE,
 )
+from src.modeling.autoencoder.model import restoration_targets
 from src.modeling.masking import IGNORE_INDEX
 from src.training.aux_heads import auxiliary_head_losses, segment_global_targets
 from src.training.contrastive import build_contrastive_masks, supcon_loss
+from src.training.motif_loss import (
+    MotifLossConfig,
+    fully_visible_positions,
+    metadata_loss,
+    motif_loss,
+    short_window_mask,
+)
 
 _WEIGHT_NAMES = (
     "mlm_weight",
@@ -70,6 +78,7 @@ class AuxiliaryLossConfig:
     turn_weight: float = 0.0
     castle_weight: float = 0.0
     ep_weight: float = 0.0
+    motif: MotifLossConfig | None = None
 
     def __post_init__(self):
         for name in _WEIGHT_NAMES:
@@ -94,6 +103,8 @@ class AuxiliaryLossConfig:
         return
 
     def auxiliary_enabled(self) -> bool:
+        if self.motif is not None:
+            return True
         return any(
             weight > 0
             for weight in (
@@ -536,6 +547,120 @@ def unwrap_model(model):
         model = inner
 
 
+def _motif_training_loss(
+    encoder,
+    output: dict,
+    batch: dict[str, torch.Tensor],
+    config: AuxiliaryLossConfig,
+    step: int,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Motif + metadata objective with a clean short-window view.
+
+    Long windows keep the masked-pass readout on fully visible positions. Short
+    windows contribute a second, clean encoder pass so every position in that
+    window is identifiable while reconstruction remains masked.
+    """
+    motif_config = config.motif
+    if motif_config is None:
+        raise ValueError("motif configuration is required")
+    if encoder.motif is None:
+        raise ValueError("model was built without a motif head")
+    alpha = motif_config.alpha_at(step)
+    if alpha == 0.0:
+        recon_loss = config.mlm_weight * output["loss"]
+        return recon_loss, {
+            "mlm": recon_loss.detach(),
+            "alpha": recon_loss.new_tensor(0.0),
+        }
+    if "motif_targets" not in batch or "motif_mask" not in batch:
+        raise ValueError(
+            "the motif objective requires feature targets; enable feature reading "
+            "for the optimized dataset"
+        )
+
+    tokens = batch["tokens"]
+    targets = batch["targets"]
+    segment_ids = batch["segment_ids"]
+    padding_mask = batch["padding_mask"]
+    motif_targets = batch["motif_targets"]
+    motif_mask = batch["motif_mask"]
+    layout = encoder.motif.layout
+    masked_latent = output["latent"]
+
+    short = short_window_mask(segment_ids, motif_config.min_segments)
+    visible = fully_visible_positions(
+        tokens,
+        targets,
+        segment_ids,
+        padding_mask,
+        SEGMENT_LEN,
+    )
+    long_visible = visible & ~short.unsqueeze(1)
+    masked_predictions = encoder.predict_motifs(masked_latent, segment_ids)
+    result = motif_loss(
+        masked_predictions,
+        motif_targets,
+        motif_mask,
+        layout,
+        visible=long_visible,
+        config=motif_config,
+    )
+
+    if motif_config.short_clean and encoder.training and bool(short.any()):
+        gold = restoration_targets(tokens[short], targets[short])
+        clean_latent = encoder.encode_latent(
+            gold,
+            segment_ids[short],
+            padding_mask[short],
+        )
+        clean_predictions = encoder.predict_motifs(
+            clean_latent,
+            segment_ids[short],
+        )
+        clean_result = motif_loss(
+            clean_predictions,
+            motif_targets[short],
+            motif_mask[short],
+            layout,
+            config=motif_config,
+        )
+        result = result.combine(clean_result)
+
+    metadata_output = encoder.predict_metadata(masked_latent)
+    metadata_targets = batch.get("metadata_targets")
+    if not isinstance(metadata_targets, dict):
+        metadata_targets = {}
+    meta = metadata_loss(
+        metadata_output["result"],
+        metadata_output["elo"],
+        metadata_output["plies"],
+        metadata_targets,
+        batch.get("start_index"),
+        motif_config,
+    )
+
+    aux = (
+        motif_config.motif_weight * result.loss
+        + motif_config.metadata_weight * meta.loss
+    )
+    recon_loss = config.mlm_weight * output["loss"]
+    total = (1.0 - alpha) * recon_loss / motif_config.recon_scale
+    total = total + alpha * aux / motif_config.aux_scale
+
+    components: dict[str, torch.Tensor] = {
+        "mlm": recon_loss.detach(),
+        "motif": result.loss.detach(),
+        "meta": meta.loss.detach(),
+        "aux": aux.detach(),
+        "alpha": recon_loss.new_tensor(alpha),
+    }
+    for key, value in result.components.items():
+        components[f"motif_{key}"] = value.detach()
+    for key, value in meta.components.items():
+        components[f"meta_{key}"] = value.detach()
+    return total, components
+
+
 def compute_training_loss(
     model,
     batch: dict[str, torch.Tensor],
@@ -558,6 +683,8 @@ def compute_training_loss(
         weights=batch["weights"],
     )
     mlm_loss = output["loss"]
+    if config.motif is not None:
+        return _motif_training_loss(unwrap_model(model), output, batch, config, step)
     if not config.auxiliary_enabled():
         return mlm_loss, {"mlm": mlm_loss.detach()}
 

@@ -11,6 +11,12 @@ from src.modeling.autoencoder.bottleneck import AttentionBottleneck
 from src.modeling.autoencoder.config import AttentionAutoencoderConfig
 from src.modeling.autoencoder.decoder import LatentDecoder
 from src.modeling.autoencoder.encoder import SequenceEncoder
+from src.modeling.autoencoder.motif_readout import (
+    MetadataHeads,
+    MotifPredictions,
+    MotifReadout,
+    predict_motifs,
+)
 from src.modeling.masking import IGNORE_INDEX
 from src.modeling.varlen import flatten_valid
 
@@ -44,6 +50,28 @@ class AttentionAutoencoderModel(nn.Module):
         )
         self.decoder = LatentDecoder(config)
         self.head = nn.Linear(config.d_model, config.vocab_size)
+        self.motif = (
+            MotifReadout(
+                config.latent_dim,
+                config.motif_hidden,
+                config.n_segments,
+                dropout=config.dropout,
+            )
+            if config.motif_head
+            else None
+        )
+        self.metadata_heads = (
+            MetadataHeads(config.latent_dim) if config.motif_head else None
+        )
+        if (
+            self.motif is not None
+            and config.motif_schema_hash is not None
+            and config.motif_schema_hash != self.motif.schema.hash
+        ):
+            raise ValueError(
+                "motif_schema_hash does not match the built motif schema: "
+                f"{config.motif_schema_hash} != {self.motif.schema.hash}"
+            )
         return
 
     @property
@@ -61,6 +89,22 @@ class AttentionAutoencoderModel(nn.Module):
             padding_mask = tokens.ne(PAD)
         hidden = self.encoder(tokens, segment_ids, padding_mask)
         return self.bottleneck(hidden, padding_mask)
+
+    def predict_motifs(
+        self,
+        latent: torch.Tensor,
+        segment_ids: torch.Tensor,
+    ) -> MotifPredictions:
+        """Run the P1 motif readout over every position in the window."""
+        if self.motif is None:
+            raise ValueError("model was built without a motif head")
+        return predict_motifs(self.motif, latent, segment_ids)
+
+    def predict_metadata(self, latent: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Predict game-level result/Elo/plies from the window latent."""
+        if self.metadata_heads is None:
+            raise ValueError("model was built without metadata heads")
+        return self.metadata_heads(latent)
 
     def decode(
         self,
