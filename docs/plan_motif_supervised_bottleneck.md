@@ -1,7 +1,7 @@
 # Plan: motif-supervised bottleneck autoencoder
 
-- **Status:** Phase 5 implemented — P1 readout, motif/metadata losses, clean
-  short-window view and CLI wiring; Gate G1 is the next step
+- **Status:** Phase 5 implemented and Gate G1 passed (2026-12-06); the single
+  window bottleneck and P1 readout are kept (ADR-0002)
 - **Date:** 2026-12-05
 - **Branch:** `feature/motif-supervised-bottleneck`
 - **Scope:** Add deterministic per-position chess-motif prediction as a second
@@ -927,6 +927,23 @@ objective does not drift as the losses fall.
 mix the two schemes in the main comparison.
 
 ---
+
+## Architecture decision (2026-12-06)
+
+Gate G1 passes on all three criteria. P1 reaches **0.794 macro AUC** on the 104
+supervised binary channels (99.1 % above chance), reconstruction improves
+throughout (occupancy AUC 0.787, latent-swap delta 0.612) and the gradient
+ratio is in band (encoder 1.25, bottleneck 1.30 at α = 0.5).
+
+A per-position readout control (`--motif-input position`, pooled encoder hidden
+states) scores 0.792 — no advantage — so **the window bottleneck and P1 readout
+are kept** and the per-position-latent variant is shelved (see
+`docs/adr/0002-single-window-bottleneck.md`).
+
+An earlier P1 reading of 0.521 and the resulting "bottleneck is the limit"
+diagnosis were a probe-indexing bug: the probe selected the 489 head logits with
+schema channel ids instead of scalar-logit positions. Fixed in `b205fc9` with a
+regression test; motif AUCs logged before that commit are invalid.
 
 ## Implementation note (2026-12-06)
 
