@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -702,22 +705,87 @@ def _fetch_source(config: MotifEtlConfig, relative: str) -> Path:
     )
 
 
-def _default_upload(config: MotifEtlConfig):
-    from huggingface_hub import HfApi
+logger = logging.getLogger(__name__)
 
-    api = HfApi()
 
-    def upload(local: str | Path, path_in_repo: str) -> None:
-        api.upload_file(
-            path_or_fileobj=str(local),
-            path_in_repo=path_in_repo,
-            repo_id=config.optimized_repo,
-            repo_type="dataset",
-            commit_message=f"Add {path_in_repo}",
-        )
+def retry_after_seconds(error: BaseException) -> float | None:
+    """Seconds to wait before retrying a Hub rate-limit error.
+
+    Returns ``None`` when the error is not a 429. The Hub usually reports the
+    wait in the message rather than a ``Retry-After`` header, so both are
+    checked.
+    """
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    if status != 429:
+        return None
+    headers = getattr(response, "headers", None) or {}
+    for name in ("Retry-After", "retry-after"):
+        value = headers.get(name)
+        if value:
+            try:
+                return max(0.0, float(value))
+            except (TypeError, ValueError):
+                break
+    text = str(error)
+    match = re.search(r"retry in\s+(\d+)\s+minutes", text, re.IGNORECASE)
+    if match:
+        return float(match.group(1)) * 60.0
+    match = re.search(r"retry in\s+(\d+)\s+seconds", text, re.IGNORECASE)
+    if match:
+        return float(match.group(1))
+    return 60.0
+
+
+def commit_hub_files(
+    config: MotifEtlConfig,
+    items: Sequence[tuple[str | Path, str]],
+    *,
+    max_attempts: int = 5,
+    max_sleep_seconds: float = 1800.0,
+    sleep=time.sleep,
+) -> None:
+    """Commit one or more files to the optimized repo in a single commit.
+
+    Batching the token Parquet, token marker, feature Parquet and feature marker
+    into one commit keeps the driver well below the Hub's commit rate limit.
+    A 429 response is honoured by sleeping for the advertised window before
+    retrying, instead of immediately re-submitting the task.
+    """
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    if not items:
         return
-
-    return upload
+    operations = [
+        CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(local))
+        for local, repo_path in items
+    ]
+    api = HfApi()
+    for attempt in range(1, max_attempts + 1):
+        try:
+            api.create_commit(
+                repo_id=config.optimized_repo,
+                repo_type="dataset",
+                operations=operations,
+                commit_message=(
+                    f"Add {len(operations)} optimized token/feature files "
+                    f"({config.source_revision[:12]})"
+                ),
+            )
+            return
+        except Exception as error:  # noqa: BLE001 - inspect the HTTP status
+            delay = retry_after_seconds(error)
+            if delay is None or attempt == max_attempts:
+                raise
+            delay = min(delay, max_sleep_seconds)
+            logger.warning(
+                "Hub commit rate-limited; sleeping %.0fs (attempt %d/%d)",
+                delay,
+                attempt,
+                max_attempts,
+            )
+            sleep(delay)
+    return
 
 
 def _load_parts_manifest(path: str | Path) -> dict[str, Any]:
@@ -783,12 +851,17 @@ def process_source_shard(
     source_path: str | Path | None = None,
     trees: Sequence[str] = TREES,
     upload_file=None,
+    upload_files=None,
 ) -> dict[str, Any]:
     """Derive both optimized trees for one source shard.
 
     ``trees`` selects which trees to (re)build; the driver passes only the
     trees whose markers are missing. When ``config.upload`` is false the merged
     files and markers are written under ``config.output_dir`` instead.
+
+    ``upload_files`` receives ``[(local, repo_path), ...]`` and is expected to
+    commit the whole shard at once. ``upload_file`` is the legacy single-file
+    hook kept for tests; when supplied it is called once per file.
     """
     requested = tuple(dict.fromkeys(trees))
     unknown = set(requested) - set(TREES)
@@ -956,7 +1029,7 @@ def process_source_shard(
         for tree, local_marker in local_markers.items():
             _write_json_atomic(local_marker, markers[tree])
         if config.upload_mode == "per_shard":
-            upload = upload_file or _default_upload(config)
+            files: list[tuple[Path, str]] = []
             for tree in requested:
                 repo_path = (
                     token_path(config.source_revision, relative_path)
@@ -965,8 +1038,15 @@ def process_source_shard(
                         config.schema_hash, config.source_revision, relative_path
                     )
                 )
-                upload(outputs[tree], repo_path)
-                upload(local_markers[tree], marker_path(repo_path))
+                files.append((outputs[tree], repo_path))
+                files.append((local_markers[tree], marker_path(repo_path)))
+            if upload_files is not None:
+                upload_files(files)
+            elif upload_file is not None:
+                for local, path_in_repo in files:
+                    upload_file(local, path_in_repo)
+            else:
+                commit_hub_files(config, files)
     else:
         for tree, marker in markers.items():
             repo_path = (

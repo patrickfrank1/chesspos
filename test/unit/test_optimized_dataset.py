@@ -27,6 +27,7 @@ from src.dataset.optimized_dataset import (
     EncodedGame,
     MotifEtlConfig,
     build_tables,
+    commit_hub_files,
     complete_marker,
     encode_game,
     feature_path,
@@ -40,6 +41,7 @@ from src.dataset.optimized_dataset import (
     plan_shards,
     process_source_shard,
     result_to_id,
+    retry_after_seconds,
     sha256_file,
     staged_output_paths,
     staging_manifest_path,
@@ -624,6 +626,35 @@ class TestProcessSourceShard:
             ]
         return
 
+    def test_upload_batches_a_shard_into_one_commit(self, tmp_path):
+        with given("an uploading ETL config and a batch-recording uploader"):
+            source_root = tmp_path / "source"
+            make_source_corpus(source_root)
+            config = make_etl_config(tmp_path, upload=True)
+            relative = "test/source_a/batch_0000.parquet"
+            batches: list[list[str]] = []
+
+        with when("the shard is processed with the batched uploader"):
+            process_source_shard(
+                config,
+                relative,
+                source_path=source_root / relative,
+                upload_files=lambda files: batches.append([path for _, path in files]),
+            )
+
+        with then("all four files are handed to one commit"):
+            token = token_path(config.source_revision, relative)
+            feature = feature_path(config.schema_hash, config.source_revision, relative)
+            assert batches == [
+                [
+                    token,
+                    marker_path(token),
+                    feature,
+                    marker_path(feature),
+                ]
+            ]
+        return
+
     def test_upload_failure_leaves_no_marker(self, tmp_path):
         with given("an uploader that fails on the token parquet"):
             source_root = tmp_path / "source"
@@ -725,6 +756,89 @@ class TestProcessSourceShard:
             assert marker["source_revision"] == "rev123"
             assert "token_layout" in marker
             assert "schema_hash" not in marker
+        return
+
+
+class TestHubCommit:
+    class RateLimitError(Exception):
+        def __init__(self, message: str) -> None:
+            super().__init__(message)
+            from types import SimpleNamespace
+
+            self.response = SimpleNamespace(status_code=429, headers={})
+            return
+
+    def test_retry_after_seconds_parses_the_hub_message(self):
+        with given("a Hub 429 message with a minute estimate"):
+            error = self.RateLimitError(
+                "You have exceeded the rate limit ... retry in 29 minutes."
+            )
+
+        with when("the retry delay is parsed"):
+            delay = retry_after_seconds(error)
+
+        with then("the advertised wait is returned"):
+            assert delay == 29 * 60
+        return
+
+    def test_non_rate_limit_errors_are_not_retried(self):
+        with given("a non-429 HTTP error"):
+            from types import SimpleNamespace
+
+            class ServerError(Exception):
+                response = SimpleNamespace(status_code=500, headers={})
+
+        with when("the retry delay is parsed"):
+            delay = retry_after_seconds(ServerError())
+
+        with then("no delay is returned"):
+            assert delay is None
+        return
+
+    def test_commit_batches_all_files_and_retries_after_429(
+        self, tmp_path, monkeypatch
+    ):
+        with given("two local files and an API that rate-limits once"):
+            config = make_etl_config(tmp_path, upload=True)
+            first = tmp_path / "a.parquet"
+            first.write_bytes(b"parquet")
+            second = tmp_path / "a.complete.json"
+            second.write_bytes(b"{}")
+            calls: list[dict] = []
+            sleeps: list[float] = []
+            errors = [
+                self.RateLimitError(
+                    "You have exceeded the rate limit ... retry in 2 minutes."
+                )
+            ]
+
+            class FakeApi:
+                def create_commit(self, **kwargs):
+                    calls.append(kwargs)
+                    if errors:
+                        raise errors.pop(0)
+                    return None
+
+            monkeypatch.setattr("huggingface_hub.HfApi", lambda: FakeApi())
+
+        with when("the files are committed"):
+            commit_hub_files(
+                config,
+                [
+                    (first, "tokens/rev/a.parquet"),
+                    (second, "tokens/rev/a.complete.json"),
+                ],
+                sleep=sleeps.append,
+            )
+
+        with then("one retry sleeps, then both files go in one commit"):
+            assert len(calls) == 2
+            assert sleeps == [120.0]
+            assert len(calls[0]["operations"]) == 2
+            assert {op.path_in_repo for op in calls[0]["operations"]} == {
+                "tokens/rev/a.parquet",
+                "tokens/rev/a.complete.json",
+            }
         return
 
 

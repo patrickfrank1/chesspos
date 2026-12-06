@@ -15,13 +15,17 @@ shard_prefixes:
   - "test/lichess_db_standard_rated_2023-"
 
 games_per_batch: 1000
-concurrency: 15
-task_memory_bytes: 500000000
+concurrency: 8
+task_memory_bytes: 1500000000
 max_retries: 2
 zstd_level: 9
 token_layout: "uint8_packed_v1"
 
 upload: true
+# One commit per shard (token+feature Parquet and markers) keeps the run well
+# below the Hub's 128-commit/hour limit. "per_run" would defer everything to a
+# single commit at the end and is only for rare one-offs.
+upload_mode: "per_shard"
 use_ray: true
 
 cache_dir: "/home/patrick/coding/chesspos/data/motif-etl/cache"

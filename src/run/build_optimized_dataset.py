@@ -23,6 +23,7 @@ from src.dataset.optimized_dataset import (
     TREES,
     MotifEtlConfig,
     ShardPlan,
+    commit_hub_files,
     load_staging_manifest,
     plan_shards,
     process_source_shard,
@@ -159,22 +160,7 @@ def _default_commit(
     items: Sequence[tuple[Path, str]],
 ) -> None:
     """Upload every staged file in a single Hub commit."""
-    from huggingface_hub import CommitOperationAdd, HfApi
-
-    api = HfApi()
-    operations = [
-        CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(local))
-        for local, repo_path in items
-    ]
-    api.create_commit(
-        repo_id=config.optimized_repo,
-        repo_type="dataset",
-        operations=operations,
-        commit_message=(
-            f"Add {len(operations)} optimized token/feature files "
-            f"({config.source_revision[:12]})"
-        ),
-    )
+    commit_hub_files(config, items)
     return
 
 
