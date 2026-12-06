@@ -105,6 +105,9 @@ def list_optimized_shards(
     """
     prefix = f"tokens/{source_revision}/{split}"
     files = list_repo_files(repo_id, prefix, revision=repo_revision)
+    if motif_schema_hash is not None:
+        feature_prefix = f"features/{motif_schema_hash}/{source_revision}/{split}"
+        files.update(list_repo_files(repo_id, feature_prefix, revision=repo_revision))
     shards: list[OptimizedShard] = []
     for path in sorted(files):
         if not path.endswith(".parquet"):

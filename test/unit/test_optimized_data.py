@@ -48,6 +48,15 @@ def make_shard(relative: str, *, token_bytes=100, feature_bytes=400) -> Optimize
     )
 
 
+def prefix_listing(files: dict[str, int]):
+    """A fake repo listing that honours the requested path prefix."""
+
+    def fake(repo_id, prefix, revision=None):
+        return {path: size for path, size in files.items() if path.startswith(prefix)}
+
+    return fake
+
+
 class TestListOptimizedShards:
     def test_pairs_token_and_feature_files_with_markers(self, monkeypatch):
         with given("a repo listing with one complete token/feature pair"):
@@ -59,7 +68,7 @@ class TestListOptimizedShards:
                 marker_path(feature_path(SCHEMA, REV, relative)): 1,
             }
             monkeypatch.setattr(
-                optimized_data, "list_repo_files", lambda *args, **kwargs: files
+                optimized_data, "list_repo_files", prefix_listing(files)
             )
 
         with when("the shards are listed"):
@@ -83,7 +92,7 @@ class TestListOptimizedShards:
                 marker_path(token_path(REV, relative)): 1,
             }
             monkeypatch.setattr(
-                optimized_data, "list_repo_files", lambda *args, **kwargs: files
+                optimized_data, "list_repo_files", prefix_listing(files)
             )
 
         with when("feature-aware shards are listed"):
@@ -100,7 +109,7 @@ class TestListOptimizedShards:
             relative = "train/a/batch_0000.parquet"
             files = {token_path(REV, relative): 100}
             monkeypatch.setattr(
-                optimized_data, "list_repo_files", lambda *args, **kwargs: files
+                optimized_data, "list_repo_files", prefix_listing(files)
             )
 
         with when("shards are listed with the marker requirement"):
@@ -118,7 +127,7 @@ class TestListOptimizedShards:
                 marker_path(token_path(REV, relative)): 1,
             }
             monkeypatch.setattr(
-                optimized_data, "list_repo_files", lambda *args, **kwargs: files
+                optimized_data, "list_repo_files", prefix_listing(files)
             )
 
         with when("shards are listed without a schema hash"):
