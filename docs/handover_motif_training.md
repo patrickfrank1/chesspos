@@ -36,12 +36,16 @@ environmental when a Ray head runs on the same host), CPU one-step smoke,
 120-step data/worker sweeps on local shards, and a FlashAttention-4 A/B (§7,
 §8.7).
 
+Gate G1 is **done** — see `docs/experiments/gate_g1_2026-12-06.md`.
+Balance and reconstruction pass; the motif head reaches macro AUC 0.521 and
+plateaus, so α stays 0.5 and the U diagnostic is the next step.
+
 Not done yet:
 
-- The 5,000-step Gate G1 run itself. The launch recipe is in §6 and is ready
-  to launch; §12 lists what is required before and after it.
+- U diagnostic (encoder-hidden readout) and an optional support-mask variant,
+  before deciding whether the 20M screening uses the current objective.
 - The 20M batch/VRAM sweep on the target GPU (needed before any 20–25M run).
-- P2 ablation, U diagnostic, frozen linear probes.
+- P2 ablation and frozen linear probes.
 
 ---
 
@@ -446,18 +450,20 @@ pulls `nvidia-cutlass-dsl`, `quack-kernels`, `apache-tvm-ffi` and
 
 ## 11. Readiness assessment
 
-### 11.1 Ready now: the 2M Gate G1 run
+### 11.1 Gate G1 outcome (2026-12-06)
 
-Everything the gate needs is implemented, tested and exercised end to end on
-the current box:
+5,000 steps, 26 min 36 s, ~1.0M padded tok/s, checkpoints uploaded.
 
-- 2-GPU bf16 + compile + native varlen + the motif objective + both probes.
-- 120-step runs at batch 128 on local shards: ~1.0M padded tok/s, 5.3 GB VRAM,
-  3.9 CPU cores, 11.5 GB PSS. Eval headroom on GPU 0 is ample.
-- Calibration, evaluation, motif AUC, checkpointing and resume-scale restore.
-- Recipe: §6.2 (`--num-workers 4` is enough; 8 adds nothing).
+| Criterion | Result | Verdict |
+|---|---|---|
+| Reconstruction | val loss 0.873→0.705, occupancy AUC 0.705→0.787, swap delta 0.164→0.612 | pass |
+| Gradient balance | encoder median 1.25 (50/51 in band), bottleneck 1.30 (49/51) | pass |
+| Motif signal | macro AUC 0.507→0.521, plateau from step 2,000; held-out 0.498 | weak |
 
-The only open item for G1 is the gate verdict itself, which the run produces.
+Keep `α = 0.5`. The motif plateau is not gradient starvation (3,000 extra
+steps at full α moved the macro by 0.002). Next: U diagnostic to separate
+bottleneck loss from readout/label problems. Details and per-family numbers:
+`docs/experiments/gate_g1_2026-12-06.md`.
 
 ### 11.2 Not ready yet: 20–25M runs
 
@@ -465,7 +471,7 @@ The only open item for G1 is the gate verdict itself, which the run produces.
 |---|---|---|
 | Target GPU known (VRAM, sm, torch) | **missing** | inspect the new box; the numbers here are for 12 GB RTX 5070s |
 | 20M batch/VRAM sweep | not run | 20 steps at 2–3 batch sizes; leave ≥2 GB free on GPU 0 for eval |
-| α from G1 | pending | run G1 first; adjust α if the gradient ratio leaves `[1/3, 3]` |
+| α from G1 | done | keep 0.5; the ratio is inside `[1/3, 3]` |
 | Data volume for the target run | **decision needed** | see below |
 | Eval/probe memory at 20M | not measured | part of the batch sweep |
 | Checkpoint upload to the HF bucket | not exercised | the first G1 save verifies it |
@@ -486,9 +492,10 @@ shorten the main run and accept fewer optimizer steps per game.
 
 ### 11.3 Recommended sequence
 
-1. G1 on the target box (or the current one): 5,000 steps, ~1–2 h.
-2. Read the gate (§6.2): gradient ratio per group, motif AUC vs chance,
-   reconstruction trend; adjust α if needed.
+1. ~~G1: 5,000 steps~~ — done, α stays 0.5.
+2. U diagnostic on the pilot checkpoint (encoder-hidden readout) plus an
+   optional support-mask or per-kind reweighting experiment; decide whether the
+   current objective is worth scaling.
 3. 20-step 20M batch/VRAM sweep on the target GPU; pick batch and workers.
 4. 20–30k-step 20M screening (one seed) on the current 46-shard slice.
 5. Only then decide on the 100k main runs and the data expansion.
