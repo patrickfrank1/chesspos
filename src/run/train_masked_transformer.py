@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import asdict
@@ -40,6 +42,21 @@ from src.training.checkpoint_hub import (
     upload_checkpoint,
     upload_file,
     upload_log,
+)
+from src.training.distributed import (
+    LAUNCH_ENV,
+    average_scalars,
+    barrier,
+    context_from_env,
+    global_batch_size,
+    gradient_sync_context,
+    init_distributed,
+    launched_by_torchrun,
+    per_rank_batch_size,
+    resolve_device_count,
+    strip_devices_flag,
+    torchrun_argv,
+    wrap_ddp,
 )
 from src.training.hf_data import download_split
 from src.training.optimized_data import (
@@ -392,6 +409,18 @@ def parse_args() -> argparse.Namespace:
         help="Fail at startup unless the flash-attn varlen kernel is usable",
     )
     parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument(
+        "--devices",
+        default="1",
+        help="GPUs to train on: an integer, or 'auto' for every visible GPU. "
+        "Values above 1 re-launch the process under torchrun; --batch-size is "
+        "then the global batch, split evenly over the ranks",
+    )
+    parser.add_argument(
+        "--ddp-find-unused-params",
+        action="store_true",
+        help="Let DDP tolerate parameters that miss a backward pass (slower)",
+    )
     parser.add_argument("--log-every", type=int, default=20)
     parser.add_argument("--eval-every", type=int, default=1_000)
     parser.add_argument("--eval-batches", type=int, default=20)
@@ -772,6 +801,9 @@ def streaming_train_config(
     args: argparse.Namespace,
     data_dir: str,
     start_step: int,
+    batch_size: int | None = None,
+    rank: int = 0,
+    world_size: int = 1,
     optimized: OptimizedLayout | None = None,
 ) -> WindowDatasetConfig:
     """Build the streaming train dataset config, resuming the data stream.
@@ -812,9 +844,11 @@ def streaming_train_config(
         prefetch_shards=args.prefetch_shards,
         full_reconstruction_weights=full_reconstruction_weights(args),
         resume_step=0 if args.no_resume_data_skip else start_step,
-        batch_size=args.batch_size,
+        batch_size=args.batch_size if batch_size is None else batch_size,
         accum_steps=args.grad_accum_steps,
         num_workers=args.num_workers,
+        rank=rank,
+        world_size=world_size,
         remote_repo=args.data_repo if lazy and optimized is None else None,
         remote_split=optimized.split if optimized is not None else "train",
         remote_cache_dir=args.stream_shard_cache if lazy else "data/hf-shards",
@@ -892,14 +926,48 @@ def main() -> None:
     args.max_segments = resolve_max_segments(
         args.max_seq_len, args.max_segments, clamp=True
     )
-    log = make_logger(args.log_file)
+    context = context_from_env()
+    if not context.enabled:
+        requested = resolve_device_count(args.devices)
+        if requested > 1 and not launched_by_torchrun():
+            if not torch.cuda.is_available():
+                raise SystemExit("--devices > 1 requires CUDA")
+            if requested > torch.cuda.device_count():
+                raise SystemExit(
+                    f"--devices {requested} requested but only "
+                    f"{torch.cuda.device_count()} GPU(s) are visible"
+                )
+            env = {**os.environ, LAUNCH_ENV: "1"}
+            argv = torchrun_argv(
+                requested, passthrough=strip_devices_flag(sys.argv[1:])
+            )
+            os.execvpe(sys.executable, argv, env)
+    context = init_distributed()
+    if context.enabled:
+        if not torch.cuda.is_available():
+            raise SystemExit("multi-process training requires CUDA")
+        torch.cuda.set_device(context.local_rank)
+
+    device = (
+        torch.device("cuda", context.local_rank)
+        if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+    rank_batch = per_rank_batch_size(args.batch_size, context.world_size)
+    log = make_logger(args.log_file) if context.is_primary else (lambda message: None)
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.set_float32_matmul_precision("high")
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     bf16 = args.bf16 and device.type == "cuda"
     if limit_gpu_memory(args.memory_fraction, device):
-        log(f"capping process memory at {args.memory_fraction:.0%} of {device}")
+        if context.is_primary:
+            log(f"capping process memory at {args.memory_fraction:.0%} of {device}")
+    if context.enabled:
+        log(
+            f"distributed rank={context.rank}/{context.world_size} "
+            f"device={device} global_batch={args.batch_size} "
+            f"per_rank_batch={rank_batch} accum={args.grad_accum_steps}"
+        )
 
     start_step = 0
     best_val_loss = float("inf")
@@ -976,13 +1044,22 @@ def main() -> None:
             aux_heads=aux_heads,
         )
 
-    model = build_model(model_config).to(device)
-    raw_model = model
+    model: nn.Module = build_model(model_config).to(device)
+    raw_model: nn.Module = model
     model = apply_compile(model, args.compile)
+    model = wrap_ddp(
+        model,
+        context,
+        device=device,
+        find_unused_parameters=args.ddp_find_unused_params,
+    )
+    # Keep dropout and auxiliary masking decorrelated across ranks now that the
+    # model parameters have been constructed identically.
+    torch.manual_seed(args.seed + context.rank)
     content_hidden_fn, encode_views_fn, encode_views_alone_fn = view_helpers(
         raw_model, args
     )
-    n_params = sum(p.numel() for p in model.parameters())
+    n_params = sum(p.numel() for p in raw_model.parameters())
     log(
         f"device={device} params={n_params / 1e6:.2f}M bf16={bf16} "
         f"compile={args.compile} flash={FLASH_AVAILABLE} "
@@ -1010,6 +1087,9 @@ def main() -> None:
                 args,
                 data_dir="",
                 start_step=start_step,
+                batch_size=rank_batch,
+                rank=context.rank,
+                world_size=context.world_size,
                 optimized=train_layout,
             )
         )
@@ -1064,7 +1144,12 @@ def main() -> None:
         if args.streaming:
             train_dataset = StreamingWindowDataset(
                 streaming_train_config(
-                    args, data_dir=str(train_dir), start_step=start_step
+                    args,
+                    data_dir=str(train_dir),
+                    start_step=start_step,
+                    batch_size=rank_batch,
+                    rank=context.rank,
+                    world_size=context.world_size,
                 )
             )
             if getattr(args, "stream_shards", False):
@@ -1096,6 +1181,8 @@ def main() -> None:
                     max_segments=args.max_segments,
                     masking=masking_config(args),
                     full_reconstruction_weights=full_reconstruction_weights(args),
+                    rank=context.rank,
+                    world_size=context.world_size,
                 )
             )
             weights = dataset_token_weights(
@@ -1194,7 +1281,7 @@ def main() -> None:
 
     tracking_uri = resolve_tracking_uri(args.mlflow_uri)
     tracker = MLflowTracker(
-        enabled=tracking_uri is not None,
+        enabled=tracking_uri is not None and context.is_primary,
         tracking_uri=tracking_uri,
         experiment=args.mlflow_experiment,
         run_name=args.run_name,
@@ -1219,7 +1306,7 @@ def main() -> None:
         )
 
     def upload(path: Path, remote_name: str, step: int, best_loss: float) -> None:
-        if not args.upload_bucket:
+        if not context.is_primary or not args.upload_bucket:
             return
         metadata = make_metadata(step, best_loss)
         upload_checkpoint(
@@ -1242,7 +1329,7 @@ def main() -> None:
     pin_memory = not args.no_pin_memory and device.type == "cuda"
     train_loader = DataLoader(
         train_dataset,
-        batch_size=args.batch_size,
+        batch_size=rank_batch,
         shuffle=not args.streaming,
         num_workers=args.num_workers,
         collate_fn=collate_windows,
@@ -1253,7 +1340,7 @@ def main() -> None:
     )
     val_loader = DataLoader(
         val_dataset,
-        batch_size=args.batch_size,
+        batch_size=rank_batch,
         shuffle=False,
         num_workers=args.num_workers,
         collate_fn=collate_windows,
@@ -1305,6 +1392,8 @@ def main() -> None:
     latest_metrics: dict = {}
 
     def save_last_checkpoint(step: int) -> None:
+        if not context.is_primary:
+            return
         path = checkpoint_dir / "last.pt"
         save_extra = {
             "optimizer_state": optimizer.state_dict(),
@@ -1331,7 +1420,9 @@ def main() -> None:
 
     start = time.time()
     loss_config = auxiliary_config(args)
-    target_generator = torch.Generator(device=device).manual_seed(args.seed)
+    target_generator = torch.Generator(device=device).manual_seed(
+        args.seed + context.rank
+    )
     log(
         "masking weights: "
         f"rect={args.p_rect:.2f} skip_gram={args.p_skip_gram:.2f} "
@@ -1376,8 +1467,12 @@ def main() -> None:
 
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
-        for batch in micro_batches:
-            with autocast():
+        for index, batch in enumerate(micro_batches):
+            sync = gradient_sync_context(
+                model,
+                accumulate=context.enabled and index < len(micro_batches) - 1,
+            )
+            with sync, autocast():
                 loss, components = compute_training_loss(
                     model,
                     batch,
@@ -1403,13 +1498,20 @@ def main() -> None:
 
         if step % args.log_every == 0:
             elapsed = time.time() - start
-            tokens_per_step = args.batch_size * accum_steps * args.max_seq_len
-            avg_loss = running_loss / running_count
+            tokens_per_step = (
+                global_batch_size(args.batch_size, accum_steps) * args.max_seq_len
+            )
             tokens_per_second = tokens_per_step * args.log_every / elapsed
-            component_means = {
-                f"{key}_loss": value / running_count
-                for key, value in running_components.items()
+            local_means = {
+                "loss": running_loss / running_count,
+                **{
+                    f"{key}_loss": value / running_count
+                    for key, value in running_components.items()
+                },
             }
+            means = average_scalars(local_means, context, device)
+            avg_loss = means.pop("loss")
+            component_means = means
             log(
                 f"step={step} loss={avg_loss:.4f} "
                 + " ".join(
@@ -1432,39 +1534,41 @@ def main() -> None:
             if nce_guard is not None and "nce_loss" in component_means:
                 nce_value = component_means["nce_loss"]
                 if nce_guard.update(nce_value):
-                    log(
-                        f"step={step} NCE collapse guard tripped: "
-                        f"nce_loss={nce_value:.4f} "
-                        f"threshold={args.nce_guard_threshold} "
-                        f"patience={args.nce_guard_patience}; stopping"
-                    )
-                    sentinel = checkpoint_dir / "NCE_COLLAPSE"
-                    sentinel.write_text(
-                        json.dumps(
-                            {
-                                "step": step,
-                                "nce_loss": nce_value,
-                                "threshold": args.nce_guard_threshold,
-                                "patience": args.nce_guard_patience,
-                            }
+                    if context.is_primary:
+                        log(
+                            f"step={step} NCE collapse guard tripped: "
+                            f"nce_loss={nce_value:.4f} "
+                            f"threshold={args.nce_guard_threshold} "
+                            f"patience={args.nce_guard_patience}; stopping"
                         )
-                        + "\n",
-                        encoding="utf-8",
-                    )
-                    emergency = checkpoint_dir / "nce_guard.pt"
-                    save_checkpoint(
-                        emergency,
-                        raw_model,
-                        model_config,
-                        step,
-                        {
-                            "optimizer_state": optimizer.state_dict(),
-                            "scheduler_state": scheduler.state_dict(),
-                            "best_val_loss": best_val_loss,
-                        },
-                    )
-                    log(f"saved NCE guard checkpoint to {emergency}")
-                    tracker.end()
+                        sentinel = checkpoint_dir / "NCE_COLLAPSE"
+                        sentinel.write_text(
+                            json.dumps(
+                                {
+                                    "step": step,
+                                    "nce_loss": nce_value,
+                                    "threshold": args.nce_guard_threshold,
+                                    "patience": args.nce_guard_patience,
+                                }
+                            )
+                            + "\n",
+                            encoding="utf-8",
+                        )
+                        emergency = checkpoint_dir / "nce_guard.pt"
+                        save_checkpoint(
+                            emergency,
+                            raw_model,
+                            model_config,
+                            step,
+                            {
+                                "optimizer_state": optimizer.state_dict(),
+                                "scheduler_state": scheduler.state_dict(),
+                                "best_val_loss": best_val_loss,
+                            },
+                        )
+                        log(f"saved NCE guard checkpoint to {emergency}")
+                        tracker.end()
+                    barrier(context)
                     return
             running_loss = 0.0
             running_count = 0
@@ -1479,7 +1583,9 @@ def main() -> None:
         )
         if actions.save_before_eval:
             save_last_checkpoint(step)
-        if actions.evaluate:
+        if actions.evaluate and not context.is_primary:
+            barrier(context)
+        if actions.evaluate and context.is_primary:
             val_loss, val_acc = evaluate(
                 model,
                 val_loader,
@@ -1562,7 +1668,7 @@ def main() -> None:
                     val_games,
                     device,
                     windows=args.eval_batches,
-                    batch_size=args.batch_size,
+                    batch_size=rank_batch,
                     max_seq_len=args.max_seq_len,
                     max_segments=args.max_segments,
                     pool_size=args.eval_pool_size,
@@ -1674,6 +1780,7 @@ def main() -> None:
                 )
                 log(f"saved best checkpoint to {path} (val_loss={val_loss:.4f})")
                 upload(path, f"best_step{step}", step, best_val_loss)
+            barrier(context)
 
         if actions.save_after_eval:
             save_last_checkpoint(step)

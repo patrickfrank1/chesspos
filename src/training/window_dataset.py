@@ -78,9 +78,17 @@ class WindowDatasetConfig:
     source_revision: str | None = None
     motif_schema_hash: str | None = None
     read_features: bool = True
+    rank: int = 0
+    world_size: int = 1
 
     def __post_init__(self) -> None:
         self.max_segments = resolve_max_segments(self.max_seq_len, self.max_segments)
+        if self.world_size < 1:
+            raise ValueError("world_size must be at least 1")
+        if not 0 <= self.rank < self.world_size:
+            raise ValueError(
+                f"rank={self.rank} is outside world_size={self.world_size}"
+            )
         if self.optimized_dir and self.optimized_repo is not None:
             raise ValueError("optimized_dir and optimized_repo are mutually exclusive")
         if self.optimized_dir or self.optimized_repo is not None:
@@ -159,6 +167,28 @@ def game_segments(game: Any) -> Sequence[np.ndarray]:
     if isinstance(game, OptimizedGame):
         return game.segments
     return game
+
+
+def rank_worker_shard_indices(
+    all_indices: Sequence[int],
+    rank: int,
+    world_size: int,
+    worker_id: int,
+    num_workers: int,
+) -> list[int]:
+    """Partition shard indices across ranks first, then across workers.
+
+    Rank ``rank`` takes the strided slice ``all_indices[rank::world_size]``;
+    the DataLoader workers of that rank then take round-robin subsets of the
+    slice. The combined assignment is disjoint and complete, and depends only
+    on the rank/world size, so a resumed run reconstructs it exactly.
+    """
+    if world_size < 1 or not 0 <= rank < world_size:
+        raise ValueError(f"invalid rank={rank} for world_size={world_size}")
+    if num_workers < 1 or not 0 <= worker_id < num_workers:
+        raise ValueError(f"invalid worker_id={worker_id} for {num_workers} workers")
+    rank_indices = list(all_indices)[rank::world_size]
+    return rank_indices[worker_id::num_workers]
 
 
 def worker_skip_windows(
@@ -283,14 +313,16 @@ class WindowDataset(Dataset):
         self.codec = optimized_codec(config) if optimized_mode(config) else None
         self.games: Sequence[Any]
         if config.games is not None:
-            self.games = config.games
+            self.games = list(config.games)[config.rank :: config.world_size]
             return
         if optimized_mode(config):
             self.games = _load_optimized_games(config)
-            return
-        self.games = []
-        for path in sorted(Path(config.data_dir).rglob("*.parquet")):
-            self.games.extend(_load_game_segments(path))
+        else:
+            loaded: list[Any] = []
+            for path in sorted(Path(config.data_dir).rglob("*.parquet")):
+                loaded.extend(_load_game_segments(path))
+            self.games = loaded
+        self.games = list(self.games)[config.rank :: config.world_size]
         return
 
     def __len__(self) -> int:
@@ -1349,12 +1381,17 @@ class StreamingWindowDataset(IterableDataset):
                 delete_shard(path)
 
     def _worker_shard_indices(self) -> list[int]:
-        """Return this worker's round-robin subset of shard indices."""
+        """Return this rank's and worker's disjoint round-robin shard subset."""
         info = torch.utils.data.get_worker_info()
-        all_indices = list(range(len(self.shards)))
-        if info is None:
-            return all_indices
-        return all_indices[info.id :: info.num_workers]
+        worker_id = 0 if info is None else info.id
+        num_workers = 1 if info is None else info.num_workers
+        return rank_worker_shard_indices(
+            list(range(len(self.shards))),
+            rank=self.config.rank,
+            world_size=self.config.world_size,
+            worker_id=worker_id,
+            num_workers=num_workers,
+        )
 
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
