@@ -136,8 +136,11 @@ def motif_probe(
                 segment_ids = batch["segment_ids"].to(device)
                 padding_mask = batch["padding_mask"].to(device)
                 gold = restoration_targets(tokens, batch["targets"].to(device))
-                latent = encoder.encode_latent(gold, segment_ids, padding_mask)
-                predictions = encoder.predict_motifs(latent, segment_ids)
+                if getattr(encoder.config, "motif_input", "latent") == "position":
+                    features = encoder.encode_positions(gold, segment_ids, padding_mask)
+                else:
+                    features = encoder.encode_latent(gold, segment_ids, padding_mask)
+                predictions = encoder.predict_motifs(features, segment_ids)
                 channels = binary.to(device)
                 logits = predictions.logits.index_select(-1, channels)
                 slots = logits.shape[1]

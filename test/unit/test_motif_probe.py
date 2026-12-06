@@ -26,7 +26,9 @@ from src.training.motif_probe import (
 )
 
 
-def tiny_model(motif_head: bool = True) -> AttentionAutoencoderModel:
+def tiny_model(
+    motif_head: bool = True, motif_input: str = "latent"
+) -> AttentionAutoencoderModel:
     return AttentionAutoencoderModel(
         AttentionAutoencoderConfig(
             vocab_size=VOCAB_SIZE,
@@ -41,6 +43,7 @@ def tiny_model(motif_head: bool = True) -> AttentionAutoencoderModel:
             latent_dim=8,
             motif_head=motif_head,
             motif_hidden=16,
+            motif_input=motif_input,
         )
     )
 
@@ -317,4 +320,19 @@ class TestMotifProbe:
 
         with then("the error is raised before any prediction"):
             assert model.motif is None
+        return
+
+
+class TestPositionMotifProbe:
+    def test_probe_follows_the_position_readout(self):
+        with given("a position-mode model and a window with varying channels"):
+            model = tiny_model(motif_input="position")
+            batch = motif_batch()
+
+        with when("the motif probe runs"):
+            metrics = motif_probe(model, [batch], torch.device("cpu"), min_positives=1)
+
+        with then("it scores the per-position features"):
+            assert metrics["n_features"] == 1.0
+            assert 0.0 <= metrics["macro_auc"] <= 1.0
         return
