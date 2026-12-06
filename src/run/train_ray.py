@@ -151,6 +151,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Pool square tokens only for the strategic embedding (default: enabled)",
     )
+    parser.add_argument("--p-single", dest="p_single", type=float, default=None)
+    parser.add_argument("--p-few", dest="p_few", type=float, default=None)
     parser.add_argument("--p-random", dest="p_random", type=float, default=None)
     parser.add_argument("--p-board", dest="p_board", type=float, default=None)
     parser.add_argument("--p-span", dest="p_span", type=float, default=None)
@@ -159,6 +161,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip-gram-unmask-rate",
         dest="skip_gram_unmask_rate",
+        type=float,
+        default=None,
+    )
+    parser.add_argument(
+        "--skip-gram-min-visible",
+        dest="skip_gram_min_visible",
+        type=float,
+        default=None,
+    )
+    parser.add_argument(
+        "--skip-gram-max-visible",
+        dest="skip_gram_max_visible",
         type=float,
         default=None,
     )
