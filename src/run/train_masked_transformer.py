@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import cast
@@ -875,6 +875,23 @@ def masking_config(args: argparse.Namespace) -> MaskingConfig:
     )
 
 
+def restore_motif_scales(
+    checkpoint: Mapping[str, object], args: argparse.Namespace
+) -> bool:
+    """Reuse the motif scales stored in a checkpoint after a resume.
+
+    Recalibrating on resume would silently change the objective's balance
+    mid-run, so a resumed run keeps the scales measured before training.
+    """
+    scales = checkpoint.get("motif_scales")
+    if not isinstance(scales, dict):
+        return False
+    args.motif_recon_scale = float(scales["recon"])
+    args.motif_aux_scale = float(scales["aux"])
+    args.motif_calibrate_batches = 0
+    return True
+
+
 def auxiliary_config(args: argparse.Namespace) -> AuxiliaryLossConfig:
     """Build the weighted loss configuration from parsed args."""
     if getattr(args, "model_arch", None) == ARCH_ATTENTION_AUTOENCODER:
@@ -1217,6 +1234,12 @@ def main() -> None:
             f"resuming from {args.resume} step={start_step} "
             f"best_val_loss={best_val_loss:.4f}"
         )
+        if restore_motif_scales(checkpoint, args):
+            log(
+                "restored motif scales: "
+                f"recon={args.motif_recon_scale:.4f} "
+                f"aux={args.motif_aux_scale:.4f}"
+            )
     elif args.model_arch == "perceiver_io":
         model_config = PerceiverIOConfig(
             d_model=args.d_model,
@@ -1650,6 +1673,14 @@ def main() -> None:
             "best_val_loss": best_val_loss,
             "token_weight_preset": args.token_weight_preset,
             "token_weights": None if weights is None else weights.tolist(),
+            "motif_scales": (
+                None
+                if loss_config.motif is None
+                else {
+                    "recon": float(loss_config.motif.recon_scale),
+                    "aux": float(loss_config.motif.aux_scale),
+                }
+            ),
         }
         if latest_eval is not None:
             save_extra["full_eval"] = {

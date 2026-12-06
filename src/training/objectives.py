@@ -619,10 +619,11 @@ def _motif_loss_parts(
     )
     long_visible = visible & ~short.unsqueeze(1)
     masked_predictions = encoder.predict_motifs(masked_latent, segment_ids)
+    masked_slots = masked_predictions.logits.shape[1]
     result = motif_loss(
         masked_predictions,
-        motif_targets,
-        motif_mask,
+        motif_targets[:, :masked_slots],
+        motif_mask[:, :masked_slots],
         layout,
         visible=long_visible,
         config=motif_config,
@@ -639,10 +640,13 @@ def _motif_loss_parts(
             clean_latent,
             segment_ids[short],
         )
+        # The short subset can have fewer positions than the batch-wide target
+        # width, so align both to the readout's slot count.
+        clean_slots = clean_predictions.logits.shape[1]
         clean_result = motif_loss(
             clean_predictions,
-            motif_targets[short],
-            motif_mask[short],
+            motif_targets[short][:, :clean_slots],
+            motif_mask[short][:, :clean_slots],
             layout,
             config=motif_config,
         )

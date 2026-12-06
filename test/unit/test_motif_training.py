@@ -16,13 +16,13 @@ from src.dataset.token_stream import (
 )
 from src.modeling.autoencoder.config import AttentionAutoencoderConfig
 from src.modeling.autoencoder.model import AttentionAutoencoderModel
-from src.modeling.masking import MaskingConfig, mask_stream
+from src.modeling.masking import IGNORE_INDEX, MaskingConfig, mask_stream
 from src.run.train_masked_transformer import calibrate_motif_scales
 from src.training.motif_loss import MotifLossConfig
 from src.training.objectives import AuxiliaryLossConfig, compute_training_loss
 
 
-def tiny_model() -> AttentionAutoencoderModel:
+def tiny_model(max_seq_len: int = 512) -> AttentionAutoencoderModel:
     return AttentionAutoencoderModel(
         AttentionAutoencoderConfig(
             vocab_size=VOCAB_SIZE,
@@ -32,8 +32,8 @@ def tiny_model() -> AttentionAutoencoderModel:
             n_decoder_layers=1,
             d_ff=32,
             dropout=0.0,
-            max_seq_len=512,
-            max_segments=8,
+            max_seq_len=max_seq_len,
+            max_segments=max(8, max_seq_len // 64),
             latent_dim=8,
             motif_head=True,
             motif_hidden=16,
@@ -179,4 +179,101 @@ class TestMotifTrainingLoss:
             assert output["result"].shape == (2, 3)
             assert output["elo"].shape == (2, 2)
             assert output["plies"].shape == (2, 1)
+        return
+
+
+def _masked_row(positions: int, seed: int):
+    encoder = TokenStreamEncoder()
+    board = chess.Board()
+    segments = []
+    for _ in range(positions):
+        segments.append(encoder.encode(board))
+        board.push(list(board.legal_moves)[0])
+    packed = pack_stream(segments)
+    masking = MaskingConfig(
+        p_rect=1.0,
+        p_random=0.0,
+        p_board=0.0,
+        p_span=0.0,
+        p_skip_gram=0.0,
+        rect_min_rate=0.30,
+        rect_max_rate=0.30,
+    )
+    return mask_stream(packed, masking, np.random.default_rng(seed))
+
+
+def mixed_short_long_batch() -> dict[str, Any]:
+    short_masked, short_targets, short_weights = _masked_row(3, 0)
+    long_masked, long_targets, long_weights = _masked_row(10, 1)
+    width = long_masked.size
+    tokens = np.full((2, width), PAD, dtype=np.int64)
+    tokens[0, : short_masked.size] = short_masked
+    tokens[1] = long_masked
+    targets = np.full((2, width), IGNORE_INDEX, dtype=np.int64)
+    targets[0, : short_targets.size] = short_targets
+    targets[1] = long_targets
+    weights = np.zeros((2, width), dtype=np.float32)
+    weights[0, : short_weights.size] = short_weights
+    weights[1] = long_weights
+    plain = lambda value: torch.from_numpy(value)
+    return {
+        "tokens": plain(tokens),
+        "segment_ids": plain(np.cumsum(tokens == SEP, axis=1)),
+        "padding_mask": plain(tokens != PAD),
+        "targets": plain(targets),
+        "weights": plain(weights),
+        "motif_targets": torch.zeros(2, 10, 426),
+        "motif_mask": torch.ones(2, 10, dtype=torch.bool),
+        "metadata_targets": {
+            "result": torch.tensor([0, 1]),
+            "white_elo": torch.tensor([1600, 1500]),
+            "black_elo": torch.tensor([1500, 1600]),
+            "n_positions": torch.tensor([3, 10]),
+        },
+        "start_index": torch.tensor([0, 0]),
+    }
+
+
+class TestMixedWindowLengths:
+    def test_a_short_window_inside_a_long_batch_keeps_the_clean_view(self):
+        with given("a batch with one 3-position and one 10-position window"):
+            model = tiny_model(max_seq_len=1024)
+            batch = mixed_short_long_batch()
+            config = AuxiliaryLossConfig(
+                motif=MotifLossConfig(alpha=0.5, alpha_warmup=0)
+            )
+
+        with when("the training loss is computed"):
+            loss, components = compute_training_loss(model, batch, config, step=0)
+
+        with then("the short clean view aligns with the batch-wide target width"):
+            assert torch.isfinite(loss)
+            assert components["motif"].item() > 0.0
+
+        with when("the total loss is differentiated"):
+            loss.backward()
+
+        with then("the motif readout receives gradients"):
+            assert model.motif is not None
+            assert model.motif.head.weight.grad is not None
+        return
+
+
+class TestTargetWidth:
+    def test_targets_wider_than_the_readout_are_trimmed(self):
+        with given("a 3-position window with 12-column motif targets"):
+            model = tiny_model()
+            batch = short_masked_batch()
+            batch["motif_targets"] = torch.zeros(1, 12, 426)
+            batch["motif_mask"] = torch.ones(1, 12, dtype=torch.bool)
+            config = AuxiliaryLossConfig(
+                motif=MotifLossConfig(alpha=0.5, alpha_warmup=0)
+            )
+
+        with when("the training loss is computed"):
+            loss, components = compute_training_loss(model, batch, config, step=0)
+
+        with then("the padded target columns are ignored"):
+            assert torch.isfinite(loss)
+            assert components["motif"].item() > 0.0
         return

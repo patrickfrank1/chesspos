@@ -1,3 +1,5 @@
+import argparse
+
 import numpy as np
 import pytest
 
@@ -17,6 +19,7 @@ from src.run.train_masked_transformer import (
     full_reconstruction_weights,
     masking_config,
     parse_args,
+    restore_motif_scales,
     resolve_optimized_data,
     streaming_train_config,
     view_helpers,
@@ -1166,4 +1169,44 @@ class TestGateProbeArgs:
 
         with then("the probe is disabled"):
             assert args.motif_probe_batches == 0
+        return
+
+
+class TestResumeMotifScales:
+    def test_saved_scales_skip_recalibration_on_resume(self):
+        with given("a checkpoint carrying calibrated motif scales"):
+            checkpoint = {"motif_scales": {"recon": 4.25, "aux": 2.5}}
+            args = argparse.Namespace(
+                motif_recon_scale=1.0,
+                motif_aux_scale=1.0,
+                motif_calibrate_batches=4,
+            )
+
+        with when("the resume scales are restored"):
+            restored = restore_motif_scales(checkpoint, args)
+
+        with then("the calibrated values replace the CLI defaults"):
+            assert restored is True
+            assert args.motif_recon_scale == pytest.approx(4.25)
+            assert args.motif_aux_scale == pytest.approx(2.5)
+
+        with then("recalibration is disabled for the resumed run"):
+            assert args.motif_calibrate_batches == 0
+        return
+
+    def test_a_checkpoint_without_scales_keeps_calibration(self):
+        with given("a pre-motif checkpoint and a calibration request"):
+            args = argparse.Namespace(
+                motif_recon_scale=1.0,
+                motif_aux_scale=1.0,
+                motif_calibrate_batches=4,
+            )
+
+        with when("the resume scales are restored"):
+            restored = restore_motif_scales({}, args)
+
+        with then("the arguments are untouched"):
+            assert restored is False
+            assert args.motif_calibrate_batches == 4
+            assert args.motif_recon_scale == 1.0
         return
