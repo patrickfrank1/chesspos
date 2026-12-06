@@ -158,8 +158,8 @@
 
   <text class="line" x="878" y="612">489 logits → 426 channels · held-out 10 excluded from loss</text>
 
-  <rect class="box diag" x="1450" y="480" width="250" height="80"/>
-  <text class="box-title" x="1468" y="506">Visibility gate</text>
+  <rect class="box loss" x="1450" y="480" width="250" height="80"/>
+  <text class="box-title" x="1468" y="506">Visibility gate <tspan class="tag">implemented</tspan></text>
   <text class="line" x="1468" y="528">long windows only</text>
   <text class="line" x="1468" y="548">all 67 tokens unmasked</text>
 
