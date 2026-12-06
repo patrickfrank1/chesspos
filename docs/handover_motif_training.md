@@ -271,9 +271,15 @@ Gate acceptance (§5.2 of `docs/plan_motif_supervised_bottleneck.md`):
 
 | Config | Padded tok/s | VRAM / GPU | Notes |
 |---|---|---|---|
-| 2M, batch 96, 8 workers/rank | ~900k | 3.4 GB | GPU util oscillating 30–90 %, data/network-bound |
-| 2M, batch 256, 12 workers/rank | ~400k | 9.8 GB | worse; allocator grew to 9.8 GB, too close to eval headroom |
-| 2M, batch 128, 8 workers/rank | see sweep | — | sweep in progress at handover |
+| 2M, batch 96, 8 workers/rank, **remote streaming** | ~900k | 3.4 GB | network-stalled; downloads competed with the ETL |
+| 2M, batch 128, **4 workers/rank**, local shards | 1.02–1.04M | 5.3 GB | 8 workers total; CPU 391 % ≈ 3.9 cores; PSS 11.5 GB |
+| 2M, batch 128, **8 workers/rank**, local shards | 1.02–1.05M | 5.3 GB | no gain over 4 workers/rank |
+| 2M, batch 256, 12 workers/rank, remote | ~400k | 9.8 GB | worse; allocator grew to 9.8 GB, too close to eval headroom |
+
+Local shards change the picture: at batch 128 the loader saturates the GPU with
+only 4 workers/rank (~1.0M padded tok/s ≈ 500 windows/s with 8 workers,
+≈60–100 windows/s per worker). The remote-streaming rows were network-bound,
+not CPU-bound.
 
 Memory shape (PSS): each rank ≈ 2.0 GB, each DataLoader worker ≈ 0.5 GB.
 Total run RAM ≈ `2 × (2 + 0.5·W) GB` (≈12 GB at 8 workers/rank).
@@ -305,13 +311,13 @@ token, so required windows/s drops ~10×:
 
 | Model | est. tok/s (2 GPUs) | windows/s demand | loader supply @16 workers |
 |---|---|---|---|
-| 2M | ~0.9M | ~700 | 440–900 |
-| 6–7M | 250–350k | 200–275 | 440–900 |
-| 19–21M | 105–175k | 80–140 | 440–900 |
+| 2M | 1.0M (measured, 8 local workers) | ~800 | ~800 (measured) |
+| 6–7M | 250–350k | 200–275 | ~800 |
+| 19–21M | 105–175k | 80–140 | ~800 |
 
 So at 20M the loader is 5–10× oversupplied: keep **4–8 workers/rank** for
-latency hiding, not throughput. CPU need stays ~1 core per busy worker + ~1 per
-rank (10–20 cores); RAM stays ~12–16 GB.
+latency hiding, not throughput. Measured CPU at 2M: ~3.9 cores total (two ranks
+at ~1.1 cores each plus eight workers at ~20 % each). RAM ~11.5 GB PSS.
 
 ### 8.3 Evaluation cost scales with the model
 
@@ -351,7 +357,36 @@ time. The plan's main runs are 100k steps.
 - The gradient probe runs on rank 0 only and uses the raw model, so it does not
   interact with the DDP reducer.
 
-### 8.7 If the new box is not sm_120
+### 8.7 Attention kernel options (FA4 experiment, 2026-12-06)
+
+`src/modeling/varlen.py` selects, in order: FlashAttention-4 (opt-in with
+`CHESSPOS_FLASH_ATTN4=1`), flash-attn 2.x (when importable), torch's native
+varlen kernel, then the SDPA loop. On this box flash-attn 2.x is absent, so
+native is used.
+
+FlashAttention-4 4.0.0b42 (CuTe DSL) was installed and A/B'd at the real
+attention shapes (bf16, 1,273 tokens per window):
+
+| shape | native fwd | FA4 fwd | native fwd+bwd | FA4 fwd+bwd |
+|---|---|---|---|---|
+| 2M, 128×1273, h6 d32 | 2.57 ms | 2.55 ms | 10.80 ms | **10.47 ms** |
+| 20M, 48×1273, h8 d64 | 2.45 ms | 2.43 ms | 9.68 ms | **11.59 ms** |
+| 20M, 96×1273, h8 d64 | 4.88 ms | 4.86 ms | 19.36 ms | **23.25 ms** |
+
+Forward is identical; the FA4 backward is 3 % faster at `head_dim 32` but 20 %
+slower at `head_dim 64` on sm_120. Attention is only ~3.4 % of training FLOPs
+at 2M and ~0.7 % at 20M (`6N` model FLOPs vs `2.5·4·S·d` attention FLOPs), so
+even a free attention kernel would change step time by a few percent at most.
+
+**Conclusion: keep torch native varlen; FA4 does not meaningfully increase
+throughput here.** The opt-in path stays for a future GPU class (SM100/B200)
+or much longer sequences. If retried: FA4 offsets must be keyword arguments
+(`qv` is the 4th positional parameter), it returns `(out, lse)`, it has no
+dropout, and the first call JIT-compiles kernels (~6 s per shape). The package
+pulls `nvidia-cutlass-dsl`, `quack-kernels`, `apache-tvm-ffi` and
+`torch-c-dlpack-ext` into the venv.
+
+### 8.8 If the new box is not sm_120
 
 - sm_89/sm_80 with torch 2.8+ can also use native varlen; check
   `attention=native` in the startup banner.
