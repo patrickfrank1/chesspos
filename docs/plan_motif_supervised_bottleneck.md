@@ -930,6 +930,9 @@ mix the two schemes in the main comparison.
 
 ## Implementation note (2026-12-06)
 
+Architecture diagram: `docs/assets/motif_supervised_architecture_implemented.svg`
+(PNG preview alongside it).
+
 The Phase 5 objective is wired end to end:
 
 - **P1 readout:** `src/modeling/autoencoder/motif_readout.py` implements
