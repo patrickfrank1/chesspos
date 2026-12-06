@@ -734,6 +734,13 @@ def parse_args() -> argparse.Namespace:
         help="Frozen auxiliary-loss normaliser for the 50/50 split",
     )
     parser.add_argument(
+        "--motif-input",
+        choices=("latent", "position"),
+        default="latent",
+        help="Motif readout features: the window latent or pooled per-position "
+        "encoder hidden states (default: latent)",
+    )
+    parser.add_argument(
         "--no-motif-short-clean",
         action="store_false",
         dest="motif_short_clean",
@@ -1278,6 +1285,7 @@ def main() -> None:
             loss_chunks=args.loss_chunks,
             motif_head=args.motif,
             motif_hidden=args.motif_hidden,
+            motif_input=args.motif_input,
             motif_schema_hash=args.motif_schema_hash,
         )
     else:

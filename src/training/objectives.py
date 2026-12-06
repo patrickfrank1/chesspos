@@ -618,7 +618,11 @@ def _motif_loss_parts(
         SEGMENT_LEN,
     )
     long_visible = visible & ~short.unsqueeze(1)
-    masked_predictions = encoder.predict_motifs(masked_latent, segment_ids)
+    position_mode = getattr(encoder.config, "motif_input", "latent") == "position"
+    masked_features = output.get("position_hidden") if position_mode else masked_latent
+    if masked_features is None:
+        raise ValueError("position motif mode requires pooled encoder features")
+    masked_predictions = encoder.predict_motifs(masked_features, segment_ids)
     masked_slots = masked_predictions.logits.shape[1]
     result = motif_loss(
         masked_predictions,
@@ -631,13 +635,20 @@ def _motif_loss_parts(
 
     if motif_config.short_clean and encoder.training and bool(short.any()):
         gold = restoration_targets(tokens[short], targets[short])
-        clean_latent = encoder.encode_latent(
-            gold,
-            segment_ids[short],
-            padding_mask[short],
-        )
+        if position_mode:
+            clean_features = encoder.encode_positions(
+                gold,
+                segment_ids[short],
+                padding_mask[short],
+            )
+        else:
+            clean_features = encoder.encode_latent(
+                gold,
+                segment_ids[short],
+                padding_mask[short],
+            )
         clean_predictions = encoder.predict_motifs(
-            clean_latent,
+            clean_features,
             segment_ids[short],
         )
         # The short subset can have fewer positions than the batch-wide target

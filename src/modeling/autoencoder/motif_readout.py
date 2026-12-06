@@ -126,6 +126,40 @@ class MotifReadout(nn.Module):
     def schema(self) -> MotifSchema:
         return self.layout.schema
 
+    def forward_positions(
+        self,
+        positions: torch.Tensor,
+        slot_index: torch.Tensor,
+        valid: torch.Tensor | None = None,
+    ) -> MotifPredictions:
+        """Predict motifs from one feature vector per position.
+
+        ``positions`` is ``[batch, slots, d]``; the shared trunk runs on every
+        slot and the FiLM modulation is still indexed by position slot.
+        """
+        if positions.ndim != 3:
+            raise ValueError("positions must be [batch, slots, d]")
+        if int(slot_index.max().item()) >= self.n_slots:
+            raise ValueError(
+                f"slot {int(slot_index.max().item())} exceeds n_slots={self.n_slots}"
+            )
+        hidden = self.trunk(positions)
+        film = self.film(slot_index)
+        gamma, beta = film.chunk(2, dim=-1)
+        modulated = hidden * (1.0 + gamma.unsqueeze(0)) + beta.unsqueeze(0)
+        logits = self.head(modulated)
+        if valid is None:
+            valid = torch.ones(
+                (positions.shape[0], positions.shape[1]),
+                dtype=torch.bool,
+                device=positions.device,
+            )
+        return MotifPredictions(
+            logits=logits,
+            valid=valid.bool(),
+            n_positions=valid.sum(dim=1),
+        )
+
     def forward(
         self,
         latent: torch.Tensor,
@@ -182,10 +216,14 @@ class MetadataHeads(nn.Module):
 
 def predict_motifs(
     readout: MotifReadout,
-    latent: torch.Tensor,
+    features: torch.Tensor,
     segment_ids: torch.Tensor,
 ) -> MotifPredictions:
-    """Run P1 over every position present in each packed window."""
+    """Run the readout over every position present in each packed window.
+
+    ``features`` is either ``[batch, latent]`` (the window bottleneck) or
+    ``[batch, positions, d]`` (per-position encoder features).
+    """
     n_positions = segment_ids.max(dim=1).values.long()
     if int(n_positions.max().item()) > readout.n_slots:
         raise ValueError(
@@ -193,6 +231,10 @@ def predict_motifs(
             f"readout n_slots={readout.n_slots}"
         )
     n_max = max(1, int(n_positions.max().item()))
-    slot_index = torch.arange(n_max, device=latent.device)
+    slot_index = torch.arange(n_max, device=features.device)
     valid = slot_index.unsqueeze(0) < n_positions.unsqueeze(1)
-    return readout(latent, slot_index, valid)
+    if features.ndim == 3:
+        if features.shape[1] < n_max:
+            raise ValueError(f"feature slots {features.shape[1]} < positions {n_max}")
+        return readout.forward_positions(features[:, :n_max], slot_index[:n_max], valid)
+    return readout(features, slot_index, valid)
