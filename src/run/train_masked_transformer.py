@@ -935,7 +935,9 @@ def calibrate_motif_scales(
     initial model over a few validation batches with the final ``alpha`` and
     replaces the two normalisers with the measured means.
     """
-    if config.motif is None or batches <= 0:
+    if config.motif is None or batches <= 0 or config.motif.alpha <= 0:
+        return config
+    if config.motif.motif_weight + config.motif.metadata_weight <= 0:
         return config
     recon_total = 0.0
     aux_total = 0.0

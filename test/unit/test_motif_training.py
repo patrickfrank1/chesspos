@@ -108,6 +108,25 @@ class TestMotifTrainingLoss:
             assert model.encoder.embedding.token_embedding.weight.grad is not None
         return
 
+    def test_disabling_the_clean_view_removes_short_window_signal(self):
+        with given("a short window with only partial boards visible"):
+            model = tiny_model()
+            batch = short_masked_batch()
+            config = AuxiliaryLossConfig(
+                motif=MotifLossConfig(
+                    alpha=0.5,
+                    alpha_warmup=0,
+                    short_clean=False,
+                )
+            )
+
+        with when("the training loss is computed"):
+            _, components = compute_training_loss(model, batch, config, step=0)
+
+        with then("the masked short positions contribute no motif loss"):
+            assert components["motif"].item() == 0.0
+        return
+
     def test_alpha_zero_reduces_to_reconstruction(self):
         with given("a motif-enabled model and alpha zero"):
             model = tiny_model()
