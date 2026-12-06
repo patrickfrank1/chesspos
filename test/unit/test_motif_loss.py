@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import chess
 import numpy as np
+import pytest
 import torch
 
 from bdd import given, then, when
@@ -34,6 +35,21 @@ def zero_predictions(batch: int = 1, slots: int = 2) -> MotifPredictions:
 
 def empty_targets(batch: int = 1, slots: int = 2) -> torch.Tensor:
     return torch.zeros(batch, slots, 426)
+
+
+class TestAlphaSchedule:
+    def test_alpha_ramps_linearly_to_the_target(self):
+        with given("a 0.5 target with a 2,000-step warmup"):
+            config = MotifLossConfig(alpha=0.5, alpha_warmup=2_000)
+
+        with then(
+            "the share is zero at the start, half at halfway, and 0.5 at the end"
+        ):
+            assert config.alpha_at(0) == 0.0
+            assert config.alpha_at(1_000) == pytest.approx(0.25)
+            assert config.alpha_at(2_000) == pytest.approx(0.5)
+            assert config.alpha_at(5_000) == pytest.approx(0.5)
+        return
 
 
 class TestMotifLoss:
