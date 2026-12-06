@@ -1,7 +1,7 @@
 # Handover: motif-supervised autoencoder training
 
 **Date:** 2026-12-06
-**Branch:** `feature/motif-supervised-bottleneck` (tip `02113e9`)
+**Branch:** `feature/motif-supervised-bottleneck` (tip `a28e917`)
 **Scope:** moving the 2.01M Gate G1 pilot and the planned 20–25M main runs to a
 new GPU box.
 
@@ -32,14 +32,15 @@ Implemented and verified on the current box:
 
 Verified: 1,406 unit tests pass (4 `test_archive_pipeline.py` failures are
 environmental when a Ray head runs on the same host), CPU one-step smoke,
-2-GPU one-step smoke with bf16 + compile + native attention + both probes, and
-a 24-step throughput run.
+2-GPU one-step smoke with bf16 + compile + native attention + both probes,
+120-step data/worker sweeps on local shards, and a FlashAttention-4 A/B (§7,
+§8.7).
 
 Not done yet:
 
-- The 5,000-step Gate G1 run itself. The launch recipe is in §6; the final
-  batch/worker choice was measured in a sweep that must be re-checked on the
-  new box (§7).
+- The 5,000-step Gate G1 run itself. The launch recipe is in §6 and is ready
+  to launch; §12 lists what is required before and after it.
+- The 20M batch/VRAM sweep on the target GPU (needed before any 20–25M run).
 - P2 ablation, U diagnostic, frozen linear probes.
 
 ---
@@ -57,7 +58,7 @@ Not done yet:
 | Driver / CUDA | 595.91.07 / CUDA 13.0 |
 | Python | 3.11.18, `uv`-managed venv at `/workspace/chesspos/.venv` |
 | torch | 2.14.1+cu130 (triton 3.8.0) |
-| flash-attn | **not installed** (2.x has no torch 2.14 wheel; the FA4 beta wheel does not expose `flash_attn_varlen_func`) |
+| flash-attn | 2.x **not installed** (no torch 2.14 wheel). FA4 4.0.0b42 is installed but opt-in (`CHESSPOS_FLASH_ATTN4=1`) and slower in backward; see §8.7 |
 | Attention path | `attention=native` (torch varlen FlashAttention kernel) |
 
 Paths on the box:
@@ -88,7 +89,7 @@ cd /workspace
 git clone https://github.com/patrickfrank1/chesspos.git
 cd chesspos
 git fetch origin feature/motif-supervised-bottleneck
-git reset --hard origin/feature/motif-supervised-bottleneck   # 02113e9
+git reset --hard origin/feature/motif-supervised-bottleneck   # a28e917
 ```
 
 Environment (system python; do not `uv sync`, the project pins a CPU torch
@@ -243,7 +244,7 @@ SNAP=/workspace/g1-data/datasets--patrickfrank1--chess-positions-with-features/s
   --model-arch attention_autoencoder --motif \
   --d-model 192 --n-layers 3 --n-heads 6 --d-ff 640 --latent-dim 192 \
   --n-decoder-layers 1 --motif-hidden 192 \
-  --steps 5000 --batch-size 128 --max-seq-len 2048 --num-workers 8 \
+  --steps 5000 --batch-size 128 --max-seq-len 2048 --num-workers 4 \
   --lr 2e-4 --warmup 200 --bf16 --compile \
   --motif-alpha 0.5 --motif-alpha-warmup 2000 --motif-calibrate-batches 4 \
   --grad-probe-every 50 --grad-probe-rows 8 --motif-probe-batches 8 \
@@ -443,7 +444,58 @@ pulls `nvidia-cutlass-dsl`, `quack-kernels`, `apache-tvm-ffi` and
 
 ---
 
-## 11. Open decisions
+## 11. Readiness assessment
+
+### 11.1 Ready now: the 2M Gate G1 run
+
+Everything the gate needs is implemented, tested and exercised end to end on
+the current box:
+
+- 2-GPU bf16 + compile + native varlen + the motif objective + both probes.
+- 120-step runs at batch 128 on local shards: ~1.0M padded tok/s, 5.3 GB VRAM,
+  3.9 CPU cores, 11.5 GB PSS. Eval headroom on GPU 0 is ample.
+- Calibration, evaluation, motif AUC, checkpointing and resume-scale restore.
+- Recipe: §6.2 (`--num-workers 4` is enough; 8 adds nothing).
+
+The only open item for G1 is the gate verdict itself, which the run produces.
+
+### 11.2 Not ready yet: 20–25M runs
+
+| Prerequisite | Status | Action |
+|---|---|---|
+| Target GPU known (VRAM, sm, torch) | **missing** | inspect the new box; the numbers here are for 12 GB RTX 5070s |
+| 20M batch/VRAM sweep | not run | 20 steps at 2–3 batch sizes; leave ≥2 GB free on GPU 0 for eval |
+| α from G1 | pending | run G1 first; adjust α if the gradient ratio leaves `[1/3, 3]` |
+| Data volume for the target run | **decision needed** | see below |
+| Eval/probe memory at 20M | not measured | part of the batch sweep |
+| Checkpoint upload to the HF bucket | not exercised | the first G1 save verifies it |
+
+**Data volume is the main gap.** The pinned revision has ~21.6M positions
+(1.64M games, 46 shards) ≈ 1.1M windows per pass at ~19 positions/window:
+
+| Run | Windows | Passes over the corpus |
+|---|---|---|
+| G1, 5k × 128 | 640k | 0.6 |
+| Screening, 20k × 48 | 960k | 0.9 |
+| Main, 100k × 240 | 24M | ~21 |
+
+The screening runs are feasible on the current slice; the plan's 100k-step
+main run would see the same games ~21 times. Either produce/attach ~10–20×
+more shards (the full `patrickfrank1/chess-positions` train split is 58 GB) or
+shorten the main run and accept fewer optimizer steps per game.
+
+### 11.3 Recommended sequence
+
+1. G1 on the target box (or the current one): 5,000 steps, ~1–2 h.
+2. Read the gate (§6.2): gradient ratio per group, motif AUC vs chance,
+   reconstruction trend; adjust α if needed.
+3. 20-step 20M batch/VRAM sweep on the target GPU; pick batch and workers.
+4. 20–30k-step 20M screening (one seed) on the current 46-shard slice.
+5. Only then decide on the 100k main runs and the data expansion.
+
+---
+
+## 12. Open decisions
 
 1. G1 result: whether α stays at 0.5 or moves to keep the gradient ratio in
    `[1/3, 3]`.
@@ -453,3 +505,5 @@ pulls `nvidia-cutlass-dsl`, `quack-kernels`, `apache-tvm-ffi` and
    screening sweep.
 4. Token weighting for main runs: G1 uses `--no-freq-weighting` (skips a CPU
    unigram pass); main runs may want `--token-weight-preset invfreq`.
+5. Data expansion: keep the 46-shard slice for screening only, or produce the
+   full 58 GB train split before the 100k-step main runs.
