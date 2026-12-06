@@ -348,11 +348,11 @@ Reconstruction breakdown, latent swaps, motif AUC probe and retrieval all get
 
 ### 8.4 Time budget (2 GPUs, batch 48 global, seq 2048)
 
-| Steps | est. wall clock at ~120k padded tok/s |
+| Steps | est. wall clock at ~150k padded tok/s (batch 32–48) |
 |---|---|
-| 5,000 | ~1.1 h |
-| 20,000 | ~4.5 h |
-| 30,000 | ~6.8 h |
+| 5,000 | ~0.6 h |
+| 20,000 | ~2.4 h |
+| 30,000 | ~3.6 h |
 
 These are lower bounds on a 12 GB box; evaluation and checkpoint uploads add
 time. The plan's main runs are 100k steps.
@@ -411,17 +411,18 @@ local 46-shard data:
 
 | Batch (global) | Per GPU | VRAM | Padded tok/s | Note |
 |---|---|---|---|---|
-| 32 | 16 | 5.96 GB | ~50k | chosen: 5.5 GB headroom for eval |
-| 64 | 32 | 9.94 GB | ~52k | no throughput gain, 4 GB less headroom |
+| 32 | 16 | 5.96 GB | **~152k** steady | chosen: 5.5 GB headroom for eval |
+| 64 | 32 | 9.94 GB | ~52k in a 6-step probe | probe was compile-bound; batch 64 not pursued |
 
-- The model is **compute-bound** (GPU 100 %). Larger batches do not raise
+- Early probe intervals were dominated by inductor compilation; the steady
+  20M run does **~152k padded tok/s** (≈95k real tokens/s), a batch-32 step of
+  ~0.43 s. Budgets: 20k steps ≈ 2.4 h, 30k ≈ 3.6 h, plus evals every 2k.
+- The model is compute-bound (GPU 65–100 %); larger batches do not raise
   tokens/s and only consume headroom.
-- 50k padded tok/s ≈ 31k real tokens/s (1,273 tokens/window); a batch-32 step
-  is ~1.3 s. Budgets: 20k steps ≈ 7.3 h, 30k ≈ 11 h, plus evals every 2k.
 - VRAM is activations, not parameters (weights + grads + AdamW ≈ 0.4 GB).
-  Grad checkpointing is on by default; a no-checkpointing + `--loss-chunks 1`
-  probe at batch 32 is the remaining throughput test (expect ~9–10 GB if it
-  fits; it removes the backward recompute).
+  Grad checkpointing is on by default. A no-checkpointing + `--loss-chunks 1`
+  probe did not get past inductor recompilation in ~10 min (no steps), so it
+  was abandoned and the run launched with checkpointing on.
 - `torch.compile` is on (`dynamic=True`). Inductor logs *“Not enough SMs to use
   max_autotune_gemm mode”* on the 5070, so compile-mode tuning is not promising;
   keep the default.
@@ -515,7 +516,7 @@ a probe-indexing bug, not a model failure. Details:
 | Prerequisite | Status | Action |
 |---|---|---|
 | Target GPU known (VRAM, sm, torch) | **missing** | inspect the new box; the numbers here are for 12 GB RTX 5070s |
-| 20M batch/VRAM sweep | done | batch 32 (5.96 GB, ~50k tok/s); batch 64 no faster |
+| 20M batch/VRAM sweep | done | batch 32 (5.96 GB, ~152k tok/s steady); batch 64 uses 9.94 GB |
 | α from G1 | done | keep 0.5; the ratio is inside `[1/3, 3]` |
 | Data volume for the target run | **decision needed** | see below |
 | Eval/probe memory at 20M | not measured | part of the batch sweep |
