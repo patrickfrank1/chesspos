@@ -1,6 +1,7 @@
 # Plan: motif-supervised bottleneck autoencoder
 
-- **Status:** Phase 1 implemented — `MotifSchema` + reference extractor, tests green
+- **Status:** Phase 5 implemented — P1 readout, motif/metadata losses, clean
+  short-window view and CLI wiring; Gate G1 is the next step
 - **Date:** 2026-12-05
 - **Branch:** `feature/motif-supervised-bottleneck`
 - **Scope:** Add deterministic per-position chess-motif prediction as a second
@@ -924,4 +925,39 @@ objective does not drift as the losses fall.
 **Ablation:** replace the fixed calibration scales with a running EMA
 (`L / EMA(L)`, stop-gradient) to test whether adaptive balancing helps. Do not
 mix the two schemes in the main comparison.
+
+---
+
+## Implementation note (2026-12-06)
+
+The Phase 5 objective is wired end to end:
+
+- **P1 readout:** `src/modeling/autoencoder/motif_readout.py` implements
+  `MLP(z) → per-slot FiLM → grouped per-feature heads`; the model exposes
+  `predict_motifs(z, segment_ids)` and `predict_metadata(z)`.
+- **Losses:** `src/training/motif_loss.py` implements masked binary BCE,
+  `log1p` count MSE, scaled numeric MSE, categorical/ordinal CE, the held-out
+  channel mask, and the game-level result/Elo/plies loss.
+- **Total objective:** `compute_training_loss` combines reconstruction and
+  auxiliary terms as `(1−α)·L_recon/s_recon + α·L_aux/s_aux`, with
+  `L_aux = 0.9·L_motif + 0.1·L_meta` and α ramping from 0 to 0.5 over 2,000
+  steps. `α = 0` skips the motif path and is bit-identical to reconstruction
+  only.
+- **Visibility:** long windows supervise only fully unmasked positions — all
+  64 square tokens and three state tokens must be non-targets. Short windows
+  below `min_segments = 8` get a second, clean encoder pass; the masked pass
+  is reconstruction-only, the clean pass is motif-only, and both gradients meet
+  in one backward. The clean pass is skipped when α = 0 or in eval mode.
+- **Defaults:** `p_rect = 0.3`, `p_skip_gram = 0.7`, rectangle masking covers
+  30–70% of a board, skip-gram leaves 10–50% of boards visible,
+  `p_single = 0.15`, `p_few = 0.09` (≈20% short windows). CLI flags:
+  `--motif`, `--motif-hidden`, `--motif-weight`, `--motif-meta-weight`,
+  `--motif-alpha`, `--motif-alpha-warmup`, `--motif-recon-scale`,
+  `--motif-aux-scale`, `--motif-calibrate-batches`, `--motif-min-segments`.
+- **Calibration:** the first few validation batches measure the raw
+  reconstruction and auxiliary losses and freeze `s_recon`/`s_aux`.
+- **Tests:** `test_motif_readout.py`, `test_motif_loss.py`,
+  `test_motif_training.py`; the suite also covers the new masking defaults.
+  A one-step CPU smoke run on the pilot shard trains, calibrates, evaluates and
+  checkpoints with the motif objective enabled.
 

@@ -1,6 +1,7 @@
 # Plan: consume the optimized token + motif-feature dataset for training
 
-- **Status:** Implemented (phases 1–6; motif head/loss remains phase 7)
+- **Status:** Implemented (phases 1–7; motif head/loss and the clean
+  short-window view are wired into `train_masked_transformer.py`)
 - **Date:** 2026-12-06
 - **Branch:** `feature/motif-supervised-bottleneck`
 - **Scope:** make `patrickfrank1/chess-positions-with-features` usable as the
@@ -299,7 +300,7 @@ Per `AGENTS.md`, write failing tests before each implementation phase.
 | 4 | Optimized unigram counts (local + remote) | counts equal a reference on a parity fixture |
 | 5 | Optimized provenance + checkpoint metadata | metadata contains both tree versions and byte counts |
 | 6 | Preflight numba + integration smoke + docs | one real training step and one eval pass on optimized data |
-| 7 | Motif head + loss (separate plan) | masked BCE/MSE/CE and held-out mask tested |
+| 7 | Motif head + loss + clean short-window view | masked BCE/MSE/CE, held-out mask, visibility and clean-pass tests pass; pilot smoke run checkpoints |
 
 Phase 6 exit test:
 
