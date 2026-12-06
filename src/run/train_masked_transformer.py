@@ -899,6 +899,30 @@ def restore_motif_scales(
     return True
 
 
+def validation_dataset_config(
+    args: argparse.Namespace,
+    games,
+    feature_fields: dict,
+) -> WindowDatasetConfig:
+    """Validation windows must follow the same length sampling as training.
+
+    The window-length probabilities are CLI settings; using the class defaults
+    here silently evaluates a different distribution when a run changes
+    ``--p-single`` or ``--p-few``.
+    """
+    return WindowDatasetConfig(
+        games=games,
+        max_seq_len=args.max_seq_len,
+        max_segments=args.max_segments,
+        p_single=args.p_single,
+        p_few=args.p_few,
+        masking=masking_config(args),
+        seed=args.seed,
+        full_reconstruction_weights=full_reconstruction_weights(args),
+        **feature_fields,
+    )
+
+
 def auxiliary_config(args: argparse.Namespace) -> AuxiliaryLossConfig:
     """Build the weighted loss configuration from parsed args."""
     if getattr(args, "model_arch", None) == ARCH_ATTENTION_AUTOENCODER:
@@ -1483,15 +1507,7 @@ def main() -> None:
             "read_features": val_layout.read_features,
         }
     val_dataset = WindowDataset(
-        WindowDatasetConfig(
-            games=val_games,
-            max_seq_len=args.max_seq_len,
-            max_segments=args.max_segments,
-            masking=masking_config(args),
-            seed=args.seed,
-            full_reconstruction_weights=full_reconstruction_weights(args),
-            **val_feature_fields,
-        )
+        validation_dataset_config(args, val_games, val_feature_fields)
     )
     if optimized_active:
         log(

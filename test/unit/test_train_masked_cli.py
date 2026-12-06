@@ -20,6 +20,7 @@ from src.run.train_masked_transformer import (
     masking_config,
     parse_args,
     restore_motif_scales,
+    validation_dataset_config,
     resolve_optimized_data,
     streaming_train_config,
     view_helpers,
@@ -1209,4 +1210,22 @@ class TestResumeMotifScales:
             assert restored is False
             assert args.motif_calibrate_batches == 4
             assert args.motif_recon_scale == 1.0
+        return
+
+
+class TestValidationDatasetConfig:
+    def test_validation_windows_follow_the_cli_sampling(self, monkeypatch):
+        with given("a run that samples only single-position windows"):
+            monkeypatch.setattr(
+                "sys.argv",
+                ["train_masked_transformer", "--p-single", "1.0", "--p-few", "0.0"],
+            )
+            args = parse_args()
+
+        with when("the validation dataset config is built"):
+            config = validation_dataset_config(args, [], {})
+
+        with then("the validation distribution matches training"):
+            assert config.p_single == 1.0
+            assert config.p_few == 0.0
         return
