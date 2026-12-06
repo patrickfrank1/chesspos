@@ -88,14 +88,19 @@ def summarize_channel_aucs(
 
 
 def _binary_channels(layout: MotifLayout) -> tuple[list[int], list[str]]:
-    channels = layout.scalar_channels.tolist()
+    """Return binary channel positions in the scalar logits, plus their names.
+
+    The readout's logits are ordered by ``layout.scalar_channels`` (compacted),
+    not by schema channel id. Selecting logits with schema ids silently
+    misaligns predictions and targets; use the scalar positions here.
+    """
     indices: list[int] = []
     names: list[str] = []
-    for channel, kind in zip(channels, layout.scalar_kinds, strict=True):
+    for position, kind in enumerate(layout.scalar_kinds):
         if kind is not MotifKind.BINARY:
             continue
-        indices.append(int(channel))
-        names.append(layout.schema.channels[int(channel)].name)
+        indices.append(position)
+        names.append(layout.schema.channels[int(layout.scalar_channels[position])].name)
     return indices, names
 
 
@@ -114,7 +119,7 @@ def motif_probe(
     layout = encoder.motif.layout
     channel_list, names = _binary_channels(layout)
     binary = torch.tensor(channel_list, dtype=torch.long)
-    held_out = layout.held_out.cpu()[binary].numpy()
+    held_out = layout.scalar_held_out.cpu()[binary].numpy()
 
     was_training = encoder.training
     encoder.eval()

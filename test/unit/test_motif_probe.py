@@ -336,3 +336,23 @@ class TestPositionMotifProbe:
             assert metrics["n_features"] == 1.0
             assert 0.0 <= metrics["macro_auc"] <= 1.0
         return
+
+
+class TestProbeChannelAlignment:
+    def test_binary_channels_are_scalar_logit_positions(self):
+        from src.training.motif_probe import _binary_channels
+
+        with given("the default motif layout"):
+            layout = build_motif_layout()
+
+        with when("the probe binary channels are selected"):
+            positions, names = _binary_channels(layout)
+
+        with then("they index the scalar logits, not the schema"):
+            assert positions
+            assert max(positions) < layout.n_scalar
+            for position, name in zip(positions, names, strict=True):
+                channel = int(layout.scalar_channels[position])
+                assert layout.schema.channels[channel].name == name
+                assert layout.schema.channels[channel].kind is MotifKind.BINARY
+        return
