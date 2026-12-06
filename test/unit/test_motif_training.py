@@ -215,7 +215,10 @@ def mixed_short_long_batch() -> dict[str, Any]:
     weights = np.zeros((2, width), dtype=np.float32)
     weights[0, : short_weights.size] = short_weights
     weights[1] = long_weights
-    plain = lambda value: torch.from_numpy(value)
+
+    def plain(value):
+        return torch.from_numpy(value)
+
     return {
         "tokens": plain(tokens),
         "segment_ids": plain(np.cumsum(tokens == SEP, axis=1)),
