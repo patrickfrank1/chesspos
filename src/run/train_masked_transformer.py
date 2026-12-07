@@ -741,6 +741,12 @@ def parse_args() -> argparse.Namespace:
         "encoder hidden states (default: latent)",
     )
     parser.add_argument(
+        "--motif-supervise-held-out",
+        action="store_true",
+        help="Train on the ten formerly held-out motifs instead of excluding "
+        "them from the loss and the probe macro",
+    )
+    parser.add_argument(
         "--no-motif-short-clean",
         action="store_false",
         dest="motif_short_clean",
@@ -942,6 +948,7 @@ def auxiliary_config(args: argparse.Namespace) -> AuxiliaryLossConfig:
                 min_ply_for_result=args.motif_min_ply_result,
                 recon_scale=args.motif_recon_scale,
                 aux_scale=args.motif_aux_scale,
+                supervise_held_out=getattr(args, "motif_supervise_held_out", False),
             )
         return AuxiliaryLossConfig(
             mlm_weight=args.mlm_weight,
@@ -1996,7 +2003,13 @@ def main() -> None:
                     probe_batches.append(
                         move_batch_to_device(batch, device, non_blocking=pin_memory)
                     )
-                motif_metrics = motif_probe(raw_model, probe_batches, device, bf16=bf16)
+                motif_metrics = motif_probe(
+                    raw_model,
+                    probe_batches,
+                    device,
+                    bf16=bf16,
+                    supervise_held_out=getattr(args, "motif_supervise_held_out", False),
+                )
                 log(
                     f"step={step} "
                     + " ".join(

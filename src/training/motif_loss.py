@@ -28,6 +28,7 @@ class MotifLossConfig:
     recon_scale: float = 1.0
     aux_scale: float = 1.0
     feature_weights: tuple[float, ...] | None = None
+    supervise_held_out: bool = False
 
     def __post_init__(self) -> None:
         for name in ("motif_weight", "metadata_weight"):
@@ -125,7 +126,11 @@ def motif_loss(
     visible: torch.Tensor | None = None,
     config: MotifLossConfig | None = None,
 ) -> MotifLossResult:
-    """Masked loss over binary/count/numeric/categorical/ordinal channels."""
+    """Masked loss over binary/count/numeric/categorical/ordinal channels.
+
+    Channels marked held out by the schema are skipped unless
+    ``config.supervise_held_out`` is set, which trains on every motif.
+    """
     config = config or MotifLossConfig()
     device = predictions.logits.device
     layout = MotifLayout(
@@ -174,7 +179,9 @@ def motif_loss(
     scalar_targets = targets.index_select(-1, layout.scalar_channels.to(device))
     scalar_weights = feature_weights[layout.scalar_channels]
     scalar_held = layout.held_out[layout.scalar_channels]
-    scalar_include = include.unsqueeze(-1) & ~scalar_held.view(1, 1, -1)
+    scalar_include = include.unsqueeze(-1)
+    if not config.supervise_held_out:
+        scalar_include = scalar_include & ~scalar_held.view(1, 1, -1)
     if scalar_include.any():
         kinds = torch.tensor(
             [kind is MotifKind.BINARY for kind in layout.scalar_kinds],
@@ -229,7 +236,7 @@ def motif_loss(
         layout.class_slices,
         strict=True,
     ):
-        if bool(layout.held_out[channel]):
+        if bool(layout.held_out[channel]) and not config.supervise_held_out:
             continue
         target = targets[..., channel].round().long().clamp(0, cardinality - 1)
         logits = predictions.logits[

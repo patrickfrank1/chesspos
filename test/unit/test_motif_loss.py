@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from bdd import given, then, when
+from src.dataset.motifs import MotifKind, MotifSchema, MotifScope, MotifSpec
 from src.dataset.token_stream import (
     SEGMENT_LEN,
     SEP,
@@ -133,6 +134,91 @@ class TestMotifLoss:
             assert torch.isfinite(result.loss)
             assert result.loss.item() == 0.0
             assert result.count.item() == 0.0
+        return
+
+
+class TestSuperviseHeldOut:
+    def test_held_out_supervision_is_off_by_default(self):
+        with given("the default motif loss config"):
+            config = MotifLossConfig()
+
+        with then("the formerly held-out motifs stay excluded"):
+            assert config.supervise_held_out is False
+        return
+
+    def test_supervising_held_out_channels_includes_them_in_the_loss(self):
+        with given("zero predictions and a change on every held-out channel"):
+            layout = build_motif_layout()
+            predictions = zero_predictions()
+            targets = empty_targets()
+            mask = torch.ones(1, 2, dtype=torch.bool)
+            changed = targets.clone()
+            held = layout.held_out.nonzero().flatten()
+            changed[..., held] = 1.0
+            supervised_config = MotifLossConfig(supervise_held_out=True)
+
+        with when("the held-out change is scored with supervision enabled"):
+            excluded = motif_loss(predictions, targets, mask, layout)
+            included = motif_loss(
+                predictions, targets, mask, layout, config=supervised_config
+            )
+            supervised = motif_loss(
+                predictions, changed, mask, layout, config=supervised_config
+            )
+
+        with then("the formerly held-out channels add count and respond to targets"):
+            assert included.count > excluded.count
+            assert not torch.allclose(included.loss, supervised.loss)
+        return
+
+    def test_supervising_held_out_class_channels_includes_them_in_the_loss(self):
+        with given("a schema with one supervised and one held-out categorical motif"):
+            schema = MotifSchema(
+                version=1,
+                motifs=(
+                    MotifSpec(
+                        id="TST-01",
+                        name="open_channel",
+                        kind=MotifKind.CATEGORICAL,
+                        scope=MotifScope.GLOBAL,
+                        cardinality=3,
+                    ),
+                    MotifSpec(
+                        id="TST-02",
+                        name="held_channel",
+                        kind=MotifKind.CATEGORICAL,
+                        scope=MotifScope.GLOBAL,
+                        cardinality=3,
+                        held_out=True,
+                    ),
+                ),
+            )
+            layout = build_motif_layout(schema)
+            logits = torch.zeros(1, 1, layout.total_outputs)
+            logits[..., 3:6] = torch.tensor([0.0, -2.0, -2.0])
+            predictions = MotifPredictions(
+                logits=logits,
+                valid=torch.ones(1, 1, dtype=torch.bool),
+                n_positions=torch.ones(1, dtype=torch.long),
+            )
+            mask = torch.ones(1, 1, dtype=torch.bool)
+            targets = torch.zeros(1, 1, layout.n_features)
+            changed = targets.clone()
+            changed[..., schema.index("TST-02")] = 2.0
+
+        with when("the held-out class target is scored with and without supervision"):
+            excluded = motif_loss(predictions, targets, mask, layout)
+            supervised = motif_loss(
+                predictions,
+                changed,
+                mask,
+                layout,
+                config=MotifLossConfig(supervise_held_out=True),
+            )
+
+        with then("the held-out categorical channel contributes its own count"):
+            assert supervised.count > excluded.count
+            assert supervised.loss > excluded.loss
         return
 
 

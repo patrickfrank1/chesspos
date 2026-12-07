@@ -485,6 +485,49 @@ class TestMotifFlags:
             assert config.motif.short_clean is True
         return
 
+    def test_held_out_motifs_stay_excluded_by_default(self, monkeypatch):
+        with given("the motif flag without the all-motifs flag"):
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--model-arch",
+                    "attention_autoencoder",
+                    "--motif",
+                ],
+            )
+            args = parse_args()
+
+        with when("the auxiliary config is built"):
+            config = auxiliary_config(args)
+
+        with then("the ten held-out motifs remain excluded"):
+            assert config.motif is not None
+            assert config.motif.supervise_held_out is False
+        return
+
+    def test_motif_supervise_held_out_flag_reaches_the_loss_config(self, monkeypatch):
+        with given("the motif flag and the all-motifs flag"):
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--model-arch",
+                    "attention_autoencoder",
+                    "--motif",
+                    "--motif-supervise-held-out",
+                ],
+            )
+            args = parse_args()
+
+        with when("the auxiliary config is built"):
+            config = auxiliary_config(args)
+
+        with then("the loss config supervises every motif"):
+            assert config.motif is not None
+            assert config.motif.supervise_held_out is True
+        return
+
 
 class TestRetrievalFlags:
     def test_retrieval_benchmark_flags_are_parsed(self, monkeypatch):

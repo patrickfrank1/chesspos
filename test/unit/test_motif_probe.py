@@ -323,6 +323,41 @@ class TestMotifProbe:
         return
 
 
+class TestSuperviseHeldOutProbe:
+    def test_probe_counts_formerly_held_out_channels_when_supervising_all(self):
+        with given("a window with one supervised and one held-out varying channel"):
+            model = tiny_model()
+            batch = motif_batch()
+
+        with when("the probe runs with held-out supervision enabled"):
+            metrics = motif_probe(
+                model,
+                [batch],
+                torch.device("cpu"),
+                min_positives=1,
+                supervise_held_out=True,
+            )
+
+        with then("both varying channels join the supervised macro"):
+            assert metrics["n_features"] == 2.0
+            assert metrics["heldout_n_features"] == 0.0
+            assert 0.0 <= metrics["macro_auc"] <= 1.0
+        return
+
+    def test_probe_keeps_the_held_out_split_by_default(self):
+        with given("a window with one supervised and one held-out varying channel"):
+            model = tiny_model()
+            batch = motif_batch()
+
+        with when("the probe runs without the flag"):
+            metrics = motif_probe(model, [batch], torch.device("cpu"), min_positives=1)
+
+        with then("the two channels are still reported separately"):
+            assert metrics["n_features"] == 1.0
+            assert metrics["heldout_n_features"] == 1.0
+        return
+
+
 class TestPositionMotifProbe:
     def test_probe_follows_the_position_readout(self):
         with given("a position-mode model and a window with varying channels"):

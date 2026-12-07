@@ -125,8 +125,14 @@ def motif_probe(
     *,
     bf16: bool = False,
     min_positives: int = 4,
+    supervise_held_out: bool = False,
 ) -> dict[str, float]:
-    """Score binary motif features with AUC on a clean pass over ``batches``."""
+    """Score binary motif features with AUC on a clean pass over ``batches``.
+
+    When ``supervise_held_out`` is set every channel is part of the supervised
+    macro: the schema still marks the ten formerly held-out motifs, but the
+    probe no longer treats them as an untrained generalisation set.
+    """
     encoder = unwrap_model(model)
     if encoder.motif is None:
         raise ValueError("model was built without a motif head")
@@ -135,6 +141,8 @@ def motif_probe(
     binary = torch.tensor(channel_list, dtype=torch.long)
     target_channels = _binary_target_channels(layout)
     held_out = layout.scalar_held_out.cpu()[binary].numpy()
+    if supervise_held_out:
+        held_out = np.zeros_like(held_out)
 
     was_training = encoder.training
     encoder.eval()
