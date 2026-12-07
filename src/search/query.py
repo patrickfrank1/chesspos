@@ -29,6 +29,10 @@ class GameHit:
     result: str
     split: str
     n_pieces: int
+    semantic_score: float | None = None
+    motif_score: float = 0.0
+    piece_score: float = 0.0
+    matched_motifs: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -44,6 +48,10 @@ class GameHit:
             "result": self.result,
             "split": self.split,
             "n_pieces": self.n_pieces,
+            "semantic_score": self.semantic_score,
+            "motif_score": self.motif_score,
+            "piece_score": self.piece_score,
+            "matched_motifs": list(self.matched_motifs),
         }
 
 
@@ -63,6 +71,7 @@ def _game_hit(game_id: int, hits: Sequence[PositionHit]) -> GameHit:
         result=best.result,
         split=best.split,
         n_pieces=best.n_pieces,
+        semantic_score=best.score,
     )
 
 
