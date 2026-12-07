@@ -57,10 +57,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pca-components", type=int, default=50)
     parser.add_argument("--min-cluster-size", type=int, default=300)
     parser.add_argument("--min-samples", type=int, default=30)
+    parser.add_argument(
+        "--hdbscan-sample",
+        type=int,
+        default=50000,
+        help="Maximum discovery points used to fit HDBSCAN",
+    )
     parser.add_argument("--kmeans-clusters", default="73,256")
     parser.add_argument("--umap-sample", type=int, default=100000)
     parser.add_argument("--umap-neighbors", type=int, default=30)
     parser.add_argument("--umap-min-dist", type=float, default=0.05)
+    parser.add_argument("--umap-epochs", type=int, default=200)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--overwrite", action="store_true")
     return parser.parse_args()
@@ -206,6 +213,7 @@ def _project_umap(
     neighbours: int,
     min_dist: float,
     seed: int,
+    epochs: int,
 ) -> np.ndarray:
     import umap
 
@@ -215,7 +223,9 @@ def _project_umap(
         min_dist=min_dist,
         metric="euclidean",
         random_state=seed,
-        n_jobs=-1,
+        n_jobs=1,
+        n_epochs=epochs,
+        compatibility_layout=True,
     )
     return reducer.fit_transform(values)
 
@@ -330,19 +340,37 @@ def main() -> int:
         flush=True,
     )
 
+    hdbscan_rows = np.arange(discovery.size)
+    if hdbscan_rows.size > args.hdbscan_sample:
+        hdbscan_rows = np.sort(
+            rng.choice(hdbscan_rows, size=args.hdbscan_sample, replace=False)
+        )
     hdbscan = HDBSCAN(
         min_cluster_size=args.min_cluster_size,
         min_samples=args.min_samples,
         cluster_selection_method="eom",
     )
-    hdbscan_labels = hdbscan.fit_predict(discovery_reduced).astype(np.int32)
-    ids = sorted(int(value) for value in set(hdbscan_labels.tolist()) if value >= 0)
-    centroids, centroid_ids = _cluster_centroids(discovery_reduced, hdbscan_labels)
-    hdbscan_profile = centroid_ids[_assign_to_centroids(centroids, profile_reduced)]
-    hdbscan_eval = centroid_ids[_assign_to_centroids(centroids, eval_reduced)]
-    noise_fraction = float((hdbscan_labels == -1).mean())
+    sample_clusters = hdbscan.fit_predict(discovery_reduced[hdbscan_rows]).astype(
+        np.int32
+    )
+    ids = sorted(int(value) for value in set(sample_clusters.tolist()) if value >= 0)
+    noise_fraction = float((sample_clusters == -1).mean())
+    if ids:
+        centroids, centroid_ids = _cluster_centroids(
+            discovery_reduced[hdbscan_rows], sample_clusters
+        )
+        hdbscan_labels = centroid_ids[
+            _assign_to_centroids(centroids, discovery_reduced)
+        ]
+        hdbscan_profile = centroid_ids[_assign_to_centroids(centroids, profile_reduced)]
+        hdbscan_eval = centroid_ids[_assign_to_centroids(centroids, eval_reduced)]
+    else:
+        hdbscan_labels = np.full(discovery.size, -1, dtype=np.int32)
+        hdbscan_profile = np.full(profile.size, -1, dtype=np.int32)
+        hdbscan_eval = np.full(eval_rows.size, -1, dtype=np.int32)
     print(
-        f"HDBSCAN: {len(ids)} clusters, noise={noise_fraction:.3f}",
+        f"HDBSCAN: {len(ids)} clusters, noise={noise_fraction:.3f} "
+        f"(fit on {hdbscan_rows.size} points)",
         flush=True,
     )
 
@@ -417,6 +445,7 @@ def main() -> int:
         args.umap_neighbors,
         args.umap_min_dist,
         args.seed,
+        args.umap_epochs,
     )
     dominant = [themes[int(np.argmax(row))] for row in discovery_labels[sample]]
     _scatter_categorical(
