@@ -6,17 +6,12 @@ import pyarrow.parquet as pq
 import pytest
 
 from bdd import given, then, when
-from optimized_support import make_etl_config, make_source_corpus
-from src.dataset.optimized_dataset import process_source_shard
 from src.training import checkpoint_hub
 from src.training.checkpoint_hub import (
     build_metadata,
     collect_data_provenance,
-    collect_optimized_provenance,
-    summarize_optimized_shards,
     upload_checkpoint,
 )
-from src.training.optimized_data import OptimizedLayout
 
 
 @pytest.fixture
@@ -213,115 +208,6 @@ class TestBuildMetadata:
 
         with then("it round-trips through JSON"):
             assert json.loads(encoded) == metadata
-        return
-
-
-class TestOptimizedProvenance:
-    def test_token_games_are_counted_once(self, tmp_path):
-        with given("an optimized root with one token/feature shard pair"):
-            source_root = tmp_path / "source"
-            games = make_source_corpus(source_root)
-            etl = make_etl_config(tmp_path)
-            process_source_shard(
-                etl,
-                "test/source_a/batch_0000.parquet",
-                source_path=source_root / "test/source_a/batch_0000.parquet",
-            )
-            layout = OptimizedLayout(
-                root=Path(etl.output_dir),
-                split="test",
-                source_revision=etl.source_revision,
-                motif_schema_hash=etl.schema_hash,
-                read_features=True,
-            )
-
-        with when("the optimized provenance is collected"):
-            provenance = collect_optimized_provenance(layout)
-
-        with then("token games are counted once and both trees are sized"):
-            assert provenance["total_games"] == len(games)
-            assert provenance["total_token_bytes"] > 0
-            assert provenance["total_feature_bytes"] > 0
-            assert provenance["total_bytes"] == (
-                provenance["total_token_bytes"] + provenance["total_feature_bytes"]
-            )
-            assert provenance["shards"][0]["games"] == len(games)
-            assert provenance["split"] == "test"
-            assert provenance["source_revision"] == etl.source_revision
-            assert provenance["motif_schema_hash"] == etl.schema_hash
-        return
-
-    def test_remote_summary_counts_bytes_not_games(self):
-        with given("a remote shard listing"):
-            from src.training.optimized_data import OptimizedShard
-
-            shards = [
-                OptimizedShard(
-                    relative_path="train/a/batch_0000.parquet",
-                    token_path="tokens/rev/train/a/batch_0000.parquet",
-                    feature_path="features/hash/rev/train/a/batch_0000.parquet",
-                    token_bytes=10,
-                    feature_bytes=40,
-                )
-            ]
-
-        with when("the listing is summarised"):
-            summary = summarize_optimized_shards(shards)
-
-        with then("combined bytes are reported without reading the shards"):
-            assert summary["total_token_bytes"] == 10
-            assert summary["total_feature_bytes"] == 40
-            assert summary["total_bytes"] == 50
-            assert summary["total_games"] is None
-        return
-
-    def test_metadata_includes_the_optimized_section(self, tmp_path):
-        with given("built metadata with an optimized data section"):
-            section = {
-                "repo": "user/features",
-                "source_revision": "rev",
-                "motif_schema_hash": "hash",
-            }
-
-        with when("the checkpoint metadata is built"):
-            metadata = build_metadata(
-                training_config={"steps": 1},
-                model_config={"d_model": 8},
-                n_params=1,
-                step=1,
-                best_val_loss=1.0,
-                data_repo=None,
-                data_limit_gb=None,
-                train_provenance={},
-                val_provenance={},
-                git_commit=None,
-                optimized=section,
-            )
-
-        with then("the optimized section is stored under data"):
-            assert metadata["data"]["optimized"] == section
-        return
-
-    def test_legacy_metadata_has_no_optimized_section(self, tmp_path):
-        with given("built metadata without an optimized dataset"):
-            pass
-
-        with when("the checkpoint metadata is built"):
-            metadata = build_metadata(
-                training_config={"steps": 1},
-                model_config={"d_model": 8},
-                n_params=1,
-                step=1,
-                best_val_loss=1.0,
-                data_repo="user/chesspos",
-                data_limit_gb=None,
-                train_provenance={},
-                val_provenance={},
-                git_commit=None,
-            )
-
-        with then("the optimized field is explicitly null"):
-            assert metadata["data"]["optimized"] is None
         return
 
 

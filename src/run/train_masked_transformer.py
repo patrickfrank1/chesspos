@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import sys
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import asdict, replace
+from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from typing import cast
 
@@ -33,37 +31,15 @@ from src.modeling.factory import (
 from src.modeling.masking import MaskingConfig
 from src.modeling.perceiver.config import PerceiverIOConfig
 from src.modeling.transformer import TransformerConfig
-from src.modeling.varlen import FLASH_AVAILABLE, select_varlen_backend
+from src.modeling.varlen import FLASH_AVAILABLE
 from src.training.checkpoint_hub import (
     build_metadata,
     collect_data_provenance,
-    collect_optimized_provenance,
-    summarize_optimized_shards,
     upload_checkpoint,
     upload_file,
     upload_log,
 )
-from src.training.distributed import (
-    LAUNCH_ENV,
-    average_scalars,
-    barrier,
-    context_from_env,
-    global_batch_size,
-    gradient_sync_context,
-    init_distributed,
-    launched_by_torchrun,
-    per_rank_batch_size,
-    resolve_device_count,
-    strip_devices_flag,
-    torchrun_argv,
-    wrap_ddp,
-)
 from src.training.hf_data import download_split
-from src.training.optimized_data import (
-    OptimizedLayout,
-    list_optimized_shards,
-    resolve_optimized_source,
-)
 from src.training.loop import (
     NceCollapseGuard,
     apply_compile,
@@ -88,9 +64,6 @@ from src.training.hard_negatives import (
     collect_hard_negatives,
     write_hard_negatives,
 )
-from src.training.grad_probe import gradient_balance
-from src.training.motif_loss import MotifLossConfig
-from src.training.motif_probe import motif_probe
 from src.training.objectives import AuxiliaryLossConfig, compute_training_loss
 from src.training.preflight import check_dependencies
 from src.training.window_dataset import (
@@ -99,11 +72,7 @@ from src.training.window_dataset import (
     WindowDatasetConfig,
     TOKEN_WEIGHT_PRESETS,
     load_game_pool,
-    load_optimized_game_pool,
     collate_windows,
-    move_batch_to_device,
-    optimized_unigram_counts,
-    remote_optimized_unigram_counts,
     remote_unigram_counts,
     streaming_unigram_counts,
     token_weights,
@@ -193,43 +162,6 @@ def parse_args() -> argparse.Namespace:
         default="data/hf-shards",
         help="Local directory for temporarily downloaded train shards in lazy "
         "shard mode (default: data/hf-shards)",
-    )
-    parser.add_argument(
-        "--optimized-repo",
-        default=None,
-        help="Optimized token+feature dataset repo; enables optimized mode",
-    )
-    parser.add_argument(
-        "--optimized-repo-revision",
-        default=None,
-        help="Pinned revision of the optimized repo (default: main)",
-    )
-    parser.add_argument(
-        "--optimized-dir",
-        default=None,
-        help="Local optimized snapshot root; mutually exclusive with --optimized-repo",
-    )
-    parser.add_argument(
-        "--optimized-cache",
-        dest="optimized_cache_dir",
-        default="data/hf-optimized",
-        help="Local cache for streamed optimized shards (default: data/hf-optimized)",
-    )
-    parser.add_argument(
-        "--source-revision",
-        default=None,
-        help="Source revision pinned in the optimized token/feature paths",
-    )
-    parser.add_argument(
-        "--motif-schema-hash",
-        default=None,
-        help="Feature schema hash; required when features are read",
-    )
-    parser.add_argument(
-        "--read-features",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Read motif features alongside tokens (default: enabled)",
     )
     parser.add_argument(
         "--upload-bucket",
@@ -412,18 +344,6 @@ def parse_args() -> argparse.Namespace:
         help="Fail at startup unless the flash-attn varlen kernel is usable",
     )
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument(
-        "--devices",
-        default="1",
-        help="GPUs to train on: an integer, or 'auto' for every visible GPU. "
-        "Values above 1 re-launch the process under torchrun; --batch-size is "
-        "then the global batch, split evenly over the ranks",
-    )
-    parser.add_argument(
-        "--ddp-find-unused-params",
-        action="store_true",
-        help="Let DDP tolerate parameters that miss a backward pass (slower)",
-    )
     parser.add_argument("--log-every", type=int, default=20)
     parser.add_argument("--eval-every", type=int, default=1_000)
     parser.add_argument("--eval-batches", type=int, default=20)
@@ -525,24 +445,11 @@ def parse_args() -> argparse.Namespace:
         help="Probability weight for span masking mode",
     )
     parser.add_argument(
-        "--p-single",
-        type=float,
-        default=0.15,
-        help="Probability of sampling a one-position window (default 0.15)",
-    )
-    parser.add_argument(
-        "--p-few",
-        type=float,
-        default=0.09,
-        help="Probability of sampling a 2-12 position window (default 0.09); "
-        "single + few windows below min_context_segments get the clean motif view",
-    )
-    parser.add_argument(
         "--p-rect",
         type=float,
         default=None,
         help="Probability weight for harder rectangle masking "
-        "(default 0.3, mixed with 0.7 skip-gram)",
+        "(default 0.34, mixed with 0.66 skip-gram)",
     )
     parser.add_argument(
         "--rect-min-rate",
@@ -576,27 +483,14 @@ def parse_args() -> argparse.Namespace:
         "--p-skip-gram",
         type=float,
         default=None,
-        help="Probability weight for skip-gram style masking (default 0.7); "
-        "hide 50-90%% of whole boards",
+        help="Probability weight for skip-gram style masking (default 0.66); "
+        "hide all but a small fraction of whole boards",
     )
     parser.add_argument(
         "--skip-gram-unmask-rate",
         type=float,
-        default=None,
-        help="Fixed fraction of boards left visible in skip-gram mode. "
-        "Omit to sample uniformly from the visible range below",
-    )
-    parser.add_argument(
-        "--skip-gram-min-visible",
-        type=float,
-        default=_masking_defaults.skip_gram_min_visible,
-        help="Minimum fraction of boards left visible in skip-gram mode",
-    )
-    parser.add_argument(
-        "--skip-gram-max-visible",
-        type=float,
-        default=_masking_defaults.skip_gram_max_visible,
-        help="Maximum fraction of boards left visible in skip-gram mode",
+        default=_masking_defaults.skip_gram_unmask_rate,
+        help="Fraction of boards left visible in skip-gram mode (must be < 0.30)",
     )
     parser.add_argument("--mlm-weight", type=float, default=1.0)
     parser.add_argument(
@@ -661,111 +555,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--aux-turn-weight", type=float, default=0.0)
     parser.add_argument("--aux-castle-weight", type=float, default=0.0)
     parser.add_argument("--aux-ep-weight", type=float, default=0.0)
-    parser.add_argument(
-        "--motif",
-        action="store_true",
-        help="Enable the P1 per-position motif readout and metadata heads",
-    )
-    parser.add_argument(
-        "--motif-hidden",
-        type=int,
-        default=512,
-        help="Width of the shared P1 trunk (default 512)",
-    )
-    parser.add_argument(
-        "--motif-weight",
-        type=float,
-        default=0.9,
-        help="Share of the auxiliary budget assigned to motifs (default 0.9)",
-    )
-    parser.add_argument(
-        "--motif-meta-weight",
-        type=float,
-        default=0.1,
-        help="Share of the auxiliary budget assigned to game metadata (default 0.1)",
-    )
-    parser.add_argument(
-        "--motif-alpha",
-        type=float,
-        default=0.5,
-        help="Final reconstruction/auxiliary share (default 0.5 = 50/50)",
-    )
-    parser.add_argument(
-        "--motif-alpha-warmup",
-        type=int,
-        default=2_000,
-        help="Steps over which the auxiliary share ramps to --motif-alpha",
-    )
-    parser.add_argument(
-        "--motif-min-segments",
-        type=int,
-        default=8,
-        help="Windows below this position count get the clean short-view pass",
-    )
-    parser.add_argument(
-        "--motif-numeric-scale",
-        type=float,
-        default=10.0,
-        help="Divisor applied to numeric motif targets before MSE",
-    )
-    parser.add_argument(
-        "--motif-min-ply-result",
-        type=int,
-        default=10,
-        help="Minimum window start ply before the result loss applies",
-    )
-    parser.add_argument(
-        "--motif-calibrate-batches",
-        type=int,
-        default=4,
-        help="Validation batches used to measure --motif-recon-scale and "
-        "--motif-aux-scale before training (0 disables)",
-    )
-    parser.add_argument(
-        "--motif-recon-scale",
-        type=float,
-        default=1.0,
-        help="Frozen reconstruction-loss normaliser for the 50/50 split",
-    )
-    parser.add_argument(
-        "--motif-aux-scale",
-        type=float,
-        default=1.0,
-        help="Frozen auxiliary-loss normaliser for the 50/50 split",
-    )
-    parser.add_argument(
-        "--motif-input",
-        choices=("latent", "position"),
-        default="latent",
-        help="Motif readout features: the window latent or pooled per-position "
-        "encoder hidden states (default: latent)",
-    )
-    parser.add_argument(
-        "--no-motif-short-clean",
-        action="store_false",
-        dest="motif_short_clean",
-        help="Disable the clean second encoder pass for short windows",
-    )
-    parser.add_argument(
-        "--grad-probe-every",
-        type=int,
-        default=0,
-        help="Log the Gate G1 reconstruction/auxiliary gradient balance every N "
-        "steps (0 disables)",
-    )
-    parser.add_argument(
-        "--grad-probe-rows",
-        type=int,
-        default=8,
-        help="Rows of the current batch used for the gradient probe",
-    )
-    parser.add_argument(
-        "--motif-probe-batches",
-        type=int,
-        default=4,
-        help="Validation batches scored by the motif AUC probe at each "
-        "evaluation (0 disables)",
-    )
     args = parser.parse_args()
     resolve_model_args(args)
     return args
@@ -877,49 +666,6 @@ def masking_config(args: argparse.Namespace) -> MaskingConfig:
         rect_max_side=args.rect_max_side,
         rect_synchronize=args.rect_synchronize,
         skip_gram_unmask_rate=args.skip_gram_unmask_rate,
-        skip_gram_min_visible=args.skip_gram_min_visible,
-        skip_gram_max_visible=args.skip_gram_max_visible,
-    )
-
-
-def restore_motif_scales(
-    checkpoint: Mapping[str, object], args: argparse.Namespace
-) -> bool:
-    """Reuse the motif scales stored in a checkpoint after a resume.
-
-    Recalibrating on resume would silently change the objective's balance
-    mid-run, so a resumed run keeps the scales measured before training.
-    """
-    scales = checkpoint.get("motif_scales")
-    if not isinstance(scales, dict):
-        return False
-    args.motif_recon_scale = float(scales["recon"])
-    args.motif_aux_scale = float(scales["aux"])
-    args.motif_calibrate_batches = 0
-    return True
-
-
-def validation_dataset_config(
-    args: argparse.Namespace,
-    games,
-    feature_fields: dict,
-) -> WindowDatasetConfig:
-    """Validation windows must follow the same length sampling as training.
-
-    The window-length probabilities are CLI settings; using the class defaults
-    here silently evaluates a different distribution when a run changes
-    ``--p-single`` or ``--p-few``.
-    """
-    return WindowDatasetConfig(
-        games=games,
-        max_seq_len=args.max_seq_len,
-        max_segments=args.max_segments,
-        p_single=args.p_single,
-        p_few=args.p_few,
-        masking=masking_config(args),
-        seed=args.seed,
-        full_reconstruction_weights=full_reconstruction_weights(args),
-        **feature_fields,
     )
 
 
@@ -929,20 +675,6 @@ def auxiliary_config(args: argparse.Namespace) -> AuxiliaryLossConfig:
         # The autoencoder is trained by full-sequence reconstruction alone.
         # VICReg/InfoNCE need per-segment views the window bottleneck does not
         # produce, and a hard bottleneck already rules out trivial collapse.
-        motif = None
-        if getattr(args, "motif", False):
-            motif = MotifLossConfig(
-                motif_weight=args.motif_weight,
-                metadata_weight=args.motif_meta_weight,
-                alpha=args.motif_alpha,
-                alpha_warmup=args.motif_alpha_warmup,
-                short_clean=args.motif_short_clean,
-                min_segments=args.motif_min_segments,
-                numeric_scale=args.motif_numeric_scale,
-                min_ply_for_result=args.motif_min_ply_result,
-                recon_scale=args.motif_recon_scale,
-                aux_scale=args.motif_aux_scale,
-            )
         return AuxiliaryLossConfig(
             mlm_weight=args.mlm_weight,
             visible_identity_weight=0.0,
@@ -960,7 +692,6 @@ def auxiliary_config(args: argparse.Namespace) -> AuxiliaryLossConfig:
             ep_weight=0.0,
             warmup_steps=0,
             content_pooling=False,
-            motif=motif,
         )
     return AuxiliaryLossConfig(
         mlm_weight=args.mlm_weight,
@@ -989,81 +720,8 @@ def auxiliary_config(args: argparse.Namespace) -> AuxiliaryLossConfig:
     )
 
 
-def calibrate_motif_scales(
-    model: nn.Module,
-    loader,
-    config: AuxiliaryLossConfig,
-    device: torch.device,
-    batches: int,
-    *,
-    context=None,
-    log=print,
-) -> AuxiliaryLossConfig:
-    """Measure reconstruction/auxiliary reference scales on a frozen batch.
-
-    The 50/50 split is nominal until both terms start near 1.0. This runs the
-    initial model over a few validation batches with the final ``alpha`` and
-    replaces the two normalisers with the measured means.
-    """
-    if config.motif is None or batches <= 0 or config.motif.alpha <= 0:
-        return config
-    if config.motif.motif_weight + config.motif.metadata_weight <= 0:
-        return config
-    recon_total = 0.0
-    aux_total = 0.0
-    count = 0
-    was_training = model.training
-    model.train()
-    with torch.no_grad():
-        for batch in loader:
-            if count >= batches:
-                break
-            batch = move_batch_to_device(batch, device)
-            _, components = compute_training_loss(
-                model,
-                batch,
-                config,
-                step=config.motif.alpha_warmup,
-            )
-            recon_total += float(components["mlm"].item())
-            aux_total += float(components["aux"].item())
-            count += 1
-    if was_training:
-        model.train()
-    else:
-        model.eval()
-    if count == 0:
-        return config
-    recon_scale = max(recon_total / count, 1e-6)
-    aux_scale = max(aux_total / count, 1e-6)
-    if context is not None and context.enabled:
-        means = average_scalars(
-            {"recon": recon_scale, "aux": aux_scale}, context, device
-        )
-        recon_scale = means["recon"]
-        aux_scale = means["aux"]
-    log(
-        f"motif scale calibration batches={count} "
-        f"recon={recon_scale:.4f} aux={aux_scale:.4f}"
-    )
-    return replace(
-        config,
-        motif=replace(
-            config.motif,
-            recon_scale=recon_scale,
-            aux_scale=aux_scale,
-        ),
-    )
-
-
 def streaming_train_config(
-    args: argparse.Namespace,
-    data_dir: str,
-    start_step: int,
-    batch_size: int | None = None,
-    rank: int = 0,
-    world_size: int = 1,
-    optimized: OptimizedLayout | None = None,
+    args: argparse.Namespace, data_dir: str, start_step: int
 ) -> WindowDatasetConfig:
     """Build the streaming train dataset config, resuming the data stream.
 
@@ -1075,75 +733,26 @@ def streaming_train_config(
 
     In lazy shard mode (``--stream-shards``) the train shards are listed from
     the Hub and fetched/deleted one at a time instead of being downloaded up
-    front. In optimized mode the reader is pointed at the token and feature
-    trees instead of the legacy ``packed`` split.
+    front.
     """
     lazy = getattr(args, "stream_shards", False)
-    optimized_fields: dict = {}
-    if optimized is not None:
-        remote = optimized.repo is not None
-        optimized_fields = {
-            "optimized_repo": optimized.repo if remote else None,
-            "optimized_dir": "" if remote else str(optimized.root),
-            "optimized_repo_revision": optimized.repo_revision,
-            "optimized_cache_dir": getattr(
-                args, "optimized_cache_dir", "data/hf-optimized"
-            ),
-            "source_revision": optimized.source_revision,
-            "motif_schema_hash": optimized.motif_schema_hash,
-            "read_features": optimized.read_features,
-        }
     return WindowDatasetConfig(
         data_dir=data_dir,
         max_seq_len=args.max_seq_len,
         max_segments=args.max_segments,
-        p_single=args.p_single,
-        p_few=args.p_few,
         masking=masking_config(args),
         seed=args.seed,
         shuffle_buffer=args.shuffle_buffer,
         prefetch_shards=args.prefetch_shards,
         full_reconstruction_weights=full_reconstruction_weights(args),
         resume_step=0 if args.no_resume_data_skip else start_step,
-        batch_size=args.batch_size if batch_size is None else batch_size,
+        batch_size=args.batch_size,
         accum_steps=args.grad_accum_steps,
         num_workers=args.num_workers,
-        rank=rank,
-        world_size=world_size,
-        remote_repo=args.data_repo if lazy and optimized is None else None,
-        remote_split=optimized.split if optimized is not None else "train",
+        remote_repo=args.data_repo if lazy else None,
+        remote_split="train",
         remote_cache_dir=args.stream_shard_cache if lazy else "data/hf-shards",
-        **optimized_fields,
     )
-
-
-def optimized_requested(args: argparse.Namespace) -> bool:
-    """True when the CLI selected the optimized token+feature dataset."""
-    return bool(
-        getattr(args, "optimized_repo", None) or getattr(args, "optimized_dir", None)
-    )
-
-
-def resolve_optimized_data(
-    args: argparse.Namespace, log=None
-) -> tuple[OptimizedLayout, OptimizedLayout, bool]:
-    """Resolve optimized train/val layouts from the CLI args."""
-    max_bytes = (
-        None if args.data_limit_gb is None else int(args.data_limit_gb * 1024**3)
-    )
-    source = resolve_optimized_source(
-        optimized_repo=args.optimized_repo,
-        optimized_dir=args.optimized_dir,
-        source_revision=args.source_revision,
-        motif_schema_hash=args.motif_schema_hash,
-        read_features=args.read_features,
-        repo_revision=args.optimized_repo_revision,
-        cache_dir=args.optimized_cache_dir,
-        streaming=bool(args.streaming),
-        max_bytes=max_bytes,
-        log=log,
-    )
-    return source.train, source.val, source.remote
 
 
 def resolve_data_dirs(args: argparse.Namespace, log=None) -> tuple[Path, Path]:
@@ -1187,58 +796,14 @@ def main() -> None:
     args.max_segments = resolve_max_segments(
         args.max_seq_len, args.max_segments, clamp=True
     )
-    if args.motif:
-        if args.model_arch != ARCH_ATTENTION_AUTOENCODER:
-            raise SystemExit("--motif is only supported by the attention autoencoder")
-        if not args.read_features:
-            raise SystemExit("--motif requires --read-features")
-        if not (args.optimized_repo or args.optimized_dir):
-            raise SystemExit(
-                "--motif requires the optimized token+feature dataset "
-                "(--optimized-repo or --optimized-dir)"
-            )
-    context = context_from_env()
-    if not context.enabled:
-        requested = resolve_device_count(args.devices)
-        if requested > 1 and not launched_by_torchrun():
-            if not torch.cuda.is_available():
-                raise SystemExit("--devices > 1 requires CUDA")
-            if requested > torch.cuda.device_count():
-                raise SystemExit(
-                    f"--devices {requested} requested but only "
-                    f"{torch.cuda.device_count()} GPU(s) are visible"
-                )
-            env = {**os.environ, LAUNCH_ENV: "1"}
-            argv = torchrun_argv(
-                requested, passthrough=strip_devices_flag(sys.argv[1:])
-            )
-            os.execvpe(sys.executable, argv, env)
-    context = init_distributed()
-    if context.enabled:
-        if not torch.cuda.is_available():
-            raise SystemExit("multi-process training requires CUDA")
-        torch.cuda.set_device(context.local_rank)
-
-    device = (
-        torch.device("cuda", context.local_rank)
-        if torch.cuda.is_available()
-        else torch.device("cpu")
-    )
-    rank_batch = per_rank_batch_size(args.batch_size, context.world_size)
-    log = make_logger(args.log_file) if context.is_primary else (lambda message: None)
+    log = make_logger(args.log_file)
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.set_float32_matmul_precision("high")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     bf16 = args.bf16 and device.type == "cuda"
     if limit_gpu_memory(args.memory_fraction, device):
-        if context.is_primary:
-            log(f"capping process memory at {args.memory_fraction:.0%} of {device}")
-    if context.enabled:
-        log(
-            f"distributed rank={context.rank}/{context.world_size} "
-            f"device={device} global_batch={args.batch_size} "
-            f"per_rank_batch={rank_batch} accum={args.grad_accum_steps}"
-        )
+        log(f"capping process memory at {args.memory_fraction:.0%} of {device}")
 
     start_step = 0
     best_val_loss = float("inf")
@@ -1265,12 +830,6 @@ def main() -> None:
             f"resuming from {args.resume} step={start_step} "
             f"best_val_loss={best_val_loss:.4f}"
         )
-        if restore_motif_scales(checkpoint, args):
-            log(
-                "restored motif scales: "
-                f"recon={args.motif_recon_scale:.4f} "
-                f"aux={args.motif_aux_scale:.4f}"
-            )
     elif args.model_arch == "perceiver_io":
         model_config = PerceiverIOConfig(
             d_model=args.d_model,
@@ -1307,10 +866,6 @@ def main() -> None:
             dca_variant=args.dca_variant,
             grad_checkpointing=args.grad_checkpointing,
             loss_chunks=args.loss_chunks,
-            motif_head=args.motif,
-            motif_hidden=args.motif_hidden,
-            motif_input=args.motif_input,
-            motif_schema_hash=args.motif_schema_hash,
         )
     else:
         model_config = TransformerConfig(
@@ -1325,196 +880,89 @@ def main() -> None:
             aux_heads=aux_heads,
         )
 
-    if isinstance(model_config, AttentionAutoencoderConfig) and model_config.motif_head:
-        args.motif = True
-
-    model: nn.Module = build_model(model_config).to(device)
-    raw_model: nn.Module = model
+    model = build_model(model_config).to(device)
+    raw_model = model
     model = apply_compile(model, args.compile)
-    model = wrap_ddp(
-        model,
-        context,
-        device=device,
-        find_unused_parameters=args.ddp_find_unused_params,
-    )
-    # Keep dropout and auxiliary masking decorrelated across ranks now that the
-    # model parameters have been constructed identically.
-    torch.manual_seed(args.seed + context.rank)
     content_hidden_fn, encode_views_fn, encode_views_alone_fn = view_helpers(
         raw_model, args
     )
-    n_params = sum(p.numel() for p in raw_model.parameters())
-    attention_backend = select_varlen_backend(
-        is_cuda=device.type == "cuda",
-        dtype=torch.bfloat16 if bf16 else torch.float32,
-        head_dim=args.d_model // args.n_heads,
-    )
+    n_params = sum(p.numel() for p in model.parameters())
     log(
         f"device={device} params={n_params / 1e6:.2f}M bf16={bf16} "
         f"compile={args.compile} flash={FLASH_AVAILABLE} "
-        f"attention={attention_backend} "
         f"grad_checkpointing={getattr(model_config, 'grad_checkpointing', False)} "
         f"loss_chunks={getattr(model_config, 'loss_chunks', 1)}"
     )
-    if attention_backend == "native" and args.dropout > 0:
-        log(
-            f"note: native varlen attention ignores attention dropout "
-            f"(dropout={args.dropout}); residual/FFN dropout still apply"
-        )
     if args.require_flash and not (FLASH_AVAILABLE and device.type == "cuda"):
         raise SystemExit(
             "--require-flash needs CUDA and the flash-attn varlen kernel "
             f"(flash_available={FLASH_AVAILABLE}, device={device.type})"
         )
 
-    optimized_active = optimized_requested(args)
-    train_layout: OptimizedLayout | None = None
-    val_layout: OptimizedLayout | None = None
-    optimized_remote = False
-    if optimized_active:
-        if not args.streaming:
-            raise ValueError("optimized data requires --streaming")
-        train_layout, val_layout, optimized_remote = resolve_optimized_data(
-            args, log=log
-        )
+    train_dir, val_dir = resolve_data_dirs(args, log=log)
+    if args.streaming:
         train_dataset = StreamingWindowDataset(
-            streaming_train_config(
-                args,
-                data_dir="",
-                start_step=start_step,
-                batch_size=rank_batch,
-                rank=context.rank,
-                world_size=context.world_size,
-                optimized=train_layout,
-            )
+            streaming_train_config(args, data_dir=str(train_dir), start_step=start_step)
         )
-        if optimized_remote:
-            assert train_layout.repo is not None
-            repo_id = train_layout.repo
+        if getattr(args, "stream_shards", False):
             weights = dataset_token_weights(
                 args,
-                counts_supplier=lambda: remote_optimized_unigram_counts(
-                    repo_id,
-                    train_layout.source_revision,
+                counts_supplier=lambda: remote_unigram_counts(
+                    args.data_repo,
                     split="train",
-                    motif_schema_hash=train_layout.motif_schema_hash,
-                    repo_revision=train_layout.repo_revision,
-                    read_features=train_layout.read_features,
-                    cache_dir=train_layout.root.as_posix(),
+                    cache_dir=args.stream_shard_cache,
                     log=log,
-                    cache_path=train_layout.root / "unigram_counts.npz",
+                    cache_path=Path(args.stream_shard_cache) / "unigram_counts.npz",
                 ),
             )
         else:
             weights = dataset_token_weights(
                 args,
-                counts_supplier=lambda: optimized_unigram_counts(
-                    train_layout.root,
-                    train_layout.source_revision,
-                    split="train",
-                    motif_schema_hash=train_layout.motif_schema_hash,
-                    read_features=train_layout.read_features,
-                    log=log,
+                counts_supplier=lambda: streaming_unigram_counts(
+                    str(train_dir), log=log
                 ),
             )
         train_dataset.config.unigram_weights = weights
         if weights is not None:
             log(describe_token_weights(args.token_weight_preset, weights))
-        log(f"loading optimized val split from {val_layout.root} ...")
-        val_games = load_optimized_game_pool(
-            val_layout,
-            args.eval_pool_games,
-            prefetch_shards=args.prefetch_shards,
-        )
-        log(
-            f"optimized data repo={train_layout.repo or args.optimized_dir} "
-            f"source_revision={train_layout.source_revision} "
-            f"schema={train_layout.motif_schema_hash} "
-            f"read_features={train_layout.read_features} "
-            f"train_shards={len(getattr(train_dataset, 'shards', []))} "
-            f"val_games={len(val_games)}"
-        )
     else:
-        train_dir, val_dir = resolve_data_dirs(args, log=log)
-        if args.streaming:
-            train_dataset = StreamingWindowDataset(
-                streaming_train_config(
-                    args,
-                    data_dir=str(train_dir),
-                    start_step=start_step,
-                    batch_size=rank_batch,
-                    rank=context.rank,
-                    world_size=context.world_size,
-                )
+        train_dataset = WindowDataset(
+            WindowDatasetConfig(
+                data_dir=str(train_dir),
+                max_seq_len=args.max_seq_len,
+                max_segments=args.max_segments,
+                masking=masking_config(args),
+                full_reconstruction_weights=full_reconstruction_weights(args),
             )
-            if getattr(args, "stream_shards", False):
-                weights = dataset_token_weights(
-                    args,
-                    counts_supplier=lambda: remote_unigram_counts(
-                        args.data_repo,
-                        split="train",
-                        cache_dir=args.stream_shard_cache,
-                        log=log,
-                        cache_path=Path(args.stream_shard_cache) / "unigram_counts.npz",
-                    ),
-                )
-            else:
-                weights = dataset_token_weights(
-                    args,
-                    counts_supplier=lambda: streaming_unigram_counts(
-                        str(train_dir), log=log
-                    ),
-                )
-            train_dataset.config.unigram_weights = weights
-            if weights is not None:
-                log(describe_token_weights(args.token_weight_preset, weights))
-        else:
-            train_dataset = WindowDataset(
-                WindowDatasetConfig(
-                    data_dir=str(train_dir),
-                    max_seq_len=args.max_seq_len,
-                    max_segments=args.max_segments,
-                    p_single=args.p_single,
-                    p_few=args.p_few,
-                    masking=masking_config(args),
-                    full_reconstruction_weights=full_reconstruction_weights(args),
-                    rank=context.rank,
-                    world_size=context.world_size,
-                )
-            )
-            weights = dataset_token_weights(
-                args, counts_supplier=lambda: unigram_counts(train_dataset.games)
-            )
-            train_dataset.config.unigram_weights = weights
-            if weights is not None:
-                log(describe_token_weights(args.token_weight_preset, weights))
-        log(f"loading val split from {val_dir} ...")
-        val_games = load_game_pool(
-            Path(val_dir),
-            args.eval_pool_games,
-            prefetch_shards=args.prefetch_shards,
         )
-        log(
-            f"loaded {len(val_games)} val games "
-            f"(pool cap={args.eval_pool_games}, "
-            f"prefetch_shards={args.prefetch_shards})"
+        weights = dataset_token_weights(
+            args, counts_supplier=lambda: unigram_counts(train_dataset.games)
         )
-    val_feature_fields: dict = {}
-    if optimized_active:
-        assert val_layout is not None
-        val_feature_fields = {
-            "motif_schema_hash": val_layout.motif_schema_hash,
-            "read_features": val_layout.read_features,
-        }
-    val_dataset = WindowDataset(
-        validation_dataset_config(args, val_games, val_feature_fields)
+        train_dataset.config.unigram_weights = weights
+        if weights is not None:
+            log(describe_token_weights(args.token_weight_preset, weights))
+    log(f"loading val split from {val_dir} ...")
+    val_games = load_game_pool(
+        Path(val_dir),
+        args.eval_pool_games,
+        prefetch_shards=args.prefetch_shards,
     )
-    if optimized_active:
-        log(
-            f"optimized train shards={len(getattr(train_dataset, 'shards', []))} "
-            f"val games={len(val_dataset)}"
+    log(
+        f"loaded {len(val_games)} val games "
+        f"(pool cap={args.eval_pool_games}, "
+        f"prefetch_shards={args.prefetch_shards})"
+    )
+    val_dataset = WindowDataset(
+        WindowDatasetConfig(
+            games=val_games,
+            max_seq_len=args.max_seq_len,
+            max_segments=args.max_segments,
+            masking=masking_config(args),
+            seed=args.seed,
+            full_reconstruction_weights=full_reconstruction_weights(args),
         )
-    elif getattr(args, "stream_shards", False):
+    )
+    if getattr(args, "stream_shards", False):
         shards = getattr(train_dataset, "shards", [])
         log(f"train shards={len(shards)} (lazy fetch) val games={len(val_dataset)}")
     else:
@@ -1533,33 +981,7 @@ def main() -> None:
             f"{sum(ids.size for ids in retrieval_benchmark.strategic_queries.values())}"
         )
 
-    optimized_metadata = None
-    if optimized_active:
-        assert train_layout is not None and val_layout is not None
-        if optimized_remote:
-            assert train_layout.repo is not None
-            train_shards = list_optimized_shards(
-                train_layout.repo,
-                train_layout.source_revision,
-                "train",
-                motif_schema_hash=train_layout.motif_schema_hash,
-                repo_revision=train_layout.repo_revision,
-            )
-            train_provenance = summarize_optimized_shards(train_shards)
-        else:
-            train_provenance = collect_optimized_provenance(train_layout)
-        val_provenance = collect_optimized_provenance(val_layout)
-        optimized_metadata = {
-            "repo": train_layout.repo,
-            "repo_revision": train_layout.repo_revision,
-            "dir": args.optimized_dir,
-            "source_revision": train_layout.source_revision,
-            "motif_schema_hash": train_layout.motif_schema_hash,
-            "read_features": train_layout.read_features,
-            "train": train_provenance,
-            "val": val_provenance,
-        }
-    elif getattr(args, "stream_shards", False):
+    if getattr(args, "stream_shards", False):
         remote_shards = getattr(train_dataset, "remote_shards", [])
         train_provenance = {
             "remote_repo": args.data_repo,
@@ -1570,15 +992,14 @@ def main() -> None:
             "total_bytes": sum(size for _, size in remote_shards),
             "total_games": 0,
         }
-        val_provenance = collect_data_provenance(Path(val_dir))
     else:
         train_provenance = collect_data_provenance(Path(train_dir))
-        val_provenance = collect_data_provenance(Path(val_dir))
+    val_provenance = collect_data_provenance(Path(val_dir))
     git_commit = get_git_commit()
 
     tracking_uri = resolve_tracking_uri(args.mlflow_uri)
     tracker = MLflowTracker(
-        enabled=tracking_uri is not None and context.is_primary,
+        enabled=tracking_uri is not None,
         tracking_uri=tracking_uri,
         experiment=args.mlflow_experiment,
         run_name=args.run_name,
@@ -1599,11 +1020,10 @@ def main() -> None:
             train_provenance=train_provenance,
             val_provenance=val_provenance,
             git_commit=git_commit,
-            optimized=optimized_metadata,
         )
 
     def upload(path: Path, remote_name: str, step: int, best_loss: float) -> None:
-        if not context.is_primary or not args.upload_bucket:
+        if not args.upload_bucket:
             return
         metadata = make_metadata(step, best_loss)
         upload_checkpoint(
@@ -1626,7 +1046,7 @@ def main() -> None:
     pin_memory = not args.no_pin_memory and device.type == "cuda"
     train_loader = DataLoader(
         train_dataset,
-        batch_size=rank_batch,
+        batch_size=args.batch_size,
         shuffle=not args.streaming,
         num_workers=args.num_workers,
         collate_fn=collate_windows,
@@ -1637,7 +1057,7 @@ def main() -> None:
     )
     val_loader = DataLoader(
         val_dataset,
-        batch_size=rank_batch,
+        batch_size=args.batch_size,
         shuffle=False,
         num_workers=args.num_workers,
         collate_fn=collate_windows,
@@ -1689,8 +1109,6 @@ def main() -> None:
     latest_metrics: dict = {}
 
     def save_last_checkpoint(step: int) -> None:
-        if not context.is_primary:
-            return
         path = checkpoint_dir / "last.pt"
         save_extra = {
             "optimizer_state": optimizer.state_dict(),
@@ -1698,14 +1116,6 @@ def main() -> None:
             "best_val_loss": best_val_loss,
             "token_weight_preset": args.token_weight_preset,
             "token_weights": None if weights is None else weights.tolist(),
-            "motif_scales": (
-                None
-                if loss_config.motif is None
-                else {
-                    "recon": float(loss_config.motif.recon_scale),
-                    "aux": float(loss_config.motif.aux_scale),
-                }
-            ),
         }
         if latest_eval is not None:
             save_extra["full_eval"] = {
@@ -1725,27 +1135,7 @@ def main() -> None:
 
     start = time.time()
     loss_config = auxiliary_config(args)
-    if args.motif and args.motif_calibrate_batches > 0:
-        loss_config = calibrate_motif_scales(
-            model,
-            val_loader,
-            loss_config,
-            device,
-            args.motif_calibrate_batches,
-            context=context,
-            log=log,
-        )
-    if loss_config.motif is not None:
-        log(
-            "motif scales: "
-            f"recon={loss_config.motif.recon_scale:.4f} "
-            f"aux={loss_config.motif.aux_scale:.4f} "
-            f"alpha={loss_config.motif.alpha:.3f} "
-            f"warmup={loss_config.motif.alpha_warmup}"
-        )
-    target_generator = torch.Generator(device=device).manual_seed(
-        args.seed + context.rank
-    )
+    target_generator = torch.Generator(device=device).manual_seed(args.seed)
     log(
         "masking weights: "
         f"rect={args.p_rect:.2f} skip_gram={args.p_skip_gram:.2f} "
@@ -1785,17 +1175,13 @@ def main() -> None:
                 train_iter = iter(train_loader)
                 batch = next(train_iter)
             micro_batches.append(
-                move_batch_to_device(batch, device, non_blocking=pin_memory)
+                {k: v.to(device, non_blocking=pin_memory) for k, v in batch.items()}
             )
 
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
-        for index, batch in enumerate(micro_batches):
-            sync = gradient_sync_context(
-                model,
-                accumulate=context.enabled and index < len(micro_batches) - 1,
-            )
-            with sync, autocast():
+        for batch in micro_batches:
+            with autocast():
                 loss, components = compute_training_loss(
                     model,
                     batch,
@@ -1819,52 +1205,15 @@ def main() -> None:
         optimizer.step()
         scheduler.step()
 
-        if (
-            args.grad_probe_every > 0
-            and step % args.grad_probe_every == 0
-            and context.is_primary
-            and loss_config.motif is not None
-            and loss_config.motif.alpha_at(step) > 0
-        ):
-            # The step already consumed these gradients; releasing them leaves
-            # room for the probe's own graph.
-            optimizer.zero_grad(set_to_none=True)
-            probe_metrics = gradient_balance(
-                raw_model,
-                micro_batches[0],
-                loss_config,
-                step,
-                max_rows=args.grad_probe_rows,
-                bf16=bf16,
-            )
-            log(
-                f"step={step} "
-                + " ".join(
-                    f"grad_{key}={value:.4g}"
-                    for key, value in sorted(probe_metrics.items())
-                )
-            )
-            tracker.log_metrics(
-                {f"grad_{key}": value for key, value in probe_metrics.items()},
-                step=step,
-            )
-
         if step % args.log_every == 0:
             elapsed = time.time() - start
-            tokens_per_step = (
-                global_batch_size(args.batch_size, accum_steps) * args.max_seq_len
-            )
+            tokens_per_step = args.batch_size * accum_steps * args.max_seq_len
+            avg_loss = running_loss / running_count
             tokens_per_second = tokens_per_step * args.log_every / elapsed
-            local_means = {
-                "loss": running_loss / running_count,
-                **{
-                    f"{key}_loss": value / running_count
-                    for key, value in running_components.items()
-                },
+            component_means = {
+                f"{key}_loss": value / running_count
+                for key, value in running_components.items()
             }
-            means = average_scalars(local_means, context, device)
-            avg_loss = means.pop("loss")
-            component_means = means
             log(
                 f"step={step} loss={avg_loss:.4f} "
                 + " ".join(
@@ -1887,41 +1236,39 @@ def main() -> None:
             if nce_guard is not None and "nce_loss" in component_means:
                 nce_value = component_means["nce_loss"]
                 if nce_guard.update(nce_value):
-                    if context.is_primary:
-                        log(
-                            f"step={step} NCE collapse guard tripped: "
-                            f"nce_loss={nce_value:.4f} "
-                            f"threshold={args.nce_guard_threshold} "
-                            f"patience={args.nce_guard_patience}; stopping"
-                        )
-                        sentinel = checkpoint_dir / "NCE_COLLAPSE"
-                        sentinel.write_text(
-                            json.dumps(
-                                {
-                                    "step": step,
-                                    "nce_loss": nce_value,
-                                    "threshold": args.nce_guard_threshold,
-                                    "patience": args.nce_guard_patience,
-                                }
-                            )
-                            + "\n",
-                            encoding="utf-8",
-                        )
-                        emergency = checkpoint_dir / "nce_guard.pt"
-                        save_checkpoint(
-                            emergency,
-                            raw_model,
-                            model_config,
-                            step,
+                    log(
+                        f"step={step} NCE collapse guard tripped: "
+                        f"nce_loss={nce_value:.4f} "
+                        f"threshold={args.nce_guard_threshold} "
+                        f"patience={args.nce_guard_patience}; stopping"
+                    )
+                    sentinel = checkpoint_dir / "NCE_COLLAPSE"
+                    sentinel.write_text(
+                        json.dumps(
                             {
-                                "optimizer_state": optimizer.state_dict(),
-                                "scheduler_state": scheduler.state_dict(),
-                                "best_val_loss": best_val_loss,
-                            },
+                                "step": step,
+                                "nce_loss": nce_value,
+                                "threshold": args.nce_guard_threshold,
+                                "patience": args.nce_guard_patience,
+                            }
                         )
-                        log(f"saved NCE guard checkpoint to {emergency}")
-                        tracker.end()
-                    barrier(context)
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    emergency = checkpoint_dir / "nce_guard.pt"
+                    save_checkpoint(
+                        emergency,
+                        raw_model,
+                        model_config,
+                        step,
+                        {
+                            "optimizer_state": optimizer.state_dict(),
+                            "scheduler_state": scheduler.state_dict(),
+                            "best_val_loss": best_val_loss,
+                        },
+                    )
+                    log(f"saved NCE guard checkpoint to {emergency}")
+                    tracker.end()
                     return
             running_loss = 0.0
             running_count = 0
@@ -1936,9 +1283,7 @@ def main() -> None:
         )
         if actions.save_before_eval:
             save_last_checkpoint(step)
-        if actions.evaluate and not context.is_primary:
-            barrier(context)
-        if actions.evaluate and context.is_primary:
+        if actions.evaluate:
             val_loss, val_acc = evaluate(
                 model,
                 val_loader,
@@ -1988,35 +1333,6 @@ def main() -> None:
             log(f"step={step} token_rank_effective={token_rank:.2f}")
             extras["token_rank_effective"] = token_rank
             tracker.log_metrics({"token_rank_effective": token_rank}, step=step)
-            if loss_config.motif is not None and args.motif_probe_batches > 0:
-                probe_batches = []
-                for index, batch in enumerate(val_loader):
-                    if index >= args.motif_probe_batches:
-                        break
-                    probe_batches.append(
-                        move_batch_to_device(batch, device, non_blocking=pin_memory)
-                    )
-                motif_metrics = motif_probe(raw_model, probe_batches, device, bf16=bf16)
-                log(
-                    f"step={step} "
-                    + " ".join(
-                        f"motif_probe_{key}={value:.4f}"
-                        for key, value in sorted(motif_metrics.items())
-                    )
-                )
-                extras.update(
-                    {
-                        f"motif_probe_{key}": value
-                        for key, value in motif_metrics.items()
-                    }
-                )
-                tracker.log_metrics(
-                    {
-                        f"motif_probe_{key}": float(value)
-                        for key, value in motif_metrics.items()
-                    },
-                    step=step,
-                )
             if retrieval_benchmark is not None:
                 retrieval_metrics = evaluate_retrieval(
                     raw_model,
@@ -2050,7 +1366,7 @@ def main() -> None:
                     val_games,
                     device,
                     windows=args.eval_batches,
-                    batch_size=rank_batch,
+                    batch_size=args.batch_size,
                     max_seq_len=args.max_seq_len,
                     max_segments=args.max_segments,
                     pool_size=args.eval_pool_size,
@@ -2162,7 +1478,6 @@ def main() -> None:
                 )
                 log(f"saved best checkpoint to {path} (val_loss={val_loss:.4f})")
                 upload(path, f"best_step{step}", step, best_val_loss)
-            barrier(context)
 
         if actions.save_after_eval:
             save_last_checkpoint(step)

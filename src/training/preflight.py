@@ -16,7 +16,6 @@ REQUIRED_MODULES: tuple[str, ...] = (
     "huggingface_hub",
     "matplotlib",
     "mlflow",
-    "numba",
     "numpy",
     "pyarrow",
     "torch",

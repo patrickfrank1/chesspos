@@ -23,8 +23,8 @@ class MaskingConfig:
     p_random: float = 0.0
     p_board: float = 0.0
     p_span: float = 0.0
-    p_rect: float = 0.3
-    p_skip_gram: float = 0.7
+    p_rect: float = 0.34
+    p_skip_gram: float = 0.66
     random_rate: float = 0.15
     mask_replace_prob: float = 0.8
     random_replace_prob: float = 0.1
@@ -32,15 +32,11 @@ class MaskingConfig:
     max_span: int = 4
     board_span: int = 4
     rect_min_rate: float = 0.30
-    rect_max_rate: float = 0.70
+    rect_max_rate: float = 0.50
     rect_min_side: int = 2
     rect_max_side: int = 4
     rect_synchronize: bool = True
-    # ``None`` samples the visible fraction uniformly from the range below;
-    # a float keeps the old fixed-rate behaviour for tests and ablations.
-    skip_gram_unmask_rate: float | None = None
-    skip_gram_min_visible: float = 0.10
-    skip_gram_max_visible: float = 0.50
+    skip_gram_unmask_rate: float = 0.10
     min_context_segments: int = 8
     mode_weights: dict[str, float] = field(
         default_factory=lambda: {
@@ -57,14 +53,8 @@ class MaskingConfig:
             raise ValueError("rectangle mask rates must satisfy 0 < min <= max < 1")
         if not 1 <= self.rect_min_side <= self.rect_max_side <= 8:
             raise ValueError("rectangle sides must satisfy 1 <= min <= max <= 8")
-        if self.skip_gram_unmask_rate is not None and not (
-            0 < self.skip_gram_unmask_rate < 1
-        ):
-            raise ValueError(
-                "skip_gram_unmask_rate must be None or satisfy 0 < rate < 1"
-            )
-        if not 0 < self.skip_gram_min_visible <= self.skip_gram_max_visible < 1:
-            raise ValueError("skip-gram visible rates must satisfy 0 < min <= max < 1")
+        if not 0 < self.skip_gram_unmask_rate < 0.30:
+            raise ValueError("skip_gram_unmask_rate must satisfy 0 < rate < 0.30")
         return
 
 
@@ -249,16 +239,10 @@ def _skip_gram_mode(
     count = len(bounds)
     if count <= 1:
         return []
-    if config.skip_gram_unmask_rate is None:
-        rate = float(
-            rng.uniform(
-                config.skip_gram_min_visible,
-                config.skip_gram_max_visible,
-            )
-        )
-    else:
-        rate = config.skip_gram_unmask_rate
-    visible = max(1, min(count - 1, int(rate * count)))
+    visible = max(
+        1,
+        min(count - 1, int(config.skip_gram_unmask_rate * count)),
+    )
     visible_indices = set(rng.choice(count, size=visible, replace=False).tolist())
     positions: list[int] = []
     for index, (start, end) in enumerate(bounds):

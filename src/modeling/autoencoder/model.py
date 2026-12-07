@@ -11,12 +11,6 @@ from src.modeling.autoencoder.bottleneck import AttentionBottleneck
 from src.modeling.autoencoder.config import AttentionAutoencoderConfig
 from src.modeling.autoencoder.decoder import LatentDecoder
 from src.modeling.autoencoder.encoder import SequenceEncoder
-from src.modeling.autoencoder.motif_readout import (
-    MetadataHeads,
-    MotifPredictions,
-    MotifReadout,
-    predict_motifs,
-)
 from src.modeling.masking import IGNORE_INDEX
 from src.modeling.varlen import flatten_valid
 
@@ -29,30 +23,6 @@ def restoration_targets(tokens: torch.Tensor, targets: torch.Tensor) -> torch.Te
     reconstructs the full gold sequence.
     """
     return torch.where(targets.ne(IGNORE_INDEX), targets, tokens)
-
-
-def pool_position_hidden(
-    hidden: torch.Tensor,
-    segment_ids: torch.Tensor,
-    padding_mask: torch.Tensor,
-) -> torch.Tensor:
-    """Mean-pool each position's tokens into ``[batch, positions, width]``.
-
-    ``segment_ids`` assigns every valid token to its position slot; padded
-    tokens are weighted out. Slots with no valid tokens stay at zero.
-    """
-    batch, tokens, width = hidden.shape
-    n_max = max(1, int(segment_ids.max().item()))
-    weight = padding_mask.to(hidden.dtype)
-    flat = hidden.reshape(batch * tokens, width) * weight.reshape(-1, 1)
-    segments = segment_ids.clamp(0, n_max - 1)
-    offsets = torch.arange(batch, device=hidden.device).unsqueeze(1) * n_max
-    index = (offsets + segments).reshape(-1)
-    pooled = hidden.new_zeros(batch * n_max, width)
-    pooled.index_add_(0, index, flat)
-    counts = hidden.new_zeros(batch * n_max)
-    counts.index_add_(0, index, weight.reshape(-1))
-    return (pooled / counts.clamp_min(1.0).unsqueeze(1)).reshape(batch, n_max, width)
 
 
 class AttentionAutoencoderModel(nn.Module):
@@ -74,31 +44,6 @@ class AttentionAutoencoderModel(nn.Module):
         )
         self.decoder = LatentDecoder(config)
         self.head = nn.Linear(config.d_model, config.vocab_size)
-        motif_input_dim = (
-            config.d_model if config.motif_input == "position" else config.latent_dim
-        )
-        self.motif = (
-            MotifReadout(
-                motif_input_dim,
-                config.motif_hidden,
-                config.n_segments,
-                dropout=config.dropout,
-            )
-            if config.motif_head
-            else None
-        )
-        self.metadata_heads = (
-            MetadataHeads(config.latent_dim) if config.motif_head else None
-        )
-        if (
-            self.motif is not None
-            and config.motif_schema_hash is not None
-            and config.motif_schema_hash != self.motif.schema.hash
-        ):
-            raise ValueError(
-                "motif_schema_hash does not match the built motif schema: "
-                f"{config.motif_schema_hash} != {self.motif.schema.hash}"
-            )
         return
 
     @property
@@ -116,40 +61,6 @@ class AttentionAutoencoderModel(nn.Module):
             padding_mask = tokens.ne(PAD)
         hidden = self.encoder(tokens, segment_ids, padding_mask)
         return self.bottleneck(hidden, padding_mask)
-
-    def encode_positions(
-        self,
-        tokens: torch.Tensor,
-        segment_ids: torch.Tensor,
-        padding_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Encode a window into one pooled hidden vector per position."""
-        if padding_mask is None:
-            padding_mask = tokens.ne(PAD)
-        hidden = self.encoder(tokens, segment_ids, padding_mask)
-        return pool_position_hidden(hidden, segment_ids, padding_mask)
-
-    def predict_motifs(
-        self,
-        features: torch.Tensor,
-        segment_ids: torch.Tensor,
-    ) -> MotifPredictions:
-        """Run the motif readout on the latent or on per-position features."""
-        if self.motif is None:
-            raise ValueError("model was built without a motif head")
-        expected = 3 if self.config.motif_input == "position" else 2
-        if features.ndim != expected:
-            raise ValueError(
-                f"motif_input={self.config.motif_input!r} expects a "
-                f"{expected}-dimensional feature tensor, got {features.ndim}"
-            )
-        return predict_motifs(self.motif, features, segment_ids)
-
-    def predict_metadata(self, latent: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Predict game-level result/Elo/plies from the window latent."""
-        if self.metadata_heads is None:
-            raise ValueError("model was built without metadata heads")
-        return self.metadata_heads(latent)
 
     def decode(
         self,
@@ -263,17 +174,12 @@ class AttentionAutoencoderModel(nn.Module):
     ) -> dict[str, torch.Tensor | int]:
         if padding_mask is None:
             padding_mask = tokens.ne(PAD)
-        encoder_hidden = self.encoder(tokens, segment_ids, padding_mask)
-        latent = self.bottleneck(encoder_hidden, padding_mask)
+        latent = self.encode_latent(tokens, segment_ids, padding_mask)
         hidden = self.decode(latent, tokens, segment_ids, padding_mask)
         output: dict[str, torch.Tensor | int] = {
             "latent": latent,
             "hidden_states": hidden,
         }
-        if self.config.motif_head and self.config.motif_input == "position":
-            output["position_hidden"] = pool_position_hidden(
-                encoder_hidden, segment_ids, padding_mask
-            )
         if targets is None:
             output["logits"] = self.head(hidden)
             return output

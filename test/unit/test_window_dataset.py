@@ -378,10 +378,10 @@ class TestModeAssignment:
         with when("the mode pattern is built"):
             pattern = build_mode_pattern(masking)
 
-        with then("the period-50 pattern is 15 rect and 35 skip-gram"):
+        with then("the period-50 pattern is 17 rect and 33 skip-gram"):
             assert len(pattern) == 50
-            assert pattern.count("rect") == 15
-            assert pattern.count("skip_gram") == 35
+            assert pattern.count("rect") == 17
+            assert pattern.count("skip_gram") == 33
         return
 
     def test_mode_pattern_reflects_explicit_probabilities(self):

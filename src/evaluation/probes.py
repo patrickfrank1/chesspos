@@ -34,7 +34,6 @@ from src.training.window_dataset import (
     WindowDataset,
     WindowDatasetConfig,
     collate_windows,
-    move_batch_to_device,
 )
 
 SLOT_CONTENT_BOUNDS = (EMPTY, TURN_WHITE)
@@ -85,7 +84,9 @@ def select_window_batches(
     batches = []
     for start in range(0, len(indices), batch_size):
         samples = [dataset[int(i)] for i in indices[start : start + batch_size]]
-        batches.append(move_batch_to_device(collate_windows(samples), device))
+        batches.append(
+            {key: value.to(device) for key, value in collate_windows(samples).items()}
+        )
     return batches
 
 
@@ -341,9 +342,12 @@ def embed_segments_at_depth(
     enabled = (device.type == "cuda") if bf16 is None else bf16
     vectors = []
     for start in range(0, len(segments), batch_size):
-        batch = move_batch_to_device(
-            collate_segments(segments[start : start + batch_size]), device
-        )
+        batch = {
+            key: value.to(device)
+            for key, value in collate_segments(
+                segments[start : start + batch_size]
+            ).items()
+        }
         with torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=enabled
         ):
