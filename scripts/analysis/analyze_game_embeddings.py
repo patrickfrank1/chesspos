@@ -42,6 +42,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pca-components", type=int, default=50)
     parser.add_argument("--min-cluster-size", type=int, default=200)
     parser.add_argument("--min-samples", type=int, default=20)
+    parser.add_argument(
+        "--hdbscan-sample",
+        type=int,
+        default=20000,
+        help="Maximum points used to fit HDBSCAN; all points are assigned to centroids",
+    )
     parser.add_argument("--umap-neighbors", type=int, default=30)
     parser.add_argument("--umap-min-dist", type=float, default=0.05)
     parser.add_argument(
@@ -244,16 +250,37 @@ def main() -> int:
         flush=True,
     )
 
+    rng = np.random.default_rng(args.seed)
+    cluster_rows = np.arange(values.shape[0])
+    if cluster_rows.size > args.hdbscan_sample:
+        cluster_rows = np.sort(
+            rng.choice(cluster_rows, size=args.hdbscan_sample, replace=False)
+        )
     clusterer = HDBSCAN(
         min_cluster_size=args.min_cluster_size,
         min_samples=args.min_samples,
         cluster_selection_method="eom",
     )
-    clusters = clusterer.fit_predict(reduced).astype(np.int32)
-    noise_fraction = float((clusters == -1).mean())
+    sample_clusters = clusterer.fit_predict(reduced[cluster_rows]).astype(np.int32)
+    noise_fraction = float((sample_clusters == -1).mean())
+    cluster_ids = sorted(
+        int(value) for value in set(sample_clusters.tolist()) if value >= 0
+    )
+    if cluster_ids:
+        centroids = np.stack(
+            [
+                reduced[cluster_rows][sample_clusters == cluster].mean(axis=0)
+                for cluster in cluster_ids
+            ]
+        )
+        neighbours = NearestNeighbors(n_neighbors=1, metric="euclidean").fit(centroids)
+        _, assignment = neighbours.kneighbors(reduced)
+        clusters = np.asarray(cluster_ids, dtype=np.int32)[assignment[:, 0]]
+    else:
+        clusters = np.full(values.shape[0], -1, dtype=np.int32)
     print(
-        f"HDBSCAN: {len(set(clusters.tolist())) - (1 if -1 in clusters else 0)} "
-        f"clusters, noise={noise_fraction:.3f}",
+        f"HDBSCAN: {len(cluster_ids)} clusters, noise={noise_fraction:.3f} "
+        f"(fit on {cluster_rows.size} points)",
         flush=True,
     )
 
