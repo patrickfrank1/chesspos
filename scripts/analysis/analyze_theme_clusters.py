@@ -385,27 +385,32 @@ def main() -> int:
         },
         "kmeans": {},
     }
-    hdbscan_prevalence = _cluster_prevalence(
-        hdbscan_profile, profile_labels, centroid_ids.max() + 1
-    )
-    hdbscan_scores = hdbscan_prevalence[hdbscan_eval]
-    hdbscan_metrics = _theme_metrics(hdbscan_scores, eval_labels, themes, "hdbscan_")
-    hdbscan_metrics.to_csv(output_dir / "theme_metrics_hdbscan.csv", index=False)
-    _cluster_table(hdbscan_labels, discovery_labels, themes).to_csv(
-        output_dir / "clusters_hdbscan.csv", index=False
-    )
-    results["hdbscan"].update(_summarise(hdbscan_metrics, "hdbscan_"))
-    results["hdbscan"]["theme_nmi"] = _theme_nmi(
-        hdbscan_labels, discovery_labels, themes
-    )
-    results["hdbscan"]["theme_ari"] = _theme_ari(
-        hdbscan_labels, discovery_labels, themes
-    )
-    print(
-        f"HDBSCAN macro AUROC={results['hdbscan']['macro_auroc']:.4f} "
-        f"macro PR-AUC={results['hdbscan']['macro_pr_auc']:.4f}",
-        flush=True,
-    )
+    if ids:
+        hdbscan_prevalence = _cluster_prevalence(
+            hdbscan_profile, profile_labels, centroid_ids.max() + 1
+        )
+        hdbscan_scores = hdbscan_prevalence[hdbscan_eval]
+        hdbscan_metrics = _theme_metrics(
+            hdbscan_scores, eval_labels, themes, "hdbscan_"
+        )
+        hdbscan_metrics.to_csv(output_dir / "theme_metrics_hdbscan.csv", index=False)
+        _cluster_table(hdbscan_labels, discovery_labels, themes).to_csv(
+            output_dir / "clusters_hdbscan.csv", index=False
+        )
+        results["hdbscan"].update(_summarise(hdbscan_metrics, "hdbscan_"))
+        results["hdbscan"]["theme_nmi"] = _theme_nmi(
+            hdbscan_labels, discovery_labels, themes
+        )
+        results["hdbscan"]["theme_ari"] = _theme_ari(
+            hdbscan_labels, discovery_labels, themes
+        )
+        print(
+            f"HDBSCAN macro AUROC={results['hdbscan']['macro_auroc']:.4f} "
+            f"macro PR-AUC={results['hdbscan']['macro_pr_auc']:.4f}",
+            flush=True,
+        )
+    else:
+        results["hdbscan"]["note"] = "no density clusters; every sample point is noise"
 
     for n_clusters in [int(value) for value in args.kmeans_clusters.split(",")]:
         model = MiniBatchKMeans(
