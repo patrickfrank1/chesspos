@@ -4,12 +4,15 @@ Windows in a batch hold one game each plus a PAD tail, and attention must
 never cross rows. Instead of a boolean S x S mask (which disables PyTorch's
 flash kernel), the valid tokens are flattened into one contiguous stream and
 each row becomes a "sequence" delimited by cumulative offsets (cu_seqlens).
-On CUDA the flash-attn kernel handles the whole batch in one call; elsewhere
-the same computation runs as a per-segment SDPA loop, so CPU training and
-tests exercise the identical code path.
+On CUDA a fused varlen kernel handles the whole batch in one call:
+``flash-attn`` when it is installed, otherwise torch's native
+``varlen_attn``. Elsewhere the same computation runs as a per-segment SDPA
+loop, so CPU training and tests exercise the identical math.
 """
 
 from __future__ import annotations
+
+import os
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +24,61 @@ try:  # pragma: no cover - exercised only on CUDA hosts with flash-attn
     FLASH_AVAILABLE = True
 except ImportError:
     FLASH_AVAILABLE = False
+
+try:  # pragma: no cover - depends on the installed torch version
+    # Torch ships its own varlen FlashAttention kernel since 2.5; on 2.14 it
+    # supports Blackwell (sm_120) training, unlike the flash-attn 2.x wheels.
+    from torch.nn.attention.varlen import varlen_attn as native_varlen_attn
+
+    NATIVE_VARLEN_AVAILABLE = True
+except ImportError:  # pragma: no cover - older torch
+    native_varlen_attn = None
+    NATIVE_VARLEN_AVAILABLE = False
+
+# FlashAttention-4 (CuTe DSL) is opt-in: it is a beta with a different API and
+# no attention dropout, and importing cutlass is expensive.
+if os.environ.get("CHESSPOS_FLASH_ATTN4") == "1":
+    try:  # pragma: no cover - only on CUDA hosts with flash-attn-4 installed
+        from flash_attn.cute import (  # ty: ignore[import-not-found]
+            flash_attn_varlen_func as flash_attn4_varlen_func,
+        )
+
+        FLASH_ATTN4_AVAILABLE = True
+    except ImportError:  # pragma: no cover - optional dependency
+        flash_attn4_varlen_func = None
+        FLASH_ATTN4_AVAILABLE = False
+else:
+    flash_attn4_varlen_func = None
+    FLASH_ATTN4_AVAILABLE = False
+
+
+def select_varlen_backend(
+    *,
+    is_cuda: bool,
+    dtype: torch.dtype,
+    head_dim: int,
+    flash_available: bool | None = None,
+    native_available: bool | None = None,
+    flash4_available: bool | None = None,
+) -> str:
+    """Pick the attention kernel for the current tensors.
+
+    FlashAttention-4 (opt-in) wins when enabled, then ``flash-attn``, then
+    torch's native varlen kernel, and the portable per-segment SDPA loop is the
+    last resort for CPU and float32 tensors.
+    """
+    flash = FLASH_AVAILABLE if flash_available is None else flash_available
+    native = NATIVE_VARLEN_AVAILABLE if native_available is None else native_available
+    flash4 = FLASH_ATTN4_AVAILABLE if flash4_available is None else flash4_available
+    if not is_cuda or dtype not in (torch.float16, torch.bfloat16) or head_dim % 8 != 0:
+        return "sdpa"
+    if flash4:
+        return "flash_attn4"
+    if flash:
+        return "flash_attn"
+    if native:
+        return "native"
+    return "sdpa"
 
 
 def cu_seqlens(padding_mask: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -131,13 +189,31 @@ def varlen_attention(
     if max_seqlen_k is None:
         max_seqlen_k = max_seqlen_q
     flash_dtypes = (torch.float16, torch.bfloat16)
-    if (  # pragma: no cover - requires CUDA
-        FLASH_AVAILABLE
-        and q.is_cuda
-        and q.dtype in flash_dtypes
-        and k.dtype in flash_dtypes
-        and v.dtype in flash_dtypes
-    ):
+    backend = select_varlen_backend(
+        is_cuda=q.is_cuda,
+        dtype=q.dtype,
+        head_dim=q.shape[-1],
+        flash_available=FLASH_AVAILABLE,
+        native_available=NATIVE_VARLEN_AVAILABLE,
+        flash4_available=FLASH_ATTN4_AVAILABLE,
+    )
+    if (
+        backend == "flash_attn4" and k.dtype in flash_dtypes and v.dtype in flash_dtypes
+    ):  # pragma: no cover - requires CUDA and flash-attn-4
+        assert flash_attn4_varlen_func is not None
+        return flash_attn4_varlen_func(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            cu_seqlens_q=cu_seqlens_q.to(torch.int32),
+            cu_seqlens_k=cu_seqlens_k.to(torch.int32),
+            max_seqlen_q=int(max_seqlen_q),
+            max_seqlen_k=int(max_seqlen_k),
+            causal=False,
+        )
+    if (
+        backend == "flash_attn" and k.dtype in flash_dtypes and v.dtype in flash_dtypes
+    ):  # pragma: no cover - requires CUDA
         return flash_attn_varlen_func(
             q,
             k,
@@ -149,6 +225,19 @@ def varlen_attention(
             dropout_p=dropout_p,
             causal=False,
         )
+    if backend == "native" and k.dtype in flash_dtypes and v.dtype in flash_dtypes:
+        assert native_varlen_attn is not None
+        result = native_varlen_attn(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            cu_seqlens_q.to(torch.int32),
+            cu_seqlens_k.to(torch.int32),
+            int(max_seqlen_q),
+            int(max_seqlen_k),
+        )
+        assert isinstance(result, torch.Tensor)
+        return result
     outputs = []
     starts_q = cu_seqlens_q[:-1].tolist()
     ends_q = cu_seqlens_q[1:].tolist()

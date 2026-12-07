@@ -24,6 +24,7 @@ from src.evaluation.retrieval import effective_rank
 from src.modeling.factory import ModelConfig
 from src.modeling.interfaces import TrainableModel
 from src.modeling.masking import IGNORE_INDEX
+from src.training.window_dataset import move_batch_to_device
 
 
 def use_fused_adamw(device: torch.device) -> bool:
@@ -36,9 +37,13 @@ def apply_compile(model: torch.nn.Module, enabled: bool) -> torch.nn.Module:
 
     ``dynamic=True`` lets the varlen valid-token count vary across batches
     without triggering a recompilation for every new shape.
+    ``capture_scalar_outputs`` keeps the autoencoder's ``n_supervised``
+    ``.item()`` inside the graph; without it Dynamo breaks the graph and
+    synchronizes with the host on every forward.
     """
     if not enabled:
         return model
+    torch._dynamo.config.capture_scalar_outputs = True
     # torch.compile returns an OptimizedModule; the stubs only model a Callable.
     return cast(nn.Module, torch.compile(model, dynamic=True))
 
@@ -304,7 +309,7 @@ def evaluate(
     for i, batch in enumerate(loader):
         if i >= max_batches:
             break
-        batch = {k: v.to(device) for k, v in batch.items()}
+        batch = move_batch_to_device(batch, device)
         with torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=bf16
         ):
@@ -350,6 +355,7 @@ def evaluate(
     return loss, accuracy
 
 
+@torch.no_grad()
 def reconstruction_breakdown(
     model,
     loader,
@@ -391,7 +397,7 @@ def reconstruction_breakdown(
     for index, batch in enumerate(loader):
         if index >= max_batches:
             break
-        batch = {key: value.to(device) for key, value in batch.items()}
+        batch = move_batch_to_device(batch, device)
         with torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=bf16
         ):
@@ -466,6 +472,7 @@ def reconstruction_breakdown(
     return metrics
 
 
+@torch.no_grad()
 def latent_swap_delta(
     model,
     loader,
@@ -484,7 +491,7 @@ def latent_swap_delta(
     for index, batch in enumerate(loader):
         if index >= max_batches:
             break
-        batch = {key: value.to(device) for key, value in batch.items()}
+        batch = move_batch_to_device(batch, device)
         with torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=bf16
         ):
@@ -562,7 +569,7 @@ def token_effective_rank(
     for i, batch in enumerate(loader):
         if i >= max_batches:
             break
-        batch = {key: value.to(device) for key, value in batch.items()}
+        batch = move_batch_to_device(batch, device)
         with torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=bf16
         ):
