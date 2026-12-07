@@ -103,6 +103,29 @@
       .meta-row > span:last-child { text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
       .empty { color: var(--muted); padding: 28px; text-align: center; border: 1px dashed var(--border); border-radius: 14px; }
       .footer { margin-top: 28px; color: var(--muted); font-size: 12px; }
+      .left-col { display: grid; gap: 14px; }
+      input[type="range"] { padding: 0; height: 22px; accent-color: var(--accent); background: transparent; border: 0; }
+      .range-row { display: flex; align-items: center; gap: 8px; }
+      .range-row input[type="range"] { flex: 1; }
+      .weight-value { min-width: 34px; text-align: right; color: var(--accent); font-size: 12px; font-variant-numeric: tabular-nums; }
+      .modifier-help { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
+      .motif-list { max-height: 280px; overflow: auto; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); padding: 4px 0; }
+      .motif-row { display: grid; grid-template-columns: minmax(0, 1fr) 78px 34px; gap: 6px; align-items: center; padding: 2px 0; }
+      .motif-row label { margin: 0; text-transform: none; letter-spacing: 0; font-size: 11.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .motif-row .family { color: var(--muted); font-size: 10px; margin-right: 4px; }
+      .motif-empty { color: var(--muted); font-size: 12px; padding: 8px 0; }
+      .piece-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; margin: 6px 0 8px; }
+      .piece-square { position: relative; aspect-ratio: 1; display: flex; align-items: center; justify-content: center; border: 0; border-radius: 3px; padding: 0; cursor: pointer; font-size: 18px; line-height: 1; color: #202020; }
+      .piece-square.light { background: #d9d4c7; }
+      .piece-square.dark { background: #7c8a96; }
+      .piece-square.black-piece { color: #111; }
+      .piece-square .square-weight { position: absolute; right: 2px; bottom: 1px; font-size: 8px; color: #06251c; background: rgba(255,255,255,0.72); border-radius: 2px; padding: 0 2px; }
+      .piece-square.weighted { outline: 2px solid var(--accent); outline-offset: -2px; }
+      .piece-types { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; }
+      .piece-type-row { display: flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--muted); }
+      .piece-type-row input[type="range"] { flex: 1; min-width: 0; height: 16px; }
+      .reset-row { display: flex; gap: 8px; margin-top: 10px; }
+      .reset-row button { font-size: 11px; padding: 5px 8px; }
     </style>
   </head>
   <body>
@@ -132,6 +155,15 @@
               <option value="25">25</option>
             </select>
           </div>
+          <div>
+            <label for="candidates">Candidate pool k</label>
+            <select id="candidates">
+              <option value="100">100 (1,000)</option>
+              <option value="250" selected>250 (2,500)</option>
+              <option value="500">500 (5,000)</option>
+              <option value="1000">1000 (10,000)</option>
+            </select>
+          </div>
         </div>
         <div class="row">
           <div class="grow">
@@ -146,23 +178,53 @@
           </div>
           <button id="search" type="submit">Search</button>
         </div>
+        <div class="row">
+          <div class="grow">
+            <label for="motif-strength">Motif strength <span id="motif-strength-value" class="weight-value">0.0</span></label>
+            <input id="motif-strength" type="range" min="0" max="2" step="0.1" value="0" />
+          </div>
+          <div class="grow">
+            <label for="piece-strength">Piece-position strength <span id="piece-strength-value" class="weight-value">0.0</span></label>
+            <input id="piece-strength" type="range" min="0" max="2" step="0.1" value="0" />
+          </div>
+        </div>
       </form>
 
       <div class="status" id="status" role="status" aria-live="polite"></div>
 
       <div class="layout">
-        <section class="panel">
-          <h2>Query position</h2>
-          <div id="query-board" class="board empty">No position selected</div>
-        </section>
+        <div class="left-col">
+          <section class="panel">
+            <h2>Query position</h2>
+            <div id="query-board" class="board empty">No position selected</div>
+          </section>
+          <section class="panel" id="modifier-panel">
+            <h2>Rerank modifiers</h2>
+            <p class="modifier-help">
+              Motifs present in the query are scored against every candidate.
+              Increase motif weights or piece-position weights to boost matches.
+            </p>
+            <div id="motif-list" class="motif-list">
+              <div class="motif-empty">Enter a FEN to load its motifs.</div>
+            </div>
+            <h2 style="margin-top: 12px">Piece positions</h2>
+            <div id="piece-grid" class="piece-grid"></div>
+            <div id="piece-types" class="piece-types"></div>
+            <div class="reset-row">
+              <button id="reset-motifs" class="secondary" type="button">Reset motifs</button>
+              <button id="reset-pieces" class="secondary" type="button">Reset pieces</button>
+            </div>
+          </section>
+        </div>
         <section>
           <div id="results" class="results"></div>
         </section>
       </div>
 
       <p class="footer">
-        Vectors come from the frozen autoencoder bottleneck; scores are cosine
-        similarity (higher is closer).
+        Candidates come from the frozen autoencoder bottleneck (cosine
+        similarity). Motif and piece-position modifiers rerank 10×k candidates;
+        score is the boosted semantic score.
       </p>
     </div>
 
@@ -175,7 +237,27 @@
       const resultsEl = document.getElementById("results");
       const infoEl = document.getElementById("index-info");
 
+      const motifStrength = document.getElementById("motif-strength");
+      const pieceStrength = document.getElementById("piece-strength");
+      const motifStrengthValue = document.getElementById("motif-strength-value");
+      const pieceStrengthValue = document.getElementById("piece-strength-value");
+      const motifListEl = document.getElementById("motif-list");
+      const pieceGridEl = document.getElementById("piece-grid");
+      const pieceTypesEl = document.getElementById("piece-types");
+      const candidatesSelect = document.getElementById("candidates");
+
+      const PIECE_GLYPHS = {
+        P: "♙", N: "♘", B: "♗", R: "♖", Q: "♕", K: "♔",
+        p: "♟", n: "♞", b: "♝", r: "♜", q: "♛", k: "♚",
+      };
+
       let inFlight = false;
+      let motifWeights = {};
+      let squareWeights = new Array(64).fill(1);
+      let pieceTypeWeights = {};
+      let motifProfileFen = "";
+      let motifProfileInput = "";
+      let analysisToken = 0;
 
       function setStatus(message, kind) {
         statusEl.textContent = message || "";
@@ -192,6 +274,158 @@
         val.textContent = value;
         row.append(key, val);
         return row;
+      }
+
+      function weightLabel(value) {
+        return Number(value).toFixed(2);
+      }
+
+      function renderMotifs(motifs) {
+        motifListEl.replaceChildren();
+        if (!motifs.length) {
+          const empty = document.createElement("div");
+          empty.className = "motif-empty";
+          empty.textContent = "No active motifs for this position.";
+          motifListEl.appendChild(empty);
+          return;
+        }
+        for (const motif of motifs) {
+          const row = document.createElement("div");
+          row.className = "motif-row";
+          const label = document.createElement("label");
+          label.title = motif.id + " · " + motif.kind + " · " + motif.channels + " channel(s)";
+          const family = document.createElement("span");
+          family.className = "family";
+          family.textContent = motif.family;
+          label.append(family, document.createTextNode(motif.id + " " + motif.name));
+          const slider = document.createElement("input");
+          slider.type = "range";
+          slider.min = "0";
+          slider.max = "3";
+          slider.step = "0.25";
+          slider.value = String(motifWeights[motif.id] ?? 1);
+          const value = document.createElement("span");
+          value.className = "weight-value";
+          value.textContent = weightLabel(slider.value);
+          slider.addEventListener("input", () => {
+            motifWeights[motif.id] = Number(slider.value);
+            value.textContent = weightLabel(slider.value);
+          });
+          row.append(label, slider, value);
+          motifListEl.appendChild(row);
+        }
+      }
+
+      function renderPieceGrid(squares) {
+        pieceGridEl.replaceChildren();
+        const bySquare = new Map(squares.map((square) => [square.square, square]));
+        for (let rank = 7; rank >= 0; rank -= 1) {
+          for (let file = 0; file < 8; file += 1) {
+            const square = rank * 8 + file;
+            const data = bySquare.get(square) || { piece: "", weight: 1 };
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className =
+              "piece-square " + ((rank + file) % 2 === 0 ? "dark" : "light");
+            const piece = data.piece || "";
+            if (piece && piece === piece.toLowerCase()) {
+              button.classList.add("black-piece");
+            }
+            button.textContent = PIECE_GLYPHS[piece] || "";
+            const badge = document.createElement("span");
+            badge.className = "square-weight";
+            badge.textContent = squareWeights[square].toFixed(1);
+            button.appendChild(badge);
+            if (squareWeights[square] > 1) {
+              button.classList.add("weighted");
+            }
+            button.title = "Click to cycle square weight";
+            button.addEventListener("click", () => {
+              const next = (squareWeights[square] + 1) % 4;
+              squareWeights[square] = next;
+              badge.textContent = next.toFixed(1);
+              button.classList.toggle("weighted", next > 1);
+            });
+            pieceGridEl.appendChild(button);
+          }
+        }
+      }
+
+      function renderPieceTypes(pieceTypes) {
+        pieceTypesEl.replaceChildren();
+        for (const pieceType of pieceTypes) {
+          const row = document.createElement("div");
+          row.className = "piece-type-row";
+          const label = document.createElement("span");
+          label.textContent = pieceType.label;
+          const slider = document.createElement("input");
+          slider.type = "range";
+          slider.min = "0";
+          slider.max = "3";
+          slider.step = "0.25";
+          slider.value = String(pieceTypeWeights[pieceType.key] ?? 1);
+          slider.addEventListener("input", () => {
+            pieceTypeWeights[pieceType.key] = Number(slider.value);
+          });
+          row.append(label, slider);
+          pieceTypesEl.appendChild(row);
+        }
+      }
+
+      async function analyze(fen) {
+        const token = ++analysisToken;
+        try {
+          const response = await fetch("/api/motifs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fen: fen }),
+          });
+          if (!response.ok) {
+            return false;
+          }
+          const payload = await response.json();
+          if (token !== analysisToken) {
+            return false;
+          }
+          motifProfileFen = payload.fen;
+          motifProfileInput = fen;
+          motifWeights = Object.fromEntries(
+            payload.motifs.map((motif) => [motif.id, motif.weight ?? 1])
+          );
+          squareWeights = payload.squares.map(() => 1);
+          pieceTypeWeights = Object.fromEntries(
+            payload.piece_types.map((pieceType) => [pieceType.key, 1])
+          );
+          renderMotifs(payload.motifs);
+          renderPieceGrid(payload.squares);
+          renderPieceTypes(payload.piece_types);
+          return true;
+        } catch (error) {
+          return false;
+        }
+      }
+
+      function resetMotifs() {
+        for (const key of Object.keys(motifWeights)) {
+          motifWeights[key] = 1;
+        }
+        motifStrength.value = "0";
+        motifStrengthValue.textContent = "0.0";
+        analyze(fenInput.value.trim() || chess_start_fen());
+      }
+
+      function resetPieces() {
+        squareWeights = new Array(64).fill(1);
+        for (const key of Object.keys(pieceTypeWeights)) {
+          pieceTypeWeights[key] = 1;
+        }
+        pieceStrength.value = "0";
+        pieceStrengthValue.textContent = "0.0";
+        analyze(fenInput.value.trim() || chess_start_fen());
+      }
+
+      function chess_start_fen() {
+        return "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
       }
 
       function renderGame(game, rank) {
@@ -221,6 +455,23 @@
         body.appendChild(metaRow("ply", game.ply + " · " + matches));
         body.appendChild(metaRow("elo", game.white_elo + " / " + game.black_elo));
         body.appendChild(metaRow("game", game.result + " · " + game.year));
+        if (game.semantic_score !== null && game.semantic_score !== undefined) {
+          body.appendChild(metaRow("semantic", game.semantic_score.toFixed(3)));
+        }
+        if (game.motif_score) {
+          const matched = game.matched_motifs || [];
+          const names = matched.slice(0, 4).join(", ");
+          body.appendChild(
+            metaRow(
+              "motif",
+              game.motif_score.toFixed(3) +
+                (names ? " · " + names + (matched.length > 4 ? "…" : "") : "")
+            )
+          );
+        }
+        if (game.piece_score) {
+          body.appendChild(metaRow("pieces", game.piece_score.toFixed(3)));
+        }
         body.appendChild(metaRow("id", game.game_id));
 
         const use = document.createElement("button");
@@ -273,12 +524,27 @@
         inFlight = true;
         searchButton.disabled = true;
         setStatus("Searching…", "");
+        if (motifProfileInput !== fen) {
+          await analyze(fen);
+        }
         const nGames = Number(document.getElementById("n-games").value) || 10;
+        const k = Number(candidatesSelect.value) || 500;
+        const motifLevel = Number(motifStrength.value) || 0;
+        const pieceLevel = Number(pieceStrength.value) || 0;
         try {
           const response = await fetch("/api/search", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ fen: fen, n_games: nGames }),
+            body: JSON.stringify({
+              fen: fen,
+              n_games: nGames,
+              k: k,
+              motif_strength: motifLevel,
+              piece_strength: pieceLevel,
+              motif_weights: motifWeights,
+              square_weights: squareWeights,
+              piece_type_weights: pieceTypeWeights,
+            }),
           });
           const payload = await response.json();
           if (!response.ok) {
@@ -328,11 +594,31 @@
         }
       }
 
+      motifStrength.addEventListener("input", () => {
+        motifStrengthValue.textContent = Number(motifStrength.value).toFixed(1);
+      });
+      pieceStrength.addEventListener("input", () => {
+        pieceStrengthValue.textContent = Number(pieceStrength.value).toFixed(1);
+      });
+      document.getElementById("reset-motifs").addEventListener("click", resetMotifs);
+      document.getElementById("reset-pieces").addEventListener("click", resetPieces);
+
+      let analyzeTimer = null;
+      fenInput.addEventListener("input", () => {
+        window.clearTimeout(analyzeTimer);
+        analyzeTimer = window.setTimeout(() => {
+          if (fenInput.value.trim()) {
+            analyze(fenInput.value.trim());
+          }
+        }, 450);
+      });
+
       exampleSelect.addEventListener("change", () => {
         if (!exampleSelect.value) {
           return;
         }
         fenInput.value = exampleSelect.value;
+        analyze(exampleSelect.value);
         search(exampleSelect.value);
       });
 

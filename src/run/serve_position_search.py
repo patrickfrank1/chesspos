@@ -17,6 +17,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--table", default="positions")
     parser.add_argument("--device", default=None)
+    parser.add_argument(
+        "--motif-workers",
+        type=int,
+        default=None,
+        help="Processes used for candidate motif extraction (default: auto)",
+    )
     return parser.parse_args(argv)
 
 
@@ -31,7 +37,11 @@ def build_app(args: argparse.Namespace):
         dim=embedder.dim,
         table_name=args.table,
     )
-    return create_app(store=store, embedder=embedder)
+    return create_app(
+        store=store,
+        embedder=embedder,
+        motif_workers=args.motif_workers,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

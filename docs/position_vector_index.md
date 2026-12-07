@@ -137,6 +137,33 @@ and shows the query board plus one board per matching game. `GET
 (`{"fen": ..., "n_games": 10, "k": 500}`) are the JSON endpoints behind it. The
 server binds to `127.0.0.1` by default; pass `--host 0.0.0.0` to expose it.
 
+### Motif and piece-position reranking
+
+The UI can rerank the top `10 × k` semantic candidates with the position-motif
+suite and a piece-position weight map. The backend decodes each candidate's
+34-byte board, computes the 426-channel motif vector (`MotifSchema.default()`),
+and compares it to the query with kind-aware similarity:
+
+- binary motifs: both present;
+- counts: `min(q, c) / max(q, c)`;
+- numeric motifs: relative closeness;
+- categorical/ordinal motifs: exact match.
+
+Motif importance is per active query motif plus a global strength. Piece
+positions match only the same piece type and colour on the same square; both
+square weights and piece-type weights are user-controlled. The final score is
+
+```text
+semantic × (1 + motif_strength × motif_score + piece_strength × piece_score)
+```
+
+`POST /api/motifs` returns the active query motifs, the 64 square controls, and
+the 12 piece-type controls for the UI. `POST /api/search` accepts
+`motif_strength`, `piece_strength`, `motif_weights`, `square_weights`, and
+`piece_type_weights`. Candidate motif extraction uses a bounded process pool
+(`--motif-workers`), so the first reranked query is a few seconds and later
+queries reuse an in-process LRU cache.
+
 ## Data Caveats
 
 - **Vocabulary.** Shards written before the 52-token stream encoding contain
