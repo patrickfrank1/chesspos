@@ -16,6 +16,7 @@ export PYTHONPATH=/workspace/chesspos
 export TORCHINDUCTOR_COMPILE_THREADS=1
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-16}"
 
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 CHECKPOINT="${CHECKPOINT:-data/models/s20m_30k_d512_v4/last.pt}"
 RUN_ROOT="${RUN_ROOT:-data/s20m_downstream}"
 INDEX_OUT="${INDEX_OUT:-data/vector/s20m-20k}"
@@ -32,7 +33,7 @@ mkdir -p "$RUN_ROOT"
 
 run_geometry() {
     if [ ! -f "$GAMES_DIR/embeddings_f16.npy" ]; then
-        python3 scripts/analysis/embed_game_positions.py \
+        "$PYTHON_BIN" scripts/analysis/embed_game_positions.py \
             --tokens-parquet data/val/tokens_2023-01.parquet \
             --checkpoint "$CHECKPOINT" \
             --output-dir "$GAMES_DIR" \
@@ -44,7 +45,7 @@ run_geometry() {
             --amp bf16 \
             --overwrite
     fi
-    python3 scripts/analysis/analyze_game_embeddings.py \
+    "$PYTHON_BIN" scripts/analysis/analyze_game_embeddings.py \
         --embeddings-dir "$GAMES_DIR" \
         --output-dir "$GAMES_DIR/analysis" \
         --min-cluster-size 200 \
@@ -55,7 +56,7 @@ run_geometry() {
 
 run_puzzles() {
     if [ ! -f "$PUZZLE_EMBEDDINGS/critical_f16.npy" ]; then
-        python3 scripts/analysis/extract_critical_embeddings.py \
+        "$PYTHON_BIN" scripts/analysis/extract_critical_embeddings.py \
             --checkpoint "$CHECKPOINT" \
             --output-dir "$PUZZLE_EMBEDDINGS" \
             --batch-size 1024 \
@@ -63,7 +64,7 @@ run_puzzles() {
             --amp bf16 \
             --overwrite
     fi
-    python3 scripts/analysis/analyze_theme_clusters.py \
+    "$PYTHON_BIN" scripts/analysis/analyze_theme_clusters.py \
         --embeddings-dir "$PUZZLE_EMBEDDINGS" \
         --output-dir "$PUZZLE_ANALYSIS" \
         --discovery-size 200000 \
@@ -92,7 +93,7 @@ run_theme() {
         return
     fi
     echo "=== $arm / $theme ==="
-    python3 -m src.run.train_puzzle_classifier \
+    "$PYTHON_BIN" -m src.run.train_puzzle_classifier \
         --data-dir data/processed/puzzles \
         --theme "$theme" \
         --checkpoint "$CHECKPOINT" \
@@ -131,7 +132,7 @@ run_index() {
         echo "index already exists at $INDEX_OUT"
         return
     fi
-    python3 -m src.run.build_position_index \
+    "$PYTHON_BIN" -m src.run.build_position_index \
         --data-dir data/source \
         --checkpoint "$CHECKPOINT" \
         --output "$INDEX_OUT" \
