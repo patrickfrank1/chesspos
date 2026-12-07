@@ -786,3 +786,21 @@ class TestChunkedArgmax:
             assert predictions.shape == (0,)
             assert predictions.dtype == torch.long
         return
+
+
+def test_apply_compile_captures_scalar_outputs(monkeypatch):
+    # Given a compile request with scalar capture disabled
+    original = torch._dynamo.config.capture_scalar_outputs
+    torch._dynamo.config.capture_scalar_outputs = False
+    monkeypatch.setattr(torch, "compile", lambda model, dynamic: model)
+
+    try:
+        # When the model is wrapped for compilation
+        apply_compile(nn.Linear(2, 2), enabled=True)
+
+        # Then the autoencoder's .item() count stays in the graph
+        with then("scalar outputs are captured instead of breaking the graph"):
+            assert torch._dynamo.config.capture_scalar_outputs is True
+    finally:
+        torch._dynamo.config.capture_scalar_outputs = original
+    return

@@ -6,6 +6,19 @@ training:
   data_limit_gb: null       # byte budget for the train split download
   data_cache: null          # cache dir for hub downloads (default: HF cache)
 
+  # Optimized token + motif-feature dataset (patrickfrank1/chess-positions-with-features).
+  # When optimized_repo or optimized_dir is set, the legacy data_repo layout is
+  # ignored and training streams tokens/<source_revision>/train plus the paired
+  # features/<motif_schema_hash>/<source_revision>/train tree.
+  optimized_repo: null
+  optimized_repo_revision: null
+  optimized_dir: null
+  optimized_cache_dir: "data/hf-optimized"
+  source_revision: null
+  motif_schema_hash: null
+  read_features: true
+  eval_pool_games: 8192     # bounded validation pool retained in memory
+
   upload_bucket: null       # e.g. "patrickfrank1/chesspos-checkpoints"
   upload_prefix: "checkpoints"
   mlflow_uri: null          # empty string ("") disables tracking explicitly
@@ -34,20 +47,23 @@ training:
   content_readout: "attention"   # attention | first_latent
   decoder_reconstruction_weight: 0.0
 
-  # Harder MLM: rectangle masking over 30-50% of squares, synchronized across
+  # Harder MLM: rectangle masking over 30-70% of squares, synchronized across
   # the window's segments so adjacent squares cannot reveal masked squares.
   content_pooling: true
-  p_rect: 0.8
+  p_single: 0.15
+  p_few: 0.09
+  p_rect: 0.3
   p_random: 0.0
   p_board: 0.0
   p_span: 0.0
-  # Default mixture: 80% rectangle + 20% skip-gram. Skip-gram leaves only a
-  # small fraction of whole boards visible and masks every token of the rest.
-  # Set both explicitly for a custom mix; setting one zeroes the other.
-  p_skip_gram: 0.2
-  skip_gram_unmask_rate: 0.10   # must be < 0.30
+  # Default mixture: 30% rectangle + 70% skip-gram. Skip-gram leaves 10-50%
+  # of whole boards visible (it masks 50-90%) and masks every token of the
+  # rest. Set both explicitly for a custom mix; setting one zeroes the other.
+  p_skip_gram: 0.7
+  skip_gram_min_visible: 0.10
+  skip_gram_max_visible: 0.50
   rect_min_rate: 0.30
-  rect_max_rate: 0.50
+  rect_max_rate: 0.70
   rect_min_side: 2
   rect_max_side: 4
   rect_synchronize: true

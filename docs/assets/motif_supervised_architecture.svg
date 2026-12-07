@@ -1,0 +1,230 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1420" viewBox="0 0 1680 1420" role="img" aria-labelledby="title desc">
+  <title id="title">Motif-supervised bottleneck autoencoder: target architecture</title>
+  <desc id="desc">Data flow from the optimized token and motif-feature dataset through the encoder, attention bottleneck, decoder and position-conditioned motif readout, into the 50/50 reconstruction and auxiliary loss, with ablation readouts, Gate G1 and evaluation.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2f9e6b"/>
+    </marker>
+    <style>
+      .bg { fill: #fbfcfe; }
+      .title { font: 700 26px "DejaVu Sans", "Inter", "Segoe UI", Helvetica, Arial, sans-serif; fill: #111827; }
+      .subtitle { font: 400 14px "DejaVu Sans", "Inter", "Segoe UI", Helvetica, Arial, sans-serif; fill: #5b6577; }
+      .lane { font: 700 12px "DejaVu Sans", "Inter", "Segoe UI", Helvetica, Arial, sans-serif; fill: #64748b; letter-spacing: 1.6px; }
+      .box { stroke-width: 1.5; rx: 10; }
+      .data { fill: #eef4ff; stroke: #5b8def; }
+      .model { fill: #f4f1ff; stroke: #7c6cf0; }
+      .model-strong { fill: #e9e4ff; stroke: #6d5ce7; stroke-width: 2; }
+      .loss { fill: #eefbf3; stroke: #2f9e6b; }
+      .diag { fill: #f7f8fa; stroke: #94a3b8; stroke-dasharray: 7 5; }
+      .new { stroke-dasharray: 7 5; }
+      .box-title { font: 700 14px "DejaVu Sans", "Inter", "Segoe UI", Helvetica, Arial, sans-serif; fill: #111827; }
+      .box-sub { font: 600 12px "DejaVu Sans", "Inter", "Segoe UI", Helvetica, Arial, sans-serif; fill: #4338ca; }
+      .line { font: 400 12.5px "DejaVu Sans", "Inter", "Segoe UI", Helvetica, Arial, sans-serif; fill: #334155; }
+      .mono { font: 500 12px "DejaVu Sans Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace; fill: #1e293b; }
+      .muted { font: 400 11.5px "DejaVu Sans", "Inter", "Segoe UI", Helvetica, Arial, sans-serif; fill: #64748b; }
+      .tag { font: 700 12px "DejaVu Sans", "Inter", "Segoe UI", Helvetica, Arial, sans-serif; fill: #2f9e6b; }
+      .z { font: 700 13px "DejaVu Sans Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace; fill: #c2410c; }
+      .arrow { fill: none; stroke: #64748b; stroke-width: 1.6; marker-end: url(#arrow); }
+      .arrow-green { fill: none; stroke: #2f9e6b; stroke-width: 1.6; marker-end: url(#arrow-green); }
+      .chip { rx: 5; stroke-width: 1.2; }
+      .chip-text { font: 400 11.5px "DejaVu Sans", "Inter", "Segoe UI", Helvetica, Arial, sans-serif; fill: #475569; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1680" height="1420"/>
+
+  <!-- header -->
+  <text class="title" x="48" y="50">Motif-supervised bottleneck autoencoder — target architecture</text>
+  <text class="subtitle" x="48" y="76">A second objective asks the single window vector to predict deterministic chess motifs at every position; reconstruction stays as the guardrail.</text>
+
+  <rect class="chip model" x="1180" y="30" width="150" height="22"/>
+  <text class="chip-text" x="1192" y="45">solid = existing code</text>
+  <rect class="chip model new" x="1340" y="30" width="168" height="22"/>
+  <text class="chip-text" x="1352" y="45">dashed = Phase 7 to build</text>
+  <rect class="chip loss" x="1518" y="30" width="142" height="22"/>
+  <text class="chip-text" x="1530" y="45">green = objective</text>
+
+  <!-- ===================== DATA ===================== -->
+  <text class="lane" x="48" y="116">1 · DATA</text>
+
+  <rect class="box data" x="48" y="130" width="520" height="160"/>
+  <text class="box-title" x="66" y="156">Optimized dataset · derived, regenerable</text>
+  <text class="mono" x="66" y="182">tokens/  uint8_packed_v1 · one binary blob per game</text>
+  <text class="line" x="66" y="201">CLS + (67-token board segment + SEP) × N</text>
+  <text class="mono" x="66" y="225">features/  387 B/position float32 · 426 channels</text>
+  <text class="mono" x="66" y="245">metadata   result · white_elo · black_elo · n_positions</text>
+  <text class="muted" x="66" y="272">source of truth: patrickfrank1/chess-positions (pinned revision)</text>
+
+  <rect class="box data" x="600" y="130" width="390" height="160"/>
+  <text class="box-title" x="618" y="156">WindowDataset + collate</text>
+  <text class="mono" x="618" y="182">tokens [B,T] · segment_ids · padding_mask</text>
+  <text class="mono" x="618" y="202">motif_targets [B,N,426] float32</text>
+  <text class="mono" x="618" y="222">motif_mask [B,N] · metadata_targets</text>
+  <text class="line" x="618" y="246">eager (local) or streaming (Hub) reader</text>
+  <text class="line" x="618" y="264">token and feature shards aligned per game</text>
+
+  <rect class="box data" x="1022" y="130" width="610" height="160"/>
+  <text class="box-title" x="1040" y="156">Masked window · one training example</text>
+  <text class="line" x="1040" y="182"><tspan class="box-sub">model input</tspan>  tokens with BERT-style mask</text>
+  <text class="line" x="1040" y="202"><tspan class="box-sub">targets</tspan>  gold token at masked slots + per-token weights</text>
+  <text class="line" x="1040" y="226"><tspan class="box-sub">loss only</tspan>  motif targets, motif mask, game metadata</text>
+  <text class="line" x="1040" y="246">gold window reconstructs CLS + every segment</text>
+  <text class="muted" x="1040" y="272">motif labels never enter the encoder; they only shape the loss</text>
+
+  <path class="arrow" d="M 568 210 H 600"/>
+  <path class="arrow" d="M 990 210 H 1022"/>
+
+  <!-- ===================== MODEL ===================== -->
+  <text class="lane" x="48" y="338">2 · MODEL — FORWARD PASS</text>
+
+  <rect class="box model" x="48" y="352" width="212" height="130"/>
+  <text class="box-title" x="66" y="378">packed window</text>
+  <text class="line" x="66" y="402">CLS + (segment+SEP) × N</text>
+  <text class="line" x="66" y="422">N ≈ 19 positions</text>
+  <text class="line" x="66" y="442">T ≈ 1 + 68N tokens</text>
+  <text class="muted" x="66" y="466">one window = one game slice</text>
+
+  <rect class="box model" x="286" y="352" width="250" height="130"/>
+  <text class="box-title" x="304" y="378">SequenceEncoder</text>
+  <text class="line" x="304" y="402">token + segment + slot emb</text>
+  <text class="line" x="304" y="422">6–8 blocks · 512-d · 8 heads</text>
+  <text class="line" x="304" y="442">varlen attention, dropout</text>
+  <text class="mono" x="304" y="466">H [B,T,512]</text>
+
+  <rect class="box model-strong" x="584" y="346" width="270" height="142"/>
+  <text class="box-title" x="602" y="372">AttentionBottleneck</text>
+  <text class="line" x="602" y="396">one learned query</text>
+  <text class="line" x="602" y="416">gated masked attention pool</text>
+  <text class="line" x="602" y="436">Linear → latent_dim → LN</text>
+  <text class="mono" x="602" y="460">z [B,512]  (256 production)</text>
+  <text class="muted" x="602" y="480">single vector for the whole window</text>
+
+  <path class="arrow" d="M 260 417 H 286"/>
+  <path class="arrow" d="M 536 417 H 584"/>
+
+  <!-- z fan-out -->
+  <path class="arrow" d="M 854 417 H 882"/>
+  <path class="arrow" d="M 882 363 V 816"/>
+  <path class="arrow" d="M 882 363 H 912"/>
+  <path class="arrow" d="M 882 595 H 912"/>
+  <path class="arrow" d="M 882 816 H 912"/>
+  <text class="z" x="860" y="404">z</text>
+
+  <!-- decoder branch -->
+  <rect class="box model" x="912" y="300" width="330" height="126"/>
+  <text class="box-title" x="930" y="326">LatentDecoder</text>
+  <text class="line" x="930" y="350">Linear(z) + segment/slot emb</text>
+  <text class="line" x="930" y="370">3–4 blocks · no token identity</text>
+  <text class="line" x="930" y="390">no encoder state: hard boundary</text>
+  <text class="mono" x="930" y="412">H_dec [B,T,512]</text>
+
+  <rect class="box model" x="1282" y="300" width="230" height="126"/>
+  <text class="box-title" x="1300" y="326">Reconstruction head</text>
+  <text class="line" x="1300" y="350">Linear 512 → 52</text>
+  <text class="line" x="1300" y="370">CLS / SEP excluded</text>
+  <text class="line" x="1300" y="390">token-frequency weights</text>
+  <text class="mono" x="1300" y="412">logits [B,T,52]</text>
+
+  <path class="arrow" d="M 1242 363 H 1282"/>
+
+  <!-- P1 readout -->
+  <rect class="box loss new" x="912" y="470" width="600" height="250"/>
+  <text class="box-title" x="930" y="496">P1 · position-conditioned readout <tspan class="box-sub">(primary)</tspan></text>
+  <text class="muted" x="930" y="514">a pure function of z and the position slot i — no decoder, no token identity</text>
+
+  <rect class="box model" x="932" y="530" width="150" height="70"/>
+  <text class="box-title" x="946" y="552">MLP trunk</text>
+  <text class="mono" x="946" y="574">h = MLP(z)</text>
+  <text class="mono" x="946" y="592">[B,d]</text>
+
+  <rect class="box model" x="1112" y="530" width="180" height="70"/>
+  <text class="box-title" x="1126" y="552">FiLM by slot i</text>
+  <text class="mono" x="1126" y="574">h_i = h⊙(1+γ_i)+β_i</text>
+  <text class="line" x="1126" y="592">γ_i, β_i learned per slot</text>
+
+  <rect class="box model" x="1322" y="530" width="170" height="70"/>
+  <text class="box-title" x="1336" y="552">Per-feature heads</text>
+  <text class="line" x="1336" y="574">415 scalars: BCE / MSE</text>
+  <text class="line" x="1336" y="592">11 class heads: CE</text>
+
+  <path class="arrow" d="M 1082 565 H 1112"/>
+  <path class="arrow" d="M 1292 565 H 1322"/>
+
+  <text class="line" x="930" y="630">assemble <tspan class="mono">ŷ [B,N,426]</tspan> · channels are per colour (White + Black)</text>
+  <text class="line" x="930" y="652">i = position index inside the window, taken from segment_ids</text>
+  <text class="muted" x="930" y="676">the experiment: can one z carry per-position information?</text>
+  <text class="tag" x="930" y="700">→ L_motif · masked, held-out motifs excluded</text>
+
+  <!-- metadata branch -->
+  <rect class="box loss new" x="912" y="756" width="600" height="120"/>
+  <text class="box-title" x="930" y="782">Metadata heads <tspan class="box-sub">(game-level)</tspan></text>
+  <text class="line" x="930" y="806">Linear(z) → result (3) · elo White/Black (2) · log1p(plies)</text>
+  <text class="line" x="930" y="826">one prediction per window; elo = 0 masked</text>
+  <text class="line" x="930" y="846">result only after min_ply_for_result (default 10)</text>
+  <text class="tag" x="930" y="866">→ L_meta · w_meta = 0.1</text>
+
+  <!-- ===================== OBJECTIVE ===================== -->
+  <text class="lane" x="48" y="946">3 · OBJECTIVE — 50 / 50, SCALE-NORMALISED</text>
+
+  <rect class="box loss" x="64" y="960" width="440" height="88"/>
+  <text class="box-title" x="82" y="986">L_recon · reconstruction</text>
+  <text class="line" x="82" y="1008">CE over 52 token classes; content tokens only</text>
+  <text class="line" x="82" y="1028">token-frequency weights; already implemented</text>
+
+  <rect class="box loss new" x="536" y="960" width="560" height="88"/>
+  <text class="box-title" x="554" y="986">L_aux · auxiliary</text>
+  <text class="line" x="554" y="1008">0.9 · L_motif + 0.1 · L_meta</text>
+  <text class="line" x="554" y="1028">L_motif = masked BCE + log1p MSE + CE; held-out 10 excluded</text>
+
+  <rect class="box loss" x="1128" y="960" width="480" height="88"/>
+  <text class="box-title" x="1146" y="986">Scale &amp; schedule</text>
+  <text class="line" x="1146" y="1008">s_recon, s_aux from a frozen calibration batch</text>
+  <text class="line" x="1146" y="1028">α: 0 → 0.5 linear over 2,000 steps</text>
+
+  <rect class="box loss" x="520" y="1070" width="600" height="74"/>
+  <text class="box-title" x="538" y="1096">L_total</text>
+  <text class="mono" x="538" y="1118">(1−α)·L_recon/s_recon + α·L_aux/s_aux</text>
+
+  <path class="arrow" d="M 284 1048 V 1107 H 520"/>
+  <path class="arrow" d="M 816 1048 V 1070"/>
+
+  <text class="muted" x="48" y="1172">Gradients: both terms reach the encoder + bottleneck; the auxiliary also trains the readout. The decoder sees only z + slot/segment embeddings.</text>
+  <text class="muted" x="48" y="1191">α = 0 must be bit-identical to the reconstruction-only baseline. 50 / 50 is the starting point; Gate G1 decides the final α.</text>
+  <text class="muted" x="48" y="1210">Held-out (probe only, never supervised): MAT-06 · PAW-07 · SPA-02 · STA-05 · END-05 (clear)   |   KIN-30 · PAW-06 · ACT-25 · LIN-22 · TAC-17 (subtle)</text>
+
+  <!-- ===================== DIAGNOSTICS ===================== -->
+  <text class="lane" x="48" y="1258">4 · DIAGNOSTICS, GATE AND EVALUATION</text>
+
+  <rect class="box diag" x="48" y="1272" width="375" height="128"/>
+  <text class="box-title" x="66" y="1298">P2 · ablation readout</text>
+  <text class="line" x="66" y="1322">pool decoder hidden per segment</text>
+  <text class="line" x="66" y="1342">→ same per-feature heads</text>
+  <text class="muted" x="66" y="1366">does per-segment compute beat</text>
+  <text class="muted" x="66" y="1384">the pure bottleneck?</text>
+
+  <rect class="box diag" x="443" y="1272" width="375" height="128"/>
+  <text class="box-title" x="461" y="1298">U · diagnostic (no gradient)</text>
+  <text class="line" x="461" y="1322">pool encoder hidden per segment</text>
+  <text class="line" x="461" y="1342">→ same heads</text>
+  <text class="muted" x="461" y="1366">U high + P1 low → bottleneck limit</text>
+  <text class="muted" x="461" y="1384">U low → label/definition problem</text>
+
+  <rect class="box diag" x="838" y="1272" width="390" height="128"/>
+  <text class="box-title" x="856" y="1298">Gate G1 · signal balance</text>
+  <text class="line" x="856" y="1322">6M model · 2,000–5,000 steps · α = 0.5</text>
+  <text class="line" x="856" y="1342">log ‖g_recon‖, ‖g_aux‖, cosine, per group</text>
+  <text class="line" x="856" y="1362">require r = ‖g_aux‖ / ‖g_recon‖ ∈ [1/3, 3]</text>
+  <text class="muted" x="856" y="1384">else adjust α (0.3 / 0.2 / 0.7) and re-run</text>
+
+  <rect class="box diag" x="1248" y="1272" width="384" height="128"/>
+  <text class="box-title" x="1266" y="1298">Evaluation</text>
+  <text class="line" x="1266" y="1322">frozen linear probes on isolated</text>
+  <text class="line" x="1266" y="1342">per-position latent (CLS+segment+SEP)</text>
+  <text class="line" x="1266" y="1362">10 held-out motifs → transfer test</text>
+  <text class="muted" x="1266" y="1384">score / sacrifice / retrieval · CE ≤ +3%</text>
+</svg>

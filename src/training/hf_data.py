@@ -109,24 +109,43 @@ def select_shard_subset(shards: list[tuple[str, int]], max_bytes: int) -> list[s
     return selected
 
 
-def _list_split_shards(
-    repo_id: str, split: str, revision: str | None = None
-) -> list[tuple[str, int]]:
-    """List the split's Parquet shards with their sizes."""
+def list_repo_files(
+    repo_id: str, prefix: str, revision: str | None = None
+) -> dict[str, int]:
+    """List every file under ``prefix`` with its size in bytes.
+
+    The optimized dataset needs the completion markers alongside the Parquet
+    shards, so this returns all files (not only Parquet). Directory entries and
+    files whose size the Hub does not report are ignored.
+    """
     api = HfApi()
     kwargs: dict[str, Any] = {
         "repo_type": "dataset",
-        "path_in_repo": split,
+        "path_in_repo": prefix,
         "recursive": True,
     }
     if revision is not None:
         kwargs["revision"] = revision
-    shards = []
+    files: dict[str, int] = {}
     for entry in api.list_repo_tree(repo_id, **kwargs):
+        if getattr(entry, "type", "file") != "file":
+            continue
         size = getattr(entry, "size", None)
-        if entry.path.endswith(".parquet") and size is not None:
-            shards.append((entry.path, int(size)))
-    return shards
+        if size is None:
+            continue
+        files[entry.path] = int(size)
+    return files
+
+
+def _list_split_shards(
+    repo_id: str, split: str, revision: str | None = None
+) -> list[tuple[str, int]]:
+    """List the split's Parquet shards with their sizes."""
+    return [
+        (path, size)
+        for path, size in list_repo_files(repo_id, split, revision).items()
+        if path.endswith(".parquet")
+    ]
 
 
 def list_split_shards(

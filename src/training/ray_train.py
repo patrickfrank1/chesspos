@@ -40,9 +40,16 @@ from src.modeling.transformer import TransformerConfig
 from src.training.checkpoint_hub import (
     build_metadata,
     collect_data_provenance,
+    collect_optimized_provenance,
+    summarize_optimized_shards,
     upload_checkpoint,
 )
 from src.training.hf_data import download_split
+from src.training.optimized_data import (
+    OptimizedLayout,
+    list_optimized_shards,
+    resolve_optimized_source,
+)
 from src.training.loop import (
     evaluate,
     get_git_commit,
@@ -55,11 +62,16 @@ from src.training.loop import (
 from src.training.mlflow_tracker import MLflowTracker, resolve_tracking_uri
 from src.training.objectives import AuxiliaryLossConfig, compute_training_loss
 from src.training.window_dataset import (
+    StreamingWindowDataset,
     WindowDataset,
     WindowDatasetConfig,
     _load_game_segments,
     collate_windows,
     inverse_frequency_weights,
+    load_optimized_game_pool,
+    move_batch_to_device,
+    optimized_unigram_counts,
+    remote_optimized_unigram_counts,
     unigram_counts,
 )
 
@@ -76,6 +88,14 @@ class RayTrainingConfig:
     data_repo: str | None = None
     data_cache: str | None = None
     data_limit_gb: float | None = None
+    optimized_repo: str | None = None
+    optimized_dir: str | None = None
+    optimized_cache_dir: str = "data/hf-optimized"
+    optimized_repo_revision: str | None = None
+    source_revision: str | None = None
+    motif_schema_hash: str | None = None
+    read_features: bool = True
+    eval_pool_games: int = 8192
     train_dir: str | None = None
     val_dir: str | None = None
     upload_bucket: str | None = None
@@ -106,14 +126,18 @@ class RayTrainingConfig:
     content_readout: str = "attention"
     decoder_reconstruction_weight: float = 0.0
     content_pooling: bool = True
+    p_single: float = 0.15
+    p_few: float = 0.09
     p_random: float = 0.0
     p_board: float = 0.0
     p_span: float = 0.0
-    p_rect: float = 0.8
-    p_skip_gram: float = 0.2
-    skip_gram_unmask_rate: float = 0.10
+    p_rect: float = 0.3
+    p_skip_gram: float = 0.7
+    skip_gram_unmask_rate: float | None = None
+    skip_gram_min_visible: float = 0.10
+    skip_gram_max_visible: float = 0.50
     rect_min_rate: float = 0.30
-    rect_max_rate: float = 0.50
+    rect_max_rate: float = 0.70
     rect_min_side: int = 2
     rect_max_side: int = 4
     rect_synchronize: bool = True
@@ -186,6 +210,8 @@ class RayTrainingConfig:
             rect_max_side=self.rect_max_side,
             rect_synchronize=self.rect_synchronize,
             skip_gram_unmask_rate=self.skip_gram_unmask_rate,
+            skip_gram_min_visible=self.skip_gram_min_visible,
+            skip_gram_max_visible=self.skip_gram_max_visible,
         )
 
     def auxiliary_config(self) -> AuxiliaryLossConfig:
@@ -314,6 +340,36 @@ def resolve_data_dirs(config: RayTrainingConfig) -> tuple[Path, Path]:
     )
 
 
+def optimized_requested(config: RayTrainingConfig) -> bool:
+    """True when the config selects the optimized token+feature dataset."""
+    return bool(config.optimized_repo or config.optimized_dir)
+
+
+def resolve_optimized_data(
+    config: RayTrainingConfig,
+) -> tuple[OptimizedLayout, OptimizedLayout, bool]:
+    """Resolve optimized train/val layouts for one training worker.
+
+    Training always streams the optimized tree; only the validation split is
+    snapshot-downloaded.
+    """
+    max_bytes = (
+        None if config.data_limit_gb is None else int(config.data_limit_gb * 1024**3)
+    )
+    source = resolve_optimized_source(
+        optimized_repo=config.optimized_repo,
+        optimized_dir=config.optimized_dir,
+        source_revision=config.source_revision,
+        motif_schema_hash=config.motif_schema_hash,
+        read_features=config.read_features,
+        repo_revision=config.optimized_repo_revision,
+        cache_dir=config.optimized_cache_dir,
+        streaming=True,
+        max_bytes=max_bytes,
+    )
+    return source.train, source.val, source.remote
+
+
 def build_scaling_config(config: RayTrainingConfig) -> ScalingConfig:
     """Build the Ray Train scaling config from the training config."""
     return ScalingConfig(
@@ -385,26 +441,87 @@ def train_loop_per_worker(config: dict) -> None:
     world_rank = train.get_context().get_world_rank()
     world_size = train.get_context().get_world_size()
 
-    train_dir, val_dir = resolve_data_dirs(cfg)
-    train_dataset = WindowDataset(
-        WindowDatasetConfig(
-            data_dir=str(train_dir),
-            max_seq_len=cfg.max_seq_len,
-            max_segments=cfg.max_segments,
-            masking=cfg.masking_config(),
+    optimized_active = optimized_requested(cfg)
+    train_layout: OptimizedLayout | None = None
+    val_layout: OptimizedLayout | None = None
+    optimized_remote = False
+    if optimized_active:
+        train_layout, val_layout, optimized_remote = resolve_optimized_data(cfg)
+        train_dataset = StreamingWindowDataset(
+            WindowDatasetConfig(
+                optimized_repo=train_layout.repo,
+                optimized_dir="" if optimized_remote else str(train_layout.root),
+                optimized_repo_revision=train_layout.repo_revision,
+                optimized_cache_dir=(
+                    train_layout.root.as_posix()
+                    if optimized_remote
+                    else (cfg.optimized_cache_dir or "data/hf-optimized")
+                ),
+                remote_split="train",
+                source_revision=train_layout.source_revision,
+                motif_schema_hash=train_layout.motif_schema_hash,
+                read_features=train_layout.read_features,
+                max_seq_len=cfg.max_seq_len,
+                max_segments=cfg.max_segments,
+                p_single=cfg.p_single,
+                p_few=cfg.p_few,
+                masking=cfg.masking_config(),
+                seed=cfg.seed,
+                num_workers=cfg.dataloader_workers,
+            )
         )
-    )
-    if cfg.freq_weighting:
-        train_dataset.config.unigram_weights = inverse_frequency_weights(
-            unigram_counts(train_dataset.games), cap=cfg.freq_cap
+        if cfg.freq_weighting:
+            if optimized_remote:
+                assert train_layout.repo is not None
+                repo_id = train_layout.repo
+                counts = remote_optimized_unigram_counts(
+                    repo_id,
+                    train_layout.source_revision,
+                    split="train",
+                    motif_schema_hash=train_layout.motif_schema_hash,
+                    repo_revision=train_layout.repo_revision,
+                    read_features=train_layout.read_features,
+                    cache_dir=train_layout.root.as_posix(),
+                    cache_path=train_layout.root / "unigram_counts.npz",
+                )
+            else:
+                counts = optimized_unigram_counts(
+                    train_layout.root,
+                    train_layout.source_revision,
+                    split="train",
+                    motif_schema_hash=train_layout.motif_schema_hash,
+                    read_features=train_layout.read_features,
+                )
+            train_dataset.config.unigram_weights = inverse_frequency_weights(
+                counts, cap=cfg.freq_cap
+            )
+            log("frequency-aware loss weighting enabled")
+        val_games = load_optimized_game_pool(val_layout, cfg.eval_pool_games)
+    else:
+        train_dir, val_dir = resolve_data_dirs(cfg)
+        train_dataset = WindowDataset(
+            WindowDatasetConfig(
+                data_dir=str(train_dir),
+                max_seq_len=cfg.max_seq_len,
+                max_segments=cfg.max_segments,
+                p_single=cfg.p_single,
+                p_few=cfg.p_few,
+                masking=cfg.masking_config(),
+            )
         )
-        log("frequency-aware loss weighting enabled")
-    val_games = _load_game_segments(Path(val_dir))
+        if cfg.freq_weighting:
+            train_dataset.config.unigram_weights = inverse_frequency_weights(
+                unigram_counts(train_dataset.games), cap=cfg.freq_cap
+            )
+            log("frequency-aware loss weighting enabled")
+        val_games = _load_game_segments(Path(val_dir))
     val_dataset = WindowDataset(
         WindowDatasetConfig(
             games=val_games,
             max_seq_len=cfg.max_seq_len,
             max_segments=cfg.max_segments,
+            p_single=cfg.p_single,
+            p_few=cfg.p_few,
             masking=cfg.masking_config(),
             seed=cfg.seed,
         )
@@ -413,6 +530,17 @@ def train_loop_per_worker(config: dict) -> None:
         f"rank={world_rank} train games={len(train_dataset)} "
         f"val games={len(val_dataset)} device={device}"
     )
+    if optimized_active:
+        assert train_layout is not None and val_layout is not None
+        log(
+            f"rank={world_rank} optimized data "
+            f"repo={train_layout.repo or cfg.optimized_dir} "
+            f"source_revision={train_layout.source_revision} "
+            f"schema={train_layout.motif_schema_hash} "
+            f"read_features={train_layout.read_features} "
+            f"train_shards={len(getattr(train_dataset, 'shards', []))} "
+            f"val_games={len(val_games)}"
+        )
 
     retrieval_benchmark = None
     if cfg.retrieval_benchmark is not None and world_rank == 0:
@@ -438,7 +566,7 @@ def train_loop_per_worker(config: dict) -> None:
     train_loader = DataLoader(
         train_dataset,
         batch_size=cfg.batch_size,
-        shuffle=True,
+        shuffle=not optimized_active,
         num_workers=cfg.dataloader_workers,
         collate_fn=collate_windows,
         drop_last=True,
@@ -506,8 +634,35 @@ def train_loop_per_worker(config: dict) -> None:
                 }
             )
 
-    train_provenance = collect_data_provenance(Path(train_dir))
-    val_provenance = collect_data_provenance(Path(val_dir))
+    optimized_metadata = None
+    if optimized_active:
+        assert train_layout is not None and val_layout is not None
+        if optimized_remote:
+            assert train_layout.repo is not None
+            train_shards = list_optimized_shards(
+                train_layout.repo,
+                train_layout.source_revision,
+                "train",
+                motif_schema_hash=train_layout.motif_schema_hash,
+                repo_revision=train_layout.repo_revision,
+            )
+            train_provenance = summarize_optimized_shards(train_shards)
+        else:
+            train_provenance = collect_optimized_provenance(train_layout)
+        val_provenance = collect_optimized_provenance(val_layout)
+        optimized_metadata = {
+            "repo": train_layout.repo,
+            "repo_revision": train_layout.repo_revision,
+            "dir": cfg.optimized_dir,
+            "source_revision": train_layout.source_revision,
+            "motif_schema_hash": train_layout.motif_schema_hash,
+            "read_features": train_layout.read_features,
+            "train": train_provenance,
+            "val": val_provenance,
+        }
+    else:
+        train_provenance = collect_data_provenance(Path(train_dir))
+        val_provenance = collect_data_provenance(Path(val_dir))
     git_commit = get_git_commit()
 
     def upload(path: Path, remote_name: str, step: int, best_loss: float) -> None:
@@ -524,6 +679,7 @@ def train_loop_per_worker(config: dict) -> None:
             train_provenance=train_provenance,
             val_provenance=val_provenance,
             git_commit=git_commit,
+            optimized=optimized_metadata,
         )
         upload_checkpoint(
             path,
@@ -588,7 +744,7 @@ def train_loop_per_worker(config: dict) -> None:
             train_iter = iter(train_loader)
             batch = next(train_iter)
 
-        batch = {k: v.to(device) for k, v in batch.items()}
+        batch = move_batch_to_device(batch, device)
         with autocast():
             loss, components = compute_training_loss(
                 model,

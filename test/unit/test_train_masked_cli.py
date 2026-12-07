@@ -1,5 +1,9 @@
+import argparse
+
 import numpy as np
 import pytest
+
+from pathlib import Path
 
 from bdd import given, then, when
 from src.dataset.token_stream import CLS, EMPTY, PIECE_BASE, VOCAB_SIZE
@@ -15,6 +19,9 @@ from src.run.train_masked_transformer import (
     full_reconstruction_weights,
     masking_config,
     parse_args,
+    restore_motif_scales,
+    validation_dataset_config,
+    resolve_optimized_data,
     streaming_train_config,
     view_helpers,
 )
@@ -190,14 +197,16 @@ class TestStreamingFlag:
 
         with then("rectangle masking is the default and legacy modes are off"):
             reference = MaskingConfig()
-            assert config.p_rect == 0.34
+            assert config.p_rect == 0.3
             assert config.p_random == 0.0
             assert config.p_board == 0.0
             assert config.p_span == 0.0
-            assert config.p_skip_gram == 0.66
-            assert config.skip_gram_unmask_rate == reference.skip_gram_unmask_rate
+            assert config.p_skip_gram == 0.7
+            assert config.skip_gram_unmask_rate is None
+            assert config.skip_gram_min_visible == reference.skip_gram_min_visible
+            assert config.skip_gram_max_visible == reference.skip_gram_max_visible
             assert config.rect_min_rate == reference.rect_min_rate
-            assert config.rect_max_rate == reference.rect_max_rate
+            assert config.rect_max_rate == 0.70
             assert config.rect_min_side == reference.rect_min_side
             assert config.rect_max_side == reference.rect_max_side
             assert config.rect_synchronize is True
@@ -217,7 +226,9 @@ class TestStreamingFlag:
         with then("skip-gram is selected and rectangle masking is off"):
             assert config.p_skip_gram == 1.0
             assert config.p_rect == 0.0
-            assert config.skip_gram_unmask_rate == 0.10
+            assert config.skip_gram_unmask_rate is None
+            assert config.skip_gram_min_visible == 0.10
+            assert config.skip_gram_max_visible == 0.50
         return
 
     def test_skip_gram_rate_override(self, monkeypatch):
@@ -421,6 +432,57 @@ class TestAuxiliaryConfig:
             assert config.alone_var_weight == 0.4
             assert config.alone_cov_weight == 0.04
             assert config.alone_targets_per_window == 2
+        return
+
+
+class TestMotifFlags:
+    def test_motif_is_off_by_default(self, monkeypatch):
+        with given("the attention autoencoder and no motif flag"):
+            monkeypatch.setattr(
+                "sys.argv",
+                ["train_masked_transformer", "--model-arch", "attention_autoencoder"],
+            )
+            args = parse_args()
+
+        with when("the auxiliary config is built"):
+            config = auxiliary_config(args)
+
+        with then("the motif objective is disabled"):
+            assert args.motif is False
+            assert config.motif is None
+        return
+
+    def test_motif_flags_build_the_p1_objective(self, monkeypatch):
+        with given("the motif flag and custom shares"):
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--model-arch",
+                    "attention_autoencoder",
+                    "--motif",
+                    "--motif-weight",
+                    "0.8",
+                    "--motif-meta-weight",
+                    "0.2",
+                    "--motif-alpha",
+                    "0.6",
+                    "--motif-alpha-warmup",
+                    "1000",
+                ],
+            )
+            args = parse_args()
+
+        with when("the auxiliary config is built"):
+            config = auxiliary_config(args)
+
+        with then("the motif config carries the shares and ramp"):
+            assert config.motif is not None
+            assert config.motif.motif_weight == 0.8
+            assert config.motif.metadata_weight == 0.2
+            assert config.motif.alpha == 0.6
+            assert config.motif.alpha_warmup == 1000
+            assert config.motif.short_clean is True
         return
 
 
@@ -870,4 +932,300 @@ class TestTokenWeightPreset:
             assert "pawn=2.0" in text
             assert "queen=4.0" in text
             assert "cls=0.0" in text
+        return
+
+
+class TestOptimizedFlags:
+    def test_optimized_flags_are_parsed(self, monkeypatch):
+        with given("the optimized dataset flags"):
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--optimized-repo",
+                    "user/features",
+                    "--optimized-repo-revision",
+                    "rev0",
+                    "--optimized-cache",
+                    "/tmp/opt-cache",
+                    "--source-revision",
+                    "src1",
+                    "--motif-schema-hash",
+                    "schema1",
+                ],
+            )
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("the optimized source fields are available"):
+            assert args.optimized_repo == "user/features"
+            assert args.optimized_repo_revision == "rev0"
+            assert args.optimized_cache_dir == "/tmp/opt-cache"
+            assert args.source_revision == "src1"
+            assert args.motif_schema_hash == "schema1"
+            assert args.read_features is True
+            assert args.optimized_dir is None
+        return
+
+    def test_read_features_can_be_disabled(self, monkeypatch):
+        with given("the --no-read-features flag"):
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--optimized-dir",
+                    "/tmp/optimized",
+                    "--source-revision",
+                    "src1",
+                    "--no-read-features",
+                ],
+            )
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("features are not read and no schema hash is required"):
+            assert args.read_features is False
+            assert args.motif_schema_hash is None
+        return
+
+    def test_optimized_streaming_config_targets_both_trees(self, monkeypatch):
+        with given("optimized streaming args and a local train layout"):
+            from src.training.optimized_data import OptimizedLayout
+
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--streaming",
+                    "--optimized-dir",
+                    "/tmp/optimized",
+                    "--source-revision",
+                    "src1",
+                    "--motif-schema-hash",
+                    "schema1",
+                    "--optimized-cache",
+                    "/tmp/opt-cache",
+                ],
+            )
+            args = parse_args()
+            layout = OptimizedLayout(
+                root=Path("/tmp/optimized"),
+                split="train",
+                source_revision="src1",
+                motif_schema_hash="schema1",
+                read_features=True,
+            )
+
+        with when("the streaming train config is built"):
+            config = streaming_train_config(
+                args, data_dir="", start_step=0, optimized=layout
+            )
+
+        with then("the reader is pointed at the optimized trees"):
+            assert config.optimized_dir == "/tmp/optimized"
+            assert config.optimized_repo is None
+            assert config.source_revision == "src1"
+            assert config.motif_schema_hash == "schema1"
+            assert config.read_features is True
+            assert config.remote_split == "train"
+            assert config.remote_repo is None
+            assert config.optimized_cache_dir == "/tmp/opt-cache"
+        return
+
+    def test_remote_optimized_config_uses_the_repo(self, monkeypatch):
+        with given("a remote optimized layout"):
+            from pathlib import Path
+
+            from src.training.optimized_data import OptimizedLayout
+
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--streaming",
+                    "--optimized-repo",
+                    "user/features",
+                    "--source-revision",
+                    "src1",
+                    "--motif-schema-hash",
+                    "schema1",
+                ],
+            )
+            args = parse_args()
+            layout = OptimizedLayout(
+                root=Path("/tmp/cache"),
+                split="train",
+                source_revision="src1",
+                motif_schema_hash="schema1",
+                read_features=True,
+                repo="user/features",
+            )
+
+        with when("the streaming train config is built"):
+            config = streaming_train_config(
+                args, data_dir="", start_step=0, optimized=layout
+            )
+
+        with then("the reader streams from the optimized repo"):
+            assert config.optimized_repo == "user/features"
+            assert config.optimized_dir == ""
+            assert config.remote_repo is None
+        return
+
+    def test_resolve_optimized_data_reads_the_cli(self, monkeypatch):
+        with given("optimized CLI args and a stubbed resolver"):
+            from pathlib import Path
+
+            from src.training.optimized_data import OptimizedLayout, OptimizedSource
+
+            monkeypatch.setattr(
+                "sys.argv",
+                [
+                    "train_masked_transformer",
+                    "--streaming",
+                    "--optimized-dir",
+                    "/tmp/optimized",
+                    "--source-revision",
+                    "src1",
+                    "--motif-schema-hash",
+                    "schema1",
+                ],
+            )
+            args = parse_args()
+            train = OptimizedLayout(Path("/tmp/optimized"), "train", "src1", "schema1")
+            val = OptimizedLayout(Path("/tmp/optimized"), "test", "src1", "schema1")
+            seen: dict = {}
+
+            def fake_resolve(**kwargs):
+                seen.update(kwargs)
+                return OptimizedSource(train=train, val=val, remote=False)
+
+            monkeypatch.setattr(
+                "src.run.train_masked_transformer.resolve_optimized_source",
+                fake_resolve,
+            )
+
+        with when("the optimized data source is resolved"):
+            resolved_train, resolved_val, remote = resolve_optimized_data(args)
+
+        with then("the CLI values reach the resolver"):
+            assert resolved_train == train
+            assert resolved_val == val
+            assert remote is False
+            assert seen["optimized_dir"] == "/tmp/optimized"
+            assert seen["source_revision"] == "src1"
+            assert seen["motif_schema_hash"] == "schema1"
+            assert seen["streaming"] is True
+        return
+
+
+class TestGateProbeArgs:
+    def test_gradient_probe_is_off_by_default(self, monkeypatch):
+        with given("no gate-probe flag"):
+            monkeypatch.setattr("sys.argv", ["train_masked_transformer"])
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("the gradient probe does not run"):
+            assert args.grad_probe_every == 0
+        return
+
+    def test_gradient_probe_interval_parses(self, monkeypatch):
+        with given("a gradient probe every 50 steps"):
+            monkeypatch.setattr(
+                "sys.argv",
+                ["train_masked_transformer", "--grad-probe-every", "50"],
+            )
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("the interval reaches the training loop"):
+            assert args.grad_probe_every == 50
+        return
+
+    def test_motif_probe_batches_default_to_four(self, monkeypatch):
+        with given("no motif-probe flag"):
+            monkeypatch.setattr("sys.argv", ["train_masked_transformer"])
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("four validation batches are probed"):
+            assert args.motif_probe_batches == 4
+        return
+
+    def test_motif_probe_can_be_disabled(self, monkeypatch):
+        with given("an explicit zero motif-probe batch count"):
+            monkeypatch.setattr(
+                "sys.argv",
+                ["train_masked_transformer", "--motif-probe-batches", "0"],
+            )
+
+        with when("the arguments are parsed"):
+            args = parse_args()
+
+        with then("the probe is disabled"):
+            assert args.motif_probe_batches == 0
+        return
+
+
+class TestResumeMotifScales:
+    def test_saved_scales_skip_recalibration_on_resume(self):
+        with given("a checkpoint carrying calibrated motif scales"):
+            checkpoint = {"motif_scales": {"recon": 4.25, "aux": 2.5}}
+            args = argparse.Namespace(
+                motif_recon_scale=1.0,
+                motif_aux_scale=1.0,
+                motif_calibrate_batches=4,
+            )
+
+        with when("the resume scales are restored"):
+            restored = restore_motif_scales(checkpoint, args)
+
+        with then("the calibrated values replace the CLI defaults"):
+            assert restored is True
+            assert args.motif_recon_scale == pytest.approx(4.25)
+            assert args.motif_aux_scale == pytest.approx(2.5)
+
+        with then("recalibration is disabled for the resumed run"):
+            assert args.motif_calibrate_batches == 0
+        return
+
+    def test_a_checkpoint_without_scales_keeps_calibration(self):
+        with given("a pre-motif checkpoint and a calibration request"):
+            args = argparse.Namespace(
+                motif_recon_scale=1.0,
+                motif_aux_scale=1.0,
+                motif_calibrate_batches=4,
+            )
+
+        with when("the resume scales are restored"):
+            restored = restore_motif_scales({}, args)
+
+        with then("the arguments are untouched"):
+            assert restored is False
+            assert args.motif_calibrate_batches == 4
+            assert args.motif_recon_scale == 1.0
+        return
+
+
+class TestValidationDatasetConfig:
+    def test_validation_windows_follow_the_cli_sampling(self, monkeypatch):
+        with given("a run that samples only single-position windows"):
+            monkeypatch.setattr(
+                "sys.argv",
+                ["train_masked_transformer", "--p-single", "1.0", "--p-few", "0.0"],
+            )
+            args = parse_args()
+
+        with when("the validation dataset config is built"):
+            config = validation_dataset_config(args, [], {})
+
+        with then("the validation distribution matches training"):
+            assert config.p_single == 1.0
+            assert config.p_few == 0.0
         return

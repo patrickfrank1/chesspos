@@ -14,6 +14,12 @@ from pathlib import Path
 import pyarrow.parquet as pq
 from huggingface_hub import batch_bucket_files
 
+from src.training.optimized_data import (
+    OptimizedLayout,
+    OptimizedShard,
+    read_local_optimized_shards,
+)
+
 
 def collect_data_provenance(data_dir: Path) -> dict:
     """Describe the training data under ``data_dir``.
@@ -46,6 +52,68 @@ def collect_data_provenance(data_dir: Path) -> dict:
     }
 
 
+def summarize_optimized_shards(shards: list[OptimizedShard]) -> dict:
+    """Summarise remote optimized shard listings for checkpoint metadata."""
+    return {
+        "shards": [
+            {
+                "path": shard.relative_path,
+                "token_bytes": shard.token_bytes,
+                "feature_bytes": shard.feature_bytes,
+                "games": None,
+            }
+            for shard in shards
+        ],
+        "total_token_bytes": sum(shard.token_bytes for shard in shards),
+        "total_feature_bytes": sum(shard.feature_bytes for shard in shards),
+        "total_bytes": sum(shard.total_bytes for shard in shards),
+        "total_games": None,
+    }
+
+
+def collect_optimized_provenance(layout: OptimizedLayout) -> dict:
+    """Describe one optimized split, counting token games exactly once.
+
+    Token and feature bytes are reported separately so the checkpoint records
+    both tree versions and the real footprint of the derived dataset.
+    """
+    shards = read_local_optimized_shards(
+        layout.root,
+        layout.source_revision,
+        layout.split,
+        motif_schema_hash=layout.motif_schema_hash,
+        read_features=layout.read_features,
+    )
+    entries = []
+    total_token_bytes = 0
+    total_feature_bytes = 0
+    total_games = 0
+    for shard in shards:
+        rows = pq.ParquetFile(layout.root / shard.token_path).metadata.num_rows
+        total_token_bytes += shard.token_bytes
+        total_feature_bytes += shard.feature_bytes
+        total_games += rows
+        entries.append(
+            {
+                "path": shard.relative_path,
+                "token_bytes": shard.token_bytes,
+                "feature_bytes": shard.feature_bytes,
+                "games": rows,
+            }
+        )
+    return {
+        "split": layout.split,
+        "source_revision": layout.source_revision,
+        "motif_schema_hash": layout.motif_schema_hash,
+        "read_features": layout.read_features,
+        "shards": entries,
+        "total_token_bytes": total_token_bytes,
+        "total_feature_bytes": total_feature_bytes,
+        "total_bytes": total_token_bytes + total_feature_bytes,
+        "total_games": total_games,
+    }
+
+
 def build_metadata(
     training_config: dict,
     model_config: dict,
@@ -57,6 +125,7 @@ def build_metadata(
     train_provenance: dict,
     val_provenance: dict,
     git_commit: str | None,
+    optimized: dict | None = None,
 ) -> dict:
     """Assemble the metadata payload accompanying a checkpoint."""
     return {
@@ -69,6 +138,7 @@ def build_metadata(
             "limit_gb": data_limit_gb,
             "train": train_provenance,
             "val": val_provenance,
+            "optimized": optimized,
         },
         "git_commit": git_commit,
     }
