@@ -44,6 +44,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-samples", type=int, default=20)
     parser.add_argument("--umap-neighbors", type=int, default=30)
     parser.add_argument("--umap-min-dist", type=float, default=0.05)
+    parser.add_argument(
+        "--umap-sample",
+        type=int,
+        default=30000,
+        help="Maximum points used for the 2-D UMAP projection",
+    )
+    parser.add_argument("--umap-epochs", type=int, default=200)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--overwrite", action="store_true")
     return parser.parse_args()
@@ -134,6 +141,7 @@ def _project_umap(
     neighbors: int,
     min_dist: float,
     seed: int,
+    epochs: int,
 ) -> np.ndarray:
     import umap
 
@@ -143,7 +151,9 @@ def _project_umap(
         min_dist=min_dist,
         metric="euclidean",
         random_state=seed,
-        n_jobs=-1,
+        n_jobs=1,
+        n_epochs=epochs,
+        compatibility_layout=True,
     )
     return reducer.fit_transform(values)
 
@@ -247,12 +257,20 @@ def main() -> int:
         flush=True,
     )
 
+    rng = np.random.default_rng(args.seed)
+    umap_rows = np.arange(values.shape[0])
+    if umap_rows.size > args.umap_sample:
+        umap_rows = np.sort(rng.choice(umap_rows, size=args.umap_sample, replace=False))
+    print(f"UMAP sample: {umap_rows.size} positions", flush=True)
     umap_coords = _project_umap(
-        reduced,
+        reduced[umap_rows],
         args.umap_neighbors,
         args.umap_min_dist,
         args.seed,
+        args.umap_epochs,
     )
+    umap_clusters = clusters[umap_rows]
+    umap_phase = frame["phase"].to_numpy()[umap_rows]
 
     game_labels = frame["game_id"].to_numpy()
     opening_labels = frame["opening"].to_numpy()
@@ -311,23 +329,39 @@ def main() -> int:
     labelled["cluster"] = clusters
     labelled["pca0"] = reduced[:, 0]
     labelled["pca1"] = reduced[:, 1]
-    labelled["umap0"] = umap_coords[:, 0]
-    labelled["umap1"] = umap_coords[:, 1]
     labelled.to_parquet(output_dir / "points.parquet", index=False)
+    pd.DataFrame(
+        {
+            "row": umap_rows,
+            "cluster": umap_clusters,
+            "umap0": umap_coords[:, 0],
+            "umap1": umap_coords[:, 1],
+            "phase": umap_phase,
+            "ply": frame["ply"].to_numpy()[umap_rows],
+            "material": frame["material"].to_numpy()[umap_rows],
+            "game_id": frame["game_id"].to_numpy()[umap_rows],
+            "opening": frame["opening"].to_numpy()[umap_rows],
+        }
+    ).to_parquet(output_dir / "umap_points.parquet", index=False)
 
     _scatter(
-        plots / "umap_clusters.png", umap_coords, clusters, "UMAP · HDBSCAN clusters"
+        plots / "umap_clusters.png",
+        umap_coords,
+        umap_clusters,
+        "UMAP · HDBSCAN clusters",
     )
-    _scatter(plots / "umap_phase.png", umap_coords, phase_labels, "UMAP · phase")
+    _scatter(plots / "umap_phase.png", umap_coords, umap_phase, "UMAP · phase")
+    umap_game_labels = game_labels[umap_rows]
     top_games = game_counts.head(20).index.to_numpy()
-    game_colours = np.where(np.isin(game_labels, top_games), game_labels, -1).astype(
-        str
-    )
+    game_colours = np.where(
+        np.isin(umap_game_labels, top_games), umap_game_labels, -1
+    ).astype(str)
     _scatter(plots / "umap_games.png", umap_coords, game_colours, "UMAP · 20 games")
+    umap_openings = opening_labels[umap_rows]
     top_openings_12 = frame["opening"].value_counts().head(12).index
     opening_colours = np.where(
-        frame["opening"].isin(top_openings_12).to_numpy(),
-        opening_labels,
+        np.isin(umap_openings, top_openings_12.to_numpy()),
+        umap_openings,
         "other",
     )
     _scatter(
@@ -339,7 +373,7 @@ def main() -> int:
     _scatter(
         plots / "umap_ply.png",
         umap_coords,
-        frame["ply"].to_numpy(),
+        frame["ply"].to_numpy()[umap_rows],
         "UMAP · ply",
         categorical=False,
         colourbar_label="ply",
@@ -347,7 +381,7 @@ def main() -> int:
     _scatter(
         plots / "umap_material.png",
         umap_coords,
-        frame["material"].to_numpy(),
+        frame["material"].to_numpy()[umap_rows],
         "UMAP · material balance (White POV)",
         categorical=False,
         colourbar_label="material",
