@@ -714,6 +714,34 @@ class TestChunkedRunPlan:
             assert outcome.failed == {}
         return
 
+    def test_a_completed_shard_finalizes_before_later_chunks(self, tmp_path):
+        with given("two chunked shards and a single worker"):
+            config = make_etl_config(tmp_path, chunks_per_shard=2, concurrency=1)
+            plans = plan_shards(
+                [
+                    "test/source_a/batch_0000.parquet",
+                    "test/source_a/batch_0001.parquet",
+                ],
+                config,
+            )
+            executor = FakeExecutor()
+
+        with when("the plans are run"):
+            outcome = run_plan(
+                plans,
+                executor=executor,
+                marker_loader=lambda path: None,
+                config=config,
+            )
+
+        with then("the first shard finalizes before the second shard's chunks"):
+            assert executor.chunk_order == [0, 1, None, 0, 1, None]
+            assert [result["shard"] for result in outcome.processed] == [
+                plan.path for plan in plans
+            ]
+            assert outcome.failed == {}
+        return
+
     def test_a_permanently_failed_chunk_skips_the_finalize(self, tmp_path):
         with given("a chunk that always fails"):
             config = make_etl_config(tmp_path, chunks_per_shard=2, max_retries=0)

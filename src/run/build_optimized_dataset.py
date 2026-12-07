@@ -339,7 +339,9 @@ def run_plan(
                 if remaining <= 0 and plan.path not in failed_shards:
                     finalize = finalize_items.pop(plan.path, None)
                     if finalize is not None:
-                        pending.append(finalize)
+                        # Run the merge/upload before more chunk work; otherwise
+                        # a large chunk queue starves completed shards.
+                        pending.insert(0, finalize)
                 continue
             entry = dict(result)
             entry["status"] = "complete"
