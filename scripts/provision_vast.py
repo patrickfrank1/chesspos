@@ -48,6 +48,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--destroy", type=int, default=None, help="destroy the given instance"
     )
+    parser.add_argument(
+        "--offer-id",
+        type=int,
+        default=None,
+        help="skip the interactive search and create this offer directly",
+    )
     parser.add_argument("--yes", action="store_true", help="skip confirmation")
     return parser.parse_args()
 
@@ -191,7 +197,16 @@ def main() -> None:
         return
 
     instance_id = args.instance_id
-    if instance_id is None:
+    if args.offer_id is not None:
+        if not confirm(
+            f"provision offer {args.offer_id} (disk={args.disk}GB, "
+            f"image={args.image})?",
+            args.yes,
+        ):
+            print("aborted")
+            return
+        instance_id = create_instance(args, args.offer_id)
+    elif instance_id is None:
         offers = search_offers(args)
         if not offers:
             sys.exit("no offers matched the query")
