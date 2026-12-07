@@ -928,6 +928,42 @@ class TestFineTuneOptions:
             ]
         return
 
+    def test_autoencoder_bottleneck_joins_the_encoder_group(self):
+        with given("a fully unfrozen attention autoencoder classifier"):
+            config = AttentionAutoencoderConfig(
+                vocab_size=VOCAB_SIZE,
+                d_model=2,
+                n_heads=1,
+                n_layers=1,
+                d_ff=4,
+                dropout=0.0,
+                max_seq_len=512,
+                max_segments=8,
+                latent_dim=4,
+                n_decoder_layers=1,
+            )
+            encoder = AttentionAutoencoderModel(config)
+            head = PoolingClassifier(PoolingClassifierConfig(d_model=4))
+            model = FrozenEncoderClassifier(
+                encoder, head, feature="native", unfreeze_all=True
+            )
+
+        with when("the optimizer is built"):
+            optimizer = build_optimizer(
+                model, lr=1e-3, encoder_lr=1e-5, weight_decay=0.0
+            )
+
+        with then("the bottleneck trains and the unused decoder does not"):
+            optimized = {
+                id(parameter)
+                for group in optimizer.param_groups
+                for parameter in group["params"]
+            }
+            assert id(encoder.bottleneck.query) in optimized
+            assert id(encoder.bottleneck.out.weight) in optimized
+            assert id(encoder.decoder.from_latent.weight) not in optimized
+        return
+
     def test_train_epoch_reaches_unfrozen_encoder_parameters(self):
         with given("a fully unfrozen classifier and a small plan"):
             encoder = MaskedStreamTransformer(tiny_config())

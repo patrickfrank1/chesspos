@@ -205,6 +205,24 @@ def load_parent_encoder(path: str, device: torch.device) -> nn.Module:
     return encoder
 
 
+def _trainable_encoder_parameters(encoder: nn.Module):
+    """Yield the parameters that form the downstream encoder path.
+
+    Transformer checkpoints expose the trunk directly. The attention
+    autoencoder keeps its sequence encoder and its bottleneck in sibling
+    modules, and its decoder/motif readouts are not on the classification path,
+    so only the encoder and bottleneck are returned.
+    """
+    trunk = getattr(encoder, "encoder", None)
+    bottleneck = getattr(encoder, "bottleneck", None)
+    if isinstance(trunk, nn.Module) and isinstance(bottleneck, nn.Module):
+        yield from trunk.parameters()
+        yield from bottleneck.parameters()
+        return
+    yield from encoder.parameters()
+    return
+
+
 def build_optimizer(
     model: FrozenEncoderClassifier,
     lr: float,
@@ -213,7 +231,9 @@ def build_optimizer(
 ) -> torch.optim.Optimizer:
     """Separate parameter groups: unfrozen encoder blocks train slowly."""
     encoder_params = [
-        parameter for parameter in model.encoder.parameters() if parameter.requires_grad
+        parameter
+        for parameter in _trainable_encoder_parameters(model.encoder)
+        if parameter.requires_grad
     ]
     head_params = [
         parameter for parameter in model.head.parameters() if parameter.requires_grad
