@@ -1,3 +1,4 @@
+import os
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +13,15 @@ from src.dataset.config import (
     PreprocessingConfig,
 )
 from src.dataset.etl import ChessPositionDataset
+
+# Ray writes its session data (logs, runtime-env working directories, and the
+# virtualenv built by the ``uv run`` runtime-env hook) under ``RAY_TMPDIR``.
+# The default is ``/tmp``, which is a small tmpfs on some hosts: one test run
+# can fill it and drive the whole machine into Ray's OOM killer, which then
+# also kills workers of unrelated Ray jobs (e.g. a production ETL run).
+# Keep test sessions on disk instead. ``get_default_system_temp_dir`` reads
+# this variable when a cluster starts, so setting it at import time is enough.
+os.environ.setdefault("RAY_TMPDIR", "/var/tmp/ray-tests")
 
 
 @pytest.fixture

@@ -77,7 +77,14 @@ class TestRayTrainFit:
                 ignore_reinit_error=True,
                 runtime_env={
                     "working_dir": str(REPO_ROOT),
-                    "excludes": [".venv", ".git", "data", "ray_results"],
+                    "excludes": [
+                        ".venv",
+                        "venv",
+                        "__pycache__",
+                        ".git",
+                        "data",
+                        "ray_results",
+                    ],
                 },
             )
             try:
