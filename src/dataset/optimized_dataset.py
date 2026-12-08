@@ -14,6 +14,8 @@ under ``_parts/`` are local resume artifacts only.
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import hashlib
 import json
 import logging
@@ -84,6 +86,27 @@ ID_TO_RESULT = {
     2: "1/2-1/2",
     3: "",
 }
+
+try:
+    _LIBC = ctypes.CDLL("libc.so.6")
+except OSError:  # pragma: no cover - non-glibc platforms
+    _LIBC = None
+
+
+def release_memory() -> None:
+    """Return freed allocator memory to the OS after a large batch.
+
+    Ray reuses a worker process for many chunk tasks. Arrow's mimalloc pool
+    and the glibc arenas can retain freed tables, so worker RSS creeps up over
+    hours until Ray's node-memory monitor kills the worker. Releasing unused
+    allocator memory after every batch keeps worker RSS flat.
+    """
+    pa.default_memory_pool().release_unused()
+    if _LIBC is not None and hasattr(_LIBC, "malloc_trim"):
+        _LIBC.malloc_trim(0)
+    gc.collect()
+    return
+
 
 DEFAULT_SOURCE_REPO = "patrickfrank1/chess-positions"
 DEFAULT_OPTIMIZED_REPO = "patrickfrank1/chess-positions-with-features"
@@ -1079,6 +1102,7 @@ def process_source_shard(
         _save_parts_manifest(parts_manifest_path, parts_manifest)
         positions += batch_positions
         rows += batch.num_rows
+        release_memory()
         if stopped_at_cap:
             break
         if config.max_positions is not None and positions >= config.max_positions:
@@ -1118,6 +1142,8 @@ def process_source_shard(
         )
         markers[tree] = marker
         outputs[tree] = output
+
+    release_memory()
 
     if config.upload:
         local_markers = {
@@ -1295,6 +1321,7 @@ def process_source_chunk(
         rows += batch.num_rows
         positions += batch_positions
         row_index += batch.num_rows
+        release_memory()
 
     _write_json_atomic(
         chunk_manifest_path(config, relative_path, chunk_index, chunk_count),

@@ -1084,3 +1084,29 @@ class TestChunkedProcessing:
                     Path(chunked.output_dir) / repo
                 ) == read_parquet_rows(Path(single.output_dir) / repo)
         return
+
+    def test_chunk_releases_allocator_memory_after_each_batch(
+        self, tmp_path, monkeypatch
+    ):
+        with given("a source shard and a recording allocator release"):
+            source_root = tmp_path / "source"
+            relative = "test/source_a/batch_0000.parquet"
+            write_source_shard(
+                source_root,
+                relative,
+                [make_game_row(seed, 2) for seed in range(8)],
+            )
+            config = make_etl_config(tmp_path, chunks_per_shard=2, games_per_batch=2)
+            calls: list[None] = []
+            monkeypatch.setattr(
+                optimized_dataset, "release_memory", lambda: calls.append(None)
+            )
+
+        with when("one chunk is processed"):
+            process_source_chunk(
+                config, relative, 0, 2, source_path=source_root / relative
+            )
+
+        with then("allocator memory is released once per processed batch"):
+            assert len(calls) == 2
+        return
