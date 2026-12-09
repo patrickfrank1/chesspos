@@ -303,9 +303,9 @@ def test_ingest_cli_reports_the_pass1_stats(tmp_path, capsys):
 
     with then("the stats are printed and the exit code is zero"):
         assert code == 0
-        assert payload["games_seen"] == 1
-        assert payload["games_accepted"] == 1
-        assert payload["positions"] == 0
+        assert payload["stats"]["games_seen"] == 1
+        assert payload["stats"]["games_accepted"] == 1
+        assert payload["stats"]["positions"] == 0
     return
 
 

@@ -352,7 +352,7 @@ def ingest_pass2(
         if plies:
             retained_segments = [segments[ply - 1] for ply in plies]
             vectors = np.asarray(embedder.embed(retained_segments), dtype=np.float32)
-            if codec is not None:
+            if codec is not None and not getattr(embedder, "quantized", False):
                 vectors = codec.quantize(vectors)
             rows = _position_rows(record, segments, hashes, vectors, plies)
             positions_store.add(rows)

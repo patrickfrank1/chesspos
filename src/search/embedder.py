@@ -85,6 +85,10 @@ class QuantizingEmbedder:
         self.codec = codec
         self.dim = base.dim
         self.vocab_size = getattr(base, "vocab_size", None)
+        self.model = getattr(base, "model", None)
+        self.device = getattr(base, "device", "cpu")
+        self.batch_size = getattr(base, "batch_size", 256)
+        self.bf16 = getattr(base, "bf16", None)
         return
 
     def embed(self, segments: Sequence[np.ndarray]) -> np.ndarray:
