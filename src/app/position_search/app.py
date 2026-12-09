@@ -16,7 +16,16 @@ from pydantic import BaseModel, Field
 from src.dataset.motifs import MotifSchema, extract_features
 from src.dataset.token_stream import TokenStreamEncoder
 from src.search.codec import decode_board
-from src.search.query import GameHit, group_position_hits
+from src.search.query import (
+    GameHit,
+    assemble_game,
+    fetch_games,
+    find_games_by_position,
+    group_position_hits,
+    opening_codes,
+    opening_stats,
+)
+from src.search.schema import game_id_to_int
 from src.search.rerank import (
     RerankConfig,
     active_motifs,
@@ -103,6 +112,9 @@ def create_app(
     codec=None,
     nprobes: int = 20,
     candidate_limit: int = 4000,
+    games_store=None,
+    opening_book=None,
+    openings_store=None,
 ) -> FastAPI:
     """Build the app around an open position store and a checkpoint embedder."""
     examples = tuple(examples)
@@ -208,5 +220,51 @@ def create_app(
             },
             "games": [_game_payload(game) for game in games],
         }
+
+    @app.get("/api/games/by-position")
+    def games_by_position(position_hash: int, n_games: int = 10) -> dict:
+        hits = find_games_by_position(store, position_hash, n_games=n_games)
+        fetched = (
+            fetch_games(games_store, [hit.game_id for hit in hits])
+            if games_store is not None
+            else {}
+        )
+        payload = []
+        for hit in hits:
+            data = hit.to_dict()
+            row = fetched.get(hit.game_id)
+            data["game"] = (
+                assemble_game(row, hit_ply=hit.best_ply) if row is not None else None
+            )
+            payload.append(data)
+        return {
+            "position_hash": f"{int(position_hash):016x}",
+            "games": payload,
+        }
+
+    @app.get("/api/games/{game_id}")
+    def game_by_id(game_id: str) -> dict:
+        if games_store is None:
+            raise HTTPException(status_code=501, detail="games table not configured")
+        try:
+            value = game_id_to_int(game_id)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        row = games_store.get(value)
+        if row is None:
+            raise HTTPException(status_code=404, detail="game not found")
+        return assemble_game(row)
+
+    @app.get("/api/openings/stats")
+    def opening_stats_endpoint(position_hash: int) -> dict:
+        if opening_book is None:
+            raise HTTPException(status_code=501, detail="opening book not configured")
+        return opening_stats(opening_book, position_hash)
+
+    @app.get("/api/openings/codes")
+    def opening_codes_endpoint(position_hash: int) -> dict:
+        if opening_book is None or openings_store is None:
+            raise HTTPException(status_code=501, detail="opening tables not configured")
+        return opening_codes(opening_book, openings_store, position_hash)
 
     return app

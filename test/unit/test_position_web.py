@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as dt
+
 import chess
 from fastapi.testclient import TestClient
 
@@ -196,4 +198,94 @@ def test_serve_cli_defaults_to_localhost():
         assert args.host == "127.0.0.1"
         assert args.port == 8000
         assert args.table == "positions"
+    return
+
+
+def test_game_endpoint_returns_a_replayed_game(tmp_path):
+    with given("a games table and a position store"):
+        from src.search.games_store import GamesStore
+        from src.search.moves import pack_moves
+        from src.search.schema import OP_ECO_SOURCE_HEADER, GameRow
+
+        games = GamesStore(tmp_path / "db", create=True, overwrite=True)
+        games.add(
+            [
+                GameRow(
+                    game_id=0x0123456789ABCDEF,
+                    header_id=1,
+                    content_hash=b"\x01" * 16,
+                    n_plies=2,
+                    dedup_group_size=1,
+                    white="Alice",
+                    black="Bob",
+                    white_elo=2500,
+                    black_elo=2400,
+                    result="1-0",
+                    utc_date=dt.date(2026, 12, 9),
+                    year=2026,
+                    event="Test",
+                    site="Test",
+                    round="1",
+                    eco="C20",
+                    eco_id=1,
+                    eco_source=OP_ECO_SOURCE_HEADER,
+                    book_end_ply=0,
+                    start_fen=None,
+                    moves=tuple(pack_moves(["e2e4", "e7e5"])),
+                    split="train",
+                )
+            ]
+        )
+        client = TestClient(
+            create_app(
+                store=MemoryPositionStore(dim=8),
+                embedder=FakeEmbedder(dim=8),
+                games_store=games,
+            )
+        )
+
+    with when("the game is requested by its hex id"):
+        response = client.get("/api/games/0123456789abcdef")
+
+    with then("the replayed move list is returned"):
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["white"] == "Alice"
+        assert [move["uci"] for move in payload["moves"]] == ["e2e4", "e7e5"]
+    return
+
+
+def test_games_by_position_endpoint_groups_exact_occurrences():
+    with given("a position store with a known position hash"):
+        store = MemoryPositionStore(dim=8)
+        store.add([make_position_row(game_id=7, ply=3, position_hash=42)])
+        client = TestClient(create_app(store=store, embedder=FakeEmbedder(dim=8)))
+
+    with when("the position hash is looked up"):
+        response = client.get("/api/games/by-position", params={"position_hash": 42})
+
+    with then("the matching game is returned"):
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["games"][0]["game_id"] == f"{7:016x}"
+        assert payload["games"][0]["ply"] == 3
+    return
+
+
+def test_opening_stats_endpoint_requires_the_book(tmp_path):
+    with given("an app without opening tables"):
+        client = TestClient(
+            create_app(
+                store=MemoryPositionStore(dim=8),
+                embedder=FakeEmbedder(dim=8),
+            )
+        )
+
+    with when("the opening endpoints are called"):
+        stats = client.get("/api/openings/stats", params={"position_hash": 1})
+        codes = client.get("/api/openings/codes", params={"position_hash": 1})
+
+    with then("the app reports the missing configuration"):
+        assert stats.status_code == 501
+        assert codes.status_code == 501
     return

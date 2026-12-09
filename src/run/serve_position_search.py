@@ -17,6 +17,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--codec-json", default=None)
     parser.add_argument("--nprobes", type=int, default=20)
     parser.add_argument("--candidate-limit", type=int, default=4000)
+    parser.add_argument("--opening-book-db", default=None)
+    parser.add_argument("--openings-db", default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--table", default="positions")
@@ -49,6 +51,23 @@ def build_app(args: argparse.Namespace):
         codec=codec,
         table_name=args.table,
     )
+    games_store = None
+    try:
+        from src.search.games_store import GamesStore
+
+        games_store = GamesStore(Path(args.index))
+    except (FileNotFoundError, OSError, ValueError):
+        games_store = None
+    opening_book = None
+    openings_store = None
+    if args.opening_book_db:
+        from src.search.opening_book_store import OpeningBookStore
+
+        opening_book = OpeningBookStore(args.opening_book_db)
+    if args.openings_db:
+        from src.search.openings_store import OpeningsStore
+
+        openings_store = OpeningsStore(args.openings_db)
     return create_app(
         store=store,
         embedder=embedder,
@@ -56,6 +75,9 @@ def build_app(args: argparse.Namespace):
         codec=codec,
         nprobes=args.nprobes,
         candidate_limit=args.candidate_limit,
+        games_store=games_store,
+        opening_book=opening_book,
+        openings_store=openings_store,
     )
 
 
