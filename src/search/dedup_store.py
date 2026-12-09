@@ -178,6 +178,12 @@ class DedupStore:
         )
         return [_content_from_arrow(row) for row in rows]
 
+    def all_content(self) -> list[GameContentRow]:
+        """Return the whole compact dedup projection."""
+        return [
+            _content_from_arrow(row) for row in self._content.to_arrow().to_pylist()
+        ]
+
     def resolve_alias(self, game_id: int) -> int:
         """Resolve one id through the alias table."""
         return self.resolve_ids([int(game_id)])[int(game_id)]

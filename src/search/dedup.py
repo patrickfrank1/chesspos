@@ -186,3 +186,150 @@ class SortedHashSet:
         if start == stop:
             return (0, 0)
         return (start, stop)
+
+
+@dataclass(frozen=True)
+class DedupCandidate:
+    """A candidate game for the dedup pass."""
+
+    game_id: int
+    metadata: GameMetadata
+    source: str = ""
+
+
+@dataclass(frozen=True)
+class DedupAlias:
+    """A duplicate/legacy id pointing at a canonical game."""
+
+    alias_game_id: int
+    canonical_game_id: int
+    content_hash: bytes
+    reason: int
+    source: str = ""
+
+
+@dataclass(frozen=True)
+class DedupPlan:
+    """Accepted canonical games, aliases and ingest counters."""
+
+    accepted: tuple[DedupCandidate, ...]
+    aliases: tuple[DedupAlias, ...]
+    same_content_candidates: int
+    duplicates_exact: int
+    duplicates_near: int
+    duplicates_ambiguous: int
+
+
+def _is_exact_metadata(first: GameMetadata, second: GameMetadata) -> bool:
+    return (
+        normalise_name(first.white) == normalise_name(second.white)
+        and normalise_name(first.black) == normalise_name(second.black)
+        and first.date == second.date
+        and (first.result or "").strip() == (second.result or "").strip()
+    )
+
+
+def plan_dedup(
+    candidates: Sequence[DedupCandidate],
+    existing: Mapping[bytes, Sequence[DedupCandidate]] | None = None,
+) -> DedupPlan:
+    """Resolve duplicates within a batch and against existing canonical games."""
+    existing = existing or {}
+    grouped: dict[bytes, list[DedupCandidate]] = {}
+    for candidate in candidates:
+        grouped.setdefault(candidate.metadata.content_hash, []).append(candidate)
+
+    accepted: list[DedupCandidate] = []
+    aliases: list[DedupAlias] = []
+    same_content = exact = near = ambiguous = 0
+
+    for content_hash, group in grouped.items():
+        if len(group) > 1 or content_hash in existing:
+            same_content += len(group)
+
+        winner_index = choose_canonical(
+            [candidate.metadata for candidate in group],
+            [candidate.game_id for candidate in group],
+        )
+        winner = group[winner_index]
+        survivors = [winner]
+        for index, candidate in enumerate(group):
+            if index == winner_index:
+                continue
+            decision = classify_pair(winner.metadata, candidate.metadata)
+            if decision is DuplicateDecision.EXACT:
+                if _is_exact_metadata(winner.metadata, candidate.metadata):
+                    exact += 1
+                    reason = 0
+                else:
+                    near += 1
+                    reason = 1
+                aliases.append(
+                    DedupAlias(
+                        alias_game_id=candidate.game_id,
+                        canonical_game_id=winner.game_id,
+                        content_hash=content_hash,
+                        reason=reason,
+                        source=candidate.source,
+                    )
+                )
+            elif decision is DuplicateDecision.AMBIGUOUS:
+                ambiguous += 1
+                aliases.append(
+                    DedupAlias(
+                        alias_game_id=candidate.game_id,
+                        canonical_game_id=winner.game_id,
+                        content_hash=content_hash,
+                        reason=1,
+                        source=candidate.source,
+                    )
+                )
+            else:
+                survivors.append(candidate)
+
+        for candidate in survivors:
+            match: tuple[DedupCandidate, int] | None = None
+            for existing_candidate in existing.get(content_hash, ()):
+                decision = classify_pair(
+                    existing_candidate.metadata, candidate.metadata
+                )
+                if decision is DuplicateDecision.EXACT:
+                    if _is_exact_metadata(
+                        existing_candidate.metadata, candidate.metadata
+                    ):
+                        exact += 1
+                        match = (existing_candidate, 0)
+                    else:
+                        near += 1
+                        match = (existing_candidate, 1)
+                    break
+                if decision is DuplicateDecision.AMBIGUOUS:
+                    ambiguous += 1
+                    match = (existing_candidate, 1)
+                    break
+            if match is None:
+                accepted.append(candidate)
+                continue
+            if match[0].game_id == candidate.game_id:
+                # The candidate is already the canonical game (idempotent re-run).
+                continue
+            aliases.append(
+                DedupAlias(
+                    alias_game_id=candidate.game_id,
+                    canonical_game_id=match[0].game_id,
+                    content_hash=content_hash,
+                    reason=match[1],
+                    source=candidate.source,
+                )
+            )
+
+    accepted.sort(key=lambda candidate: candidate.game_id)
+    aliases.sort(key=lambda alias: alias.alias_game_id)
+    return DedupPlan(
+        accepted=tuple(accepted),
+        aliases=tuple(aliases),
+        same_content_candidates=same_content,
+        duplicates_exact=exact,
+        duplicates_near=near,
+        duplicates_ambiguous=ambiguous,
+    )

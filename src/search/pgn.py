@@ -1,0 +1,134 @@
+"""PGN pass 1: headers, mainline moves, identity and metadata."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+import chess.pgn
+
+from src.search.dedup import GameMetadata, parse_pgn_date
+from src.search.game_identity import GameIdentity, compute_identity
+from src.search.openings import EcoHeader, parse_eco_header
+
+
+@dataclass(frozen=True)
+class GameRecord:
+    """One non-empty PGN game with its pass-1 identity and metadata."""
+
+    source: str
+    offset: int
+    headers: dict[str, str]
+    identity: GameIdentity
+    metadata: GameMetadata
+    moves: tuple[str, ...]
+    start_fen: str | None
+    eco: EcoHeader | None
+
+    @property
+    def game_id(self) -> int:
+        return self.identity.game_id
+
+    @property
+    def content_hash(self) -> bytes:
+        return self.identity.content_hash
+
+    @property
+    def n_plies(self) -> int:
+        return self.identity.n_plies
+
+
+@dataclass(frozen=True)
+class PgnScan:
+    """The result of scanning one PGN file."""
+
+    records: tuple[GameRecord, ...] = ()
+    games_seen: int = 0
+    empty_games: int = 0
+    parse_failures: int = 0
+
+
+def _int_header(headers: chess.pgn.Headers, key: str) -> int:
+    raw = (headers.get(key) or "").strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return 0
+
+
+def _record(source: str, offset: int, game: chess.pgn.Game) -> GameRecord:
+    moves = tuple(move.uci() for move in game.mainline_moves())
+    identity = compute_identity(game)
+    headers = dict(game.headers)
+    metadata = GameMetadata(
+        content_hash=identity.content_hash,
+        n_plies=len(moves),
+        white=headers.get("White", ""),
+        black=headers.get("Black", ""),
+        white_elo=_int_header(game.headers, "WhiteElo"),
+        black_elo=_int_header(game.headers, "BlackElo"),
+        result=headers.get("Result", ""),
+        date=parse_pgn_date(headers),
+        event=headers.get("Event", ""),
+        site=headers.get("Site", ""),
+        has_pgn=True,
+    )
+    return GameRecord(
+        source=source,
+        offset=offset,
+        headers=headers,
+        identity=identity,
+        metadata=metadata,
+        moves=moves,
+        start_fen=identity.start_fen,
+        eco=parse_eco_header(headers),
+    )
+
+
+def scan_pgn(path: str | Path, *, limit: int | None = None) -> PgnScan:
+    """Scan one PGN, skipping header-only blocks and recording byte offsets."""
+    source = str(path)
+    records: list[GameRecord] = []
+    games_seen = empty_games = parse_failures = 0
+    with Path(path).open("r", encoding="utf-8", errors="ignore") as handle:
+        while limit is None or games_seen < limit:
+            offset = handle.tell()
+            try:
+                game = chess.pgn.read_game(handle)
+            except (ValueError, IndexError):
+                parse_failures += 1
+                continue
+            if game is None:
+                break
+            games_seen += 1
+            if not any(game.mainline_moves()):
+                empty_games += 1
+                continue
+            records.append(_record(source, offset, game))
+    return PgnScan(
+        records=tuple(records),
+        games_seen=games_seen,
+        empty_games=empty_games,
+        parse_failures=parse_failures,
+    )
+
+
+def scan_pgn_files(
+    paths: Sequence[str | Path], *, limit_per_file: int | None = None
+) -> PgnScan:
+    """Scan several PGNs and merge their counts and records."""
+    records: list[GameRecord] = []
+    games_seen = empty_games = parse_failures = 0
+    for path in paths:
+        scan = scan_pgn(path, limit=limit_per_file)
+        records.extend(scan.records)
+        games_seen += scan.games_seen
+        empty_games += scan.empty_games
+        parse_failures += scan.parse_failures
+    return PgnScan(
+        records=tuple(records),
+        games_seen=games_seen,
+        empty_games=empty_games,
+        parse_failures=parse_failures,
+    )
