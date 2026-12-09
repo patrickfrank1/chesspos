@@ -112,6 +112,61 @@ class MemoryPositionStore:
             )
         return hits
 
+    def search_codes(
+        self,
+        codes: np.ndarray,
+        *,
+        limit: int,
+        candidate_limit: int = 4000,
+        nprobes: int = 20,
+        filter: PositionFilter | None = None,
+        where: str | None = None,
+    ) -> list[PositionHit]:
+        """Brute-force cosine over the stored vectors for code-based queries."""
+        del candidate_limit, nprobes
+        if where is not None:
+            raise ValueError("MemoryPositionStore only accepts PositionFilter")
+        if limit <= 0:
+            return []
+        query = np.asarray(codes, dtype=np.float32).ravel()
+        if query.size != self.dim:
+            raise ValueError(f"query has {query.size} dimensions, expected {self.dim}")
+        norm = float(np.linalg.norm(query))
+        if norm <= 0:
+            raise ValueError("query vector must be non-zero")
+        query = query / norm
+        indices = np.fromiter(
+            (
+                index
+                for index, row in enumerate(self.rows)
+                if filter is None or filter.matches(row)
+            ),
+            dtype=np.int64,
+        )
+        if indices.size == 0:
+            return []
+        scores = self._vectors[indices] @ query
+        order = np.argsort(-scores, kind="stable")[: min(limit, indices.size)]
+        hits = []
+        for slot in order:
+            row = self.rows[int(indices[int(slot)])]
+            hits.append(
+                PositionHit(
+                    game_id=row.game_id,
+                    ply=row.ply,
+                    packed_position=row.packed_position,
+                    distance=1.0 - float(scores[int(slot)]),
+                    white_elo=row.white_elo,
+                    black_elo=row.black_elo,
+                    utc_date=row.utc_date,
+                    year=row.year,
+                    result=row.result,
+                    split=row.split,
+                    n_pieces=row.n_pieces,
+                )
+            )
+        return hits
+
     def create_index(
         self,
         *,
@@ -121,6 +176,32 @@ class MemoryPositionStore:
     ) -> None:
         del index_type, num_partitions, num_sub_vectors
         return
+
+    def find_by_position_hash(
+        self, position_hash: int, *, limit: int = 1000
+    ) -> list[PositionHit]:
+        """Return exact-position occurrences with zero distance."""
+        if limit <= 0:
+            return []
+        hits = [
+            PositionHit(
+                game_id=row.game_id,
+                ply=row.ply,
+                packed_position=row.packed_position,
+                distance=0.0,
+                white_elo=row.white_elo,
+                black_elo=row.black_elo,
+                utc_date=row.utc_date,
+                year=row.year,
+                result=row.result,
+                split=row.split,
+                n_pieces=row.n_pieces,
+            )
+            for row in self.rows
+            if int(row.position_hash) == int(position_hash)
+        ]
+        hits.sort(key=lambda hit: (hit.game_id, hit.ply))
+        return hits[:limit]
 
     def optimize(self) -> None:
         return

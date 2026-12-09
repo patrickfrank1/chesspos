@@ -7,6 +7,7 @@ from bdd import given, then, when
 from src.search.lancedb_store import LancePositionStore
 from src.search.memory_store import MemoryPositionStore
 from src.search.store import PositionFilter
+from src.search.vector_codec import fit_affine_codec
 from position_support import make_position_row
 
 
@@ -204,4 +205,41 @@ def test_f16_storage_stays_within_budget(tmp_path):
 
     with then("the compact schema keeps roughly one kilobyte per position"):
         assert bytes_per_row < 1300
+    return
+
+
+def test_int8_signature_search_reranks_with_the_codec(tmp_path):
+    with given("four calibrated int8 code vectors"):
+        rng = np.random.default_rng(3)
+        vectors = rng.normal(size=(4, 8)).astype(np.float32)
+        vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+        codec = fit_affine_codec(vectors)
+        codes = codec.quantize(vectors)
+        rows = [
+            make_position_row(
+                vector=codes[index],
+                game_id=index,
+                ply=1,
+                position_hash=index + 1,
+            )
+            for index in range(4)
+        ]
+        store = LancePositionStore(
+            tmp_path / "db",
+            dim=8,
+            dtype="int8",
+            codec=codec,
+            create=True,
+            overwrite=True,
+        )
+        store.add(rows)
+
+    with when("the signature index is built and the first code is queried"):
+        store.create_signature_index(num_partitions=2)
+        hits = store.search_codes(codes[0], limit=2)
+
+    with then("the exact code is reranked first"):
+        assert hits
+        assert hits[0].game_id == 0
+        assert hits[0].distance == pytest.approx(0.0, abs=1e-5)
     return

@@ -18,7 +18,9 @@ from src.search.schema import (
     position_schema,
     rows_to_table,
 )
+from src.search.signature import query_signature
 from src.search.store import PositionFilter, PositionHit
+from src.search.vector_codec import AffineCodec
 
 DEFAULT_TABLE = "positions"
 
@@ -31,6 +33,8 @@ class LancePositionStore:
         path: str | Path,
         *,
         dim: int,
+        dtype: str = "float16",
+        codec: AffineCodec | None = None,
         create: bool = False,
         overwrite: bool = False,
         table_name: str = DEFAULT_TABLE,
@@ -39,11 +43,13 @@ class LancePositionStore:
             raise ValueError("dim must be positive")
         self.path = Path(path)
         self.dim = dim
+        self.dtype = dtype
+        self.codec = codec
         self.table_name = table_name
         self._db = lancedb.connect(str(self.path))
         if create:
-            schema = position_schema(dim)
-            empty = rows_to_table([], dim)
+            schema = position_schema(dim, dtype=dtype)
+            empty = rows_to_table([], dim, dtype=dtype)
             mode = "overwrite" if overwrite else "create"
             self._table = self._db.create_table(
                 table_name,
@@ -71,7 +77,7 @@ class LancePositionStore:
             raise ValueError("LancePositionStore does not support partitions")
         if not rows:
             return 0
-        self._table.add(rows_to_table(rows, self.dim))
+        self._table.add(rows_to_table(rows, self.dim, dtype=self.dtype))
         return len(rows)
 
     def count(self) -> int:
@@ -142,6 +148,134 @@ class LancePositionStore:
             )
         return hits
 
+    def find_by_position_hash(
+        self, position_hash: int, *, limit: int = 1000
+    ) -> list[PositionHit]:
+        """Return exact-position occurrences using the ``position_hash`` index."""
+        if limit <= 0:
+            return []
+        rows = (
+            self._table.search()
+            .where(f"position_hash = {int(position_hash)}")
+            .select(
+                [
+                    "game_id",
+                    "ply",
+                    "packed_position",
+                    "white_elo",
+                    "black_elo",
+                    "utc_date",
+                    "year",
+                    "result",
+                    "split",
+                    "n_pieces",
+                ]
+            )
+            .limit(limit)
+            .to_list()
+        )
+        return [
+            PositionHit(
+                game_id=int(row["game_id"]),
+                ply=int(row["ply"]),
+                packed_position=bytes(row["packed_position"]),
+                distance=0.0,
+                white_elo=int(row["white_elo"]),
+                black_elo=int(row["black_elo"]),
+                utc_date=_as_date(row["utc_date"]),
+                year=int(row["year"]),
+                result=code_to_result(int(row["result"])),
+                split=code_to_split(int(row["split"])),
+                n_pieces=int(row["n_pieces"]),
+            )
+            for row in rows
+        ]
+
+    def search_codes(
+        self,
+        codes: np.ndarray,
+        *,
+        limit: int,
+        candidate_limit: int = 4000,
+        nprobes: int = 20,
+        filter: PositionFilter | None = None,
+        where: str | None = None,
+    ) -> list[PositionHit]:
+        """Hamming-search signatures, then rerank int8 codes by exact cosine."""
+        if limit <= 0:
+            return []
+        query = np.asarray(codes, dtype=np.uint8).ravel()
+        if query.size != self.dim:
+            raise ValueError(f"query has {query.size} dimensions, expected {self.dim}")
+        if where is None and filter is not None:
+            where = filter.to_sql()
+        pool = max(int(candidate_limit), int(limit))
+        builder = (
+            self._table.search(
+                query_signature(query),
+                vector_column_name="vector_binary",
+            )
+            .distance_type("hamming")
+            .nprobes(nprobes)
+            .limit(pool)
+        )
+        if where:
+            builder = builder.where(where, prefilter=True)
+        result = builder.select(
+            [
+                "game_id",
+                "ply",
+                "packed_position",
+                "vector",
+                "white_elo",
+                "black_elo",
+                "utc_date",
+                "year",
+                "result",
+                "split",
+                "n_pieces",
+            ]
+        ).to_arrow()
+        if result.num_rows == 0:
+            return []
+        candidate_codes = _codes_from_arrow(result, self.dim)
+        scores = _rerank_scores(query, candidate_codes, self.codec)
+        metadata = result.drop_columns(["vector"]).to_pylist()
+        order = np.argsort(-scores)[: int(limit)]
+        return [
+            PositionHit(
+                game_id=int(metadata[int(index)]["game_id"]),
+                ply=int(metadata[int(index)]["ply"]),
+                packed_position=bytes(metadata[int(index)]["packed_position"]),
+                distance=1.0 - float(scores[int(index)]),
+                white_elo=int(metadata[int(index)]["white_elo"]),
+                black_elo=int(metadata[int(index)]["black_elo"]),
+                utc_date=_as_date(metadata[int(index)]["utc_date"]),
+                year=int(metadata[int(index)]["year"]),
+                result=code_to_result(int(metadata[int(index)]["result"])),
+                split=code_to_split(int(metadata[int(index)]["split"])),
+                n_pieces=int(metadata[int(index)]["n_pieces"]),
+            )
+            for index in order
+        ]
+
+    def create_signature_index(self, *, num_partitions: int | None = None) -> None:
+        """Build the IVF_FLAT/Hamming index on the 64-bit signature column."""
+        rows = self.count()
+        if rows < 2:
+            return
+        if num_partitions is None:
+            num_partitions = max(1, round(rows**0.5))
+        num_partitions = max(1, min(int(num_partitions), rows // 2))
+        from lancedb.index import IvfFlat
+
+        self._table.create_index(
+            "vector_binary",
+            config=IvfFlat(distance_type="hamming", num_partitions=num_partitions),
+            replace=True,
+        )
+        return
+
     def create_index(
         self,
         *,
@@ -172,6 +306,7 @@ class LancePositionStore:
 
         self._table.create_index("utc_date", config=BTree(), replace=True)
         self._table.create_index("game_id", config=BTree(), replace=True)
+        self._table.create_index("position_hash", config=BTree(), replace=True)
         self._table.create_index("white_elo", config=BTree(), replace=True)
         self._table.create_index("black_elo", config=BTree(), replace=True)
         self._table.create_index("ply", config=BTree(), replace=True)
@@ -208,6 +343,28 @@ class LancePositionStore:
         if not path.exists():
             return None
         return IndexManifest.from_dict(json.loads(path.read_text()))
+
+
+def _codes_from_arrow(table, dim: int) -> np.ndarray:
+    column = table.column("vector").combine_chunks()
+    values = np.asarray(column.flatten(), dtype=np.uint8)
+    return values.reshape(-1, dim)
+
+
+def _rerank_scores(
+    query: np.ndarray,
+    candidate_codes: np.ndarray,
+    codec: AffineCodec | None,
+) -> np.ndarray:
+    if codec is not None:
+        decoded = codec.dequantize(candidate_codes)
+        query_vector = codec.dequantize(query.reshape(1, -1))[0]
+    else:
+        decoded = candidate_codes.astype(np.float32)
+        query_vector = query.astype(np.float32)
+    decoded /= np.maximum(np.linalg.norm(decoded, axis=1, keepdims=True), 1e-12)
+    query_vector /= max(float(np.linalg.norm(query_vector)), 1e-12)
+    return decoded @ query_vector
 
 
 def _as_date(value) -> dt.date:

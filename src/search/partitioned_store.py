@@ -13,6 +13,7 @@ import numpy as np
 from src.search.lancedb_store import LancePositionStore
 from src.search.schema import IndexManifest, PositionRow
 from src.search.store import PositionFilter, PositionHit
+from src.search.vector_codec import AffineCodec
 
 ROSTER_NAME = "partitions.json"
 _NAME = re.compile(r"[^A-Za-z0-9._=-]+")
@@ -34,6 +35,8 @@ class PartitionedPositionStore:
         root: str | Path,
         *,
         dim: int,
+        dtype: str = "float16",
+        codec: AffineCodec | None = None,
         create: bool = False,
         overwrite: bool = False,
         table_name: str = "positions",
@@ -42,6 +45,8 @@ class PartitionedPositionStore:
             raise ValueError("dim must be positive")
         self.root = Path(root)
         self.dim = dim
+        self.dtype = dtype
+        self.codec = codec
         self.table_name = table_name
         self.root.mkdir(parents=True, exist_ok=True)
         self._stores: dict[str, LancePositionStore] = {}
@@ -96,6 +101,8 @@ class PartitionedPositionStore:
         store = LancePositionStore(
             directory,
             dim=self.dim,
+            dtype=self.dtype,
+            codec=self.codec,
             create=not table_exists,
             overwrite=False,
             table_name=self.table_name,
@@ -189,6 +196,48 @@ class PartitionedPositionStore:
         hits.sort(key=lambda hit: (hit.distance, hit.game_id, hit.ply))
         return hits[:limit]
 
+    def find_by_position_hash(
+        self, position_hash: int, *, limit: int = 1000
+    ) -> list[PositionHit]:
+        """Fan out an exact-position lookup across every partition."""
+        if limit <= 0:
+            return []
+        hits: list[PositionHit] = []
+        for name in sorted(self._partitions):
+            hits.extend(
+                self._store(name).find_by_position_hash(position_hash, limit=limit)
+            )
+        hits.sort(key=lambda hit: (hit.game_id, hit.ply))
+        return hits[:limit]
+
+    def search_codes(
+        self,
+        codes: np.ndarray,
+        *,
+        limit: int,
+        candidate_limit: int = 4000,
+        nprobes: int = 20,
+        filter: PositionFilter | None = None,
+        where: str | None = None,
+    ) -> list[PositionHit]:
+        """Fan out a signature/code search across every partition."""
+        if limit <= 0:
+            return []
+        hits: list[PositionHit] = []
+        for name in sorted(self._partitions):
+            hits.extend(
+                self._store(name).search_codes(
+                    codes,
+                    limit=limit,
+                    candidate_limit=candidate_limit,
+                    nprobes=nprobes,
+                    filter=filter,
+                    where=where,
+                )
+            )
+        hits.sort(key=lambda hit: (hit.distance, hit.game_id, hit.ply))
+        return hits[:limit]
+
     def create_index(
         self,
         *,
@@ -202,6 +251,11 @@ class PartitionedPositionStore:
                 num_partitions=num_partitions,
                 num_sub_vectors=num_sub_vectors,
             )
+        return
+
+    def create_signature_index(self, *, num_partitions: int | None = None) -> None:
+        for name in sorted(self._partitions):
+            self._store(name).create_signature_index(num_partitions=num_partitions)
         return
 
     def create_scalar_indexes(self) -> None:
