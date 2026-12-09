@@ -161,4 +161,8 @@ def test_manifest_roundtrips_as_json():
 
     with then("the values survive"):
         assert restored == manifest
+        assert restored.signature_bits == 64
+        assert restored.nprobes == 20
+        assert restored.rerank_candidates == 4000
+        assert restored.codec_version is None
     return

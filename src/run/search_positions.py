@@ -24,12 +24,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--index", required=True)
     parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--dtype", choices=("float16", "int8"), default="float16")
+    parser.add_argument("--codec-json", default=None)
     query = parser.add_mutually_exclusive_group()
     query.add_argument("--fen", default=None)
     query.add_argument("--pgn", default=None)
     parser.add_argument("--moves", nargs="*", default=[])
     parser.add_argument("--ply", type=int, default=None)
     parser.add_argument("--k", type=int, default=500)
+    parser.add_argument("--candidate-limit", type=int, default=4000)
     parser.add_argument("--n-games", type=int, default=10)
     parser.add_argument("--by", choices=("game", "position"), default="game")
     parser.add_argument("--min-elo", type=int, default=None)
@@ -45,7 +48,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-pieces", type=int, default=None)
     parser.add_argument("--max-pieces", type=int, default=None)
     parser.add_argument("--exclude-game", default=None)
-    parser.add_argument("--nprobes", type=int, default=None)
+    parser.add_argument("--nprobes", type=int, default=20)
     parser.add_argument("--refine-factor", type=int, default=None)
     parser.add_argument("--exact", action="store_true")
     parser.add_argument("--partitions", nargs="*", default=None)
@@ -123,6 +126,7 @@ def run_search(
     *,
     store,
     embedder,
+    codec=None,
 ) -> dict:
     board = _query_board(args)
     segment = TokenStreamEncoder().encode(board)
@@ -132,15 +136,24 @@ def run_search(
     }
     if args.by == "position":
         vectors = embedder.embed([segment])
-        hits = store.search(
-            vectors[0],
-            limit=args.k,
-            filter=position_filter,
-            nprobes=args.nprobes,
-            refine_factor=args.refine_factor,
-            exact=args.exact,
-            partitions=args.partitions,
-        )
+        if codec is not None:
+            hits = store.search_codes(
+                codec.quantize(vectors)[0],
+                limit=args.k,
+                candidate_limit=args.candidate_limit,
+                nprobes=args.nprobes,
+                filter=position_filter,
+            )
+        else:
+            hits = store.search(
+                vectors[0],
+                limit=args.k,
+                filter=position_filter,
+                nprobes=args.nprobes,
+                refine_factor=args.refine_factor,
+                exact=args.exact,
+                partitions=args.partitions,
+            )
         payload["positions"] = [_position_payload(hit) for hit in hits]
         return payload
 
@@ -149,12 +162,13 @@ def run_search(
         embedder=embedder,
         segment=segment,
         n_games=args.n_games,
-        candidate_limit=args.k,
+        candidate_limit=args.candidate_limit,
         filter=position_filter,
         nprobes=args.nprobes,
         refine_factor=args.refine_factor,
         exact=args.exact,
         partitions=args.partitions,
+        codec=codec,
     )
     payload["games"] = [game.to_dict() for game in games]
     return payload
@@ -191,14 +205,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     from src.search.embedder import CheckpointEmbedder
     from src.search.factory import open_position_store
+    from src.search.vector_codec import load_affine_codec
 
     embedder = CheckpointEmbedder(args.checkpoint, device=args.device)
+    codec = None
+    if args.dtype == "int8":
+        if not args.codec_json:
+            raise SystemExit("--codec-json is required with --dtype int8")
+        codec = load_affine_codec(args.codec_json)
     store = open_position_store(
         Path(args.index),
         dim=embedder.dim,
+        dtype=args.dtype,
+        codec=codec,
         table_name=args.table,
     )
-    payload = run_search(args, store=store, embedder=embedder)
+    payload = run_search(args, store=store, embedder=embedder, codec=codec)
     store.close()
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))

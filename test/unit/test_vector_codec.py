@@ -6,11 +6,15 @@ import numpy as np
 import pytest
 
 from bdd import given, then, when
+from src.search.embedder import QuantizingEmbedder
 from src.search.vector_codec import (
     AffineCodec,
     exact_cosine,
     fit_affine_codec,
+    load_affine_codec,
+    save_affine_codec,
 )
+from position_support import FakeEmbedder
 
 
 def test_fit_uses_per_dimension_min_and_max():
@@ -137,4 +141,40 @@ def test_mismatched_vector_width_is_rejected():
 
     with then("the codec rejects the input"):
         pass
+    return
+
+
+def test_codec_roundtrips_through_json(tmp_path):
+    with given("a fitted codec and a JSON path"):
+        vectors = np.random.default_rng(5).normal(size=(8, 8)).astype(np.float32)
+        codec = fit_affine_codec(vectors)
+        path = tmp_path / "codec.json"
+
+    with when("the codec is saved and loaded"):
+        saved = save_affine_codec(path, codec)
+        restored = load_affine_codec(path)
+
+    with then("the calibration is preserved exactly"):
+        assert saved == path
+        assert restored.dim == codec.dim
+        assert np.array_equal(restored.low, codec.low)
+        assert np.array_equal(restored.scale, codec.scale)
+        assert restored.sha256() == codec.sha256()
+    return
+
+
+def test_quantizing_embedder_returns_int8_codes():
+    with given("a base embedder and a codec fitted on its outputs"):
+        base = FakeEmbedder(dim=8)
+        codec = fit_affine_codec(base.embed([np.zeros(67, dtype=np.int16)] * 4))
+        embedder = QuantizingEmbedder(base, codec)
+
+    with when("a segment is embedded"):
+        codes = embedder.embed([np.zeros(67, dtype=np.int16)])
+
+    with then("the result is a uint8 code row"):
+        assert codes.dtype == np.uint8
+        assert codes.shape == (1, 8)
+        assert embedder.quantized is True
+        assert embedder.dim == base.dim
     return

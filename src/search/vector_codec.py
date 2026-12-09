@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -115,3 +117,19 @@ def exact_cosine(query, codes, codec: AffineCodec) -> np.ndarray:
     if query_norm <= 0:
         raise ValueError("query vector must be non-zero")
     return decoded @ (vector / query_norm)
+
+
+def save_affine_codec(path: str | Path, codec: AffineCodec) -> Path:
+    """Write a frozen codec calibration to JSON."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(codec.to_dict(), indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    return target
+
+
+def load_affine_codec(path: str | Path) -> AffineCodec:
+    """Load a frozen codec calibration from JSON."""
+    return AffineCodec.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))

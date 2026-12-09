@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Sequence
+from typing import Protocol, Sequence
 
 import numpy as np
 import torch
@@ -12,8 +12,17 @@ import torch
 from src.evaluation.core.embeddings import embed_tokens
 from src.modeling.frozen import embedding_dim
 from src.run.train_puzzle_classifier import load_frozen_encoder
+from src.search.vector_codec import AffineCodec
 
 FEATURE = "native_positions"
+
+
+class SegmentEmbedder(Protocol):
+    """Minimal embedder interface used by the quantising wrapper."""
+
+    dim: int
+
+    def embed(self, segments: Sequence[np.ndarray]) -> np.ndarray: ...
 
 
 def file_sha256(path: str | Path, chunk_size: int = 1 << 20) -> str:
@@ -59,3 +68,25 @@ class CheckpointEmbedder:
             bf16=self.bf16,
         )
         return vectors.numpy().astype(np.float32)
+
+
+class QuantizingEmbedder:
+    """Wrap an embedder with a frozen affine codec, returning int8 codes."""
+
+    quantized = True
+
+    def __init__(self, base: SegmentEmbedder, codec: AffineCodec) -> None:
+        if codec.dim != base.dim:
+            raise ValueError(
+                f"codec dimension {codec.dim} does not match embedder "
+                f"dimension {base.dim}"
+            )
+        self.base = base
+        self.codec = codec
+        self.dim = base.dim
+        self.vocab_size = getattr(base, "vocab_size", None)
+        return
+
+    def embed(self, segments: Sequence[np.ndarray]) -> np.ndarray:
+        vectors = self.base.embed(segments)
+        return self.codec.quantize(vectors)

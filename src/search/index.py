@@ -115,7 +115,8 @@ def index_game_row(row: GameRow, embedder: PositionEmbedder) -> list[PositionRow
             "embedder returned shape "
             f"{vectors.shape}, expected {(len(segments), embedder.dim)}"
         )
-    vectors = _normalize(vectors)
+    if not getattr(embedder, "quantized", False):
+        vectors = _normalize(vectors)
 
     date = row.utc_date or UNKNOWN_DATE
     if date != UNKNOWN_DATE:

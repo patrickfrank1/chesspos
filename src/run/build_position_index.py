@@ -25,6 +25,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--device", default=None)
+    parser.add_argument(
+        "--dtype",
+        choices=("float16", "int8"),
+        default="float16",
+        help="Vector column dtype (int8 uses the frozen affine codec)",
+    )
+    parser.add_argument(
+        "--codec-json",
+        default=None,
+        help="Frozen affine codec JSON (required for --dtype int8)",
+    )
+    parser.add_argument("--signature-bits", type=int, default=64)
+    parser.add_argument("--nprobes", type=int, default=20)
+    parser.add_argument("--rerank-candidates", type=int, default=4000)
     parser.add_argument("--batch-games", type=int, default=32)
     parser.add_argument("--limit-games", type=int, default=None)
     parser.add_argument(
@@ -55,14 +69,27 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    from src.search.embedder import CheckpointEmbedder, file_sha256
+    from src.search.embedder import (
+        CheckpointEmbedder,
+        QuantizingEmbedder,
+        file_sha256,
+    )
     from src.search.index import build_position_index as build_from_dir
     from src.search.lancedb_store import LancePositionStore
     from src.search.partitioned_store import PartitionedPositionStore
+    from src.search.vector_codec import load_affine_codec
 
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     embedder = CheckpointEmbedder(args.checkpoint, device=args.device)
+    codec = None
+    if args.dtype == "int8":
+        if not args.codec_json:
+            raise SystemExit("--codec-json is required with --dtype int8")
+        if args.signature_bits != 64:
+            raise SystemExit("only 64-bit signatures are supported")
+        codec = load_affine_codec(args.codec_json)
+        embedder = QuantizingEmbedder(embedder, codec)
     partition_by = None if args.partition_by == "none" else args.partition_by
     if args.repo:
         from src.training.hf_data import download_split
@@ -82,6 +109,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         store = PartitionedPositionStore(
             output,
             dim=embedder.dim,
+            dtype=args.dtype,
+            codec=codec,
             create=not args.append,
             overwrite=args.overwrite,
             table_name=args.table,
@@ -90,6 +119,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         store = LancePositionStore(
             output,
             dim=embedder.dim,
+            dtype=args.dtype,
+            codec=codec,
             create=not args.append,
             overwrite=args.overwrite,
             table_name=args.table,
@@ -106,11 +137,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         progress=print,
     )
     if stats.positions and not args.no_index:
-        store.create_index(
-            index_type=args.index_type,
-            num_partitions=args.num_partitions,
-            num_sub_vectors=args.num_sub_vectors,
-        )
+        if args.dtype == "int8":
+            store.create_signature_index(num_partitions=args.num_partitions)
+        else:
+            store.create_index(
+                index_type=args.index_type,
+                num_partitions=args.num_partitions,
+                num_sub_vectors=args.num_sub_vectors,
+            )
         store.create_scalar_indexes()
         store.optimize()
 
@@ -136,7 +170,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoint_sha256=file_sha256(args.checkpoint),
         feature="native_positions",
         dim=embedder.dim,
-        dtype="float16",
+        dtype=args.dtype,
         schema_version=1,
         rows=total_rows,
         games=total_games,
@@ -146,6 +180,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         lancedb_version=lancedb.__version__,
         created_at=dt.datetime.now(dt.timezone.utc).isoformat(),
         partitions=partitions or None,
+        codec_version="affine-v1" if codec is not None else None,
+        scale=codec.scale.tolist() if codec is not None else None,
+        low=codec.low.tolist() if codec is not None else None,
+        signature_bits=args.signature_bits,
+        nprobes=args.nprobes,
+        rerank_candidates=args.rerank_candidates,
     )
     manifest_path = store.write_manifest(manifest)
     store.close()

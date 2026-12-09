@@ -13,6 +13,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--index", required=True, help="Position index directory")
     parser.add_argument("--checkpoint", required=True, help="Frozen encoder checkpoint")
+    parser.add_argument("--dtype", choices=("float16", "int8"), default="float16")
+    parser.add_argument("--codec-json", default=None)
+    parser.add_argument("--nprobes", type=int, default=20)
+    parser.add_argument("--candidate-limit", type=int, default=4000)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--table", default="positions")
@@ -29,18 +33,29 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def build_app(args: argparse.Namespace):
     from src.search.embedder import CheckpointEmbedder
     from src.search.factory import open_position_store
+    from src.search.vector_codec import load_affine_codec
     from src.app.position_search.app import create_app
 
     embedder = CheckpointEmbedder(args.checkpoint, device=args.device)
+    codec = None
+    if args.dtype == "int8":
+        if not args.codec_json:
+            raise SystemExit("--codec-json is required with --dtype int8")
+        codec = load_affine_codec(args.codec_json)
     store = open_position_store(
         Path(args.index),
         dim=embedder.dim,
+        dtype=args.dtype,
+        codec=codec,
         table_name=args.table,
     )
     return create_app(
         store=store,
         embedder=embedder,
         motif_workers=args.motif_workers,
+        codec=codec,
+        nprobes=args.nprobes,
+        candidate_limit=args.candidate_limit,
     )
 
 

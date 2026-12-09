@@ -904,6 +904,12 @@ class IndexManifest:
     lancedb_version: str
     created_at: str
     partitions: dict[str, int] | None = None
+    codec_version: str | None = None
+    scale: list[float] | None = None
+    low: list[float] | None = None
+    signature_bits: int = 64
+    nprobes: int = 20
+    rerank_candidates: int = 4000
 
     def to_dict(self) -> dict:
         return {
@@ -920,6 +926,12 @@ class IndexManifest:
             "lancedb_version": self.lancedb_version,
             "created_at": self.created_at,
             "partitions": self.partitions,
+            "codec_version": self.codec_version,
+            "scale": self.scale,
+            "low": self.low,
+            "signature_bits": self.signature_bits,
+            "nprobes": self.nprobes,
+            "rerank_candidates": self.rerank_candidates,
         }
 
     @classmethod

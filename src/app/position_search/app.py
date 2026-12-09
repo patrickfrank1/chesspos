@@ -100,6 +100,9 @@ def create_app(
     embedder,
     examples: Sequence[Example] = EXAMPLES,
     motif_workers: int | None = None,
+    codec=None,
+    nprobes: int = 20,
+    candidate_limit: int = 4000,
 ) -> FastAPI:
     """Build the app around an open position store and a checkpoint embedder."""
     examples = tuple(examples)
@@ -158,7 +161,9 @@ def create_app(
         board = _parse_board(request.fen)
         segment = encoder.encode(board)
         reranking = request.motif_strength > 0.0 or request.piece_strength > 0.0
-        candidate_limit = request.k * 10 if reranking else request.k
+        pool = request.k * 10 if reranking else request.k
+        if codec is not None:
+            pool = max(candidate_limit, pool)
         vectors = np.asarray(embedder.embed([segment]), dtype=np.float32)
         if vectors.shape != (1, embedder.dim):
             raise HTTPException(
@@ -168,7 +173,15 @@ def create_app(
                     f"expected {(1, embedder.dim)}"
                 ),
             )
-        hits = store.search(vectors[0], limit=candidate_limit)
+        if codec is not None:
+            hits = store.search_codes(
+                codec.quantize(vectors)[0],
+                limit=pool,
+                candidate_limit=pool,
+                nprobes=nprobes,
+            )
+        else:
+            hits = store.search(vectors[0], limit=pool)
         if reranking:
             config = RerankConfig(
                 schema=schema,
