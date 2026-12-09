@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import chess
 import chess.polyglot
 
@@ -136,4 +138,32 @@ def test_build_from_an_empty_directory_is_a_no_op(tmp_path):
         assert stats.books == 0
         assert stats.positions == 0
         assert stats.hashes == 0
+    return
+
+
+def test_build_opening_book_cli_reports_an_empty_corpus(tmp_path, capsys):
+    with given("empty book directories"):
+        (tmp_path / "books" / "eco").mkdir(parents=True)
+        (tmp_path / "books" / "eco_groups").mkdir(parents=True)
+
+    with when("the build CLI runs in JSON mode"):
+        from src.run.build_opening_book import main as build_main
+
+        code = build_main(
+            [
+                "--books",
+                str(tmp_path / "books"),
+                "--db",
+                str(tmp_path / "db"),
+                "--create",
+                "--json",
+            ]
+        )
+        payload = json.loads(capsys.readouterr().out)
+
+    with then("the empty stats are printed"):
+        assert code == 0
+        assert payload["books"] == 0
+        assert payload["positions"] == 0
+        assert payload["codes"] == 0
     return

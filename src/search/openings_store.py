@@ -84,6 +84,10 @@ class OpeningsStore:
         rows = self._table.search().where(f"family_id = {int(family_id)}").to_list()
         return [_row_from_arrow(row) for row in rows]
 
+    def all_rows(self) -> list[OpeningRow]:
+        """Return the whole opening dimension."""
+        return [_row_from_arrow(row) for row in self._table.to_arrow().to_pylist()]
+
     def create_scalar_indexes(self) -> None:
         """Index the stable keys and the filtering columns."""
         from lancedb.index import BTree
