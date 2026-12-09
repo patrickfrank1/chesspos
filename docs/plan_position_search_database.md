@@ -17,6 +17,7 @@
   [`experiments/embedding_compression_64d_final_2026-12-09.md`](experiments/embedding_compression_64d_final_2026-12-09.md),
   [`experiments/embedding_compression_comparison_2026-12-09.md`](experiments/embedding_compression_comparison_2026-12-09.md),
   [`experiments/candidate_index_2026-12-09.md`](experiments/candidate_index_2026-12-09.md),
+  [`experiments/real_60k_benchmark_2026-12-10.md`](experiments/real_60k_benchmark_2026-12-10.md),
   [`plan_motif_feature_etl.md`](plan_motif_feature_etl.md)
 - **Out of scope:** training or retraining the embedding model; the selected
   checkpoint is frozen. The plan uses the existing packed position shards for
@@ -1897,6 +1898,8 @@ compute=ActorPoolStrategy(...))` is the batch-inference path.
 | `scripts/analysis/bench_binary_hamming.py` | binary signature + Hamming candidate benchmark (M, nprobes, signature width); feeds §4.3/§6 |
 | `scripts/analysis/bench_float16_ann.py` | float16 IVF_PQ/RQ/FLAT comparison; feeds §4.3/§6 |
 | `scripts/analysis/bench_exact_scan.py` | exact-scan fallback latency |
+| `scripts/analysis/bench_embed_variants.py` | CPU/GPU, flash-attn and dual-stream embedding comparison |
+| `scripts/analysis/verify_bulk_writes.py` | vectorized vs standard Lance row/table equality |
 | `src/run/search_positions.py` | include game metadata + moves in JSON output; game-window mode |
 | `src/run/serve_position_search.py` | return full game on demand |
 | `src/dataset/etl.py` | emit the games sidecar (headers, moves, ECO, `content_hash`, `header_id`); offset list for pass 2 |
@@ -1918,6 +1921,8 @@ compute=ActorPoolStrategy(...))` is the batch-inference path.
   columnar files.
 - `test/unit/test_moves.py`: UCI pack/unpack round-trip, promotion/castle/
   en-passant cases.
+- `test/unit/test_position_codec_batch.py`: vectorized 34-byte packing and
+  piece counts against the per-position encoder, including ep/promotion.
 - `test/unit/test_signature.py`: 64-bit signature stability, threshold bits,
   byte packing, and candidate recall on a small hand-checked set.
 - `test/unit/test_games_store.py`: create/add/batch-get; dictionary strings;
