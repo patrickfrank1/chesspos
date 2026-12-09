@@ -324,6 +324,11 @@ class OpeningBookStore:
     def count_positions(self) -> int:
         return int(self._table(POSITIONS).count_rows())
 
+    def position_hashes(self) -> set[int]:
+        """Return the node hashes stored in ``opening_positions``."""
+        values = self._table(POSITIONS).to_arrow().column("position_hash").to_pylist()
+        return {int(value) for value in values}
+
     def count_occurrences(self) -> int:
         return int(self._table(OCCURRENCES).count_rows())
 
