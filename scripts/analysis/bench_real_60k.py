@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import shutil
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -46,7 +47,10 @@ def _scan_one(item) -> PgnScan:
 def _scan_parallel(paths, limit_per_file):
     if len(paths) == 1:
         return scan_pgn_files(paths, limit_per_file=limit_per_file)
-    with ProcessPoolExecutor(max_workers=min(len(paths), 3)) as pool:
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=min(len(paths), 3), mp_context=context
+    ) as pool:
         scans = list(pool.map(_scan_one, [(path, limit_per_file) for path in paths]))
     return PgnScan(
         records=tuple(record for scan in scans for record in scan.records),
@@ -214,7 +218,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         flush=True,
     )
 
-    embedder = CheckpointEmbedder(args.checkpoint, device=args.device)
+    embedder = CheckpointEmbedder(
+        args.checkpoint, device=args.device, batch_size=args.embed_batch
+    )
     print("calibrating codec...", flush=True)
     calibration = _calibration_vectors(
         records, embedder, args.calibration, args.embed_batch

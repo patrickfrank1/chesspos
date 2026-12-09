@@ -37,13 +37,14 @@ Implemented on `feature/position-search-database`:
 - Phase 2a/2b: PGN pass-1 scan + dedup planning + games sidecar, pass-2
   position/window ingest with the opening-prefix cut, opening-book tree build
   (+ CLI), and transactional lock/tag/manifest commit with version rollback.
-- CLIs: packed-shard build (int8/codec flags), search/serve int8 branch, and
-  the pass-1/pass-2 PGN ingest CLI.
+- U3 analytics: DuckDB `AnalyticsDB` over projected Arrow/Lance tables,
+  with grouped aggregate tests.
+- CLIs: packed-shard build (int8/codec flags), search/serve int8 branch, the
+  pass-1/pass-2 PGN ingest CLI, and the opening-book build CLI.
 - Tiny end-to-end integration test (ingest → Hamming search → fetch → replay).
 
-Still open: U3 analytics (DuckDB/Polars), the legacy `src/dataset/etl.py`
-games-sidecar output, real-data candidate recall/latency benchmarks, and the
-full 1 B build.
+Still open: the legacy `src/dataset/etl.py` games-sidecar output, the real-data
+candidate recall/latency benchmark result, and the full 1 B build.
 
 ## 1. Requirements
 
