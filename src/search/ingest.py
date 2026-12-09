@@ -5,10 +5,15 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Mapping, Sequence
 
+import chess
+import numpy as np
+
+from src.dataset.token_stream import TokenStreamEncoder
+from src.search.codec import encode_position
 from src.search.dedup import (
     DedupCandidate,
     DedupPlan,
@@ -16,9 +21,15 @@ from src.search.dedup import (
     plan_dedup,
 )
 from src.search.dedup_store import DedupStore
+from src.search.embed_batch import embed_windows
+from src.search.game_windows import game_windows
+from src.search.game_windows_store import GameWindowsStore
 from src.search.games_store import GamesStore
+from src.search.index import piece_count
 from src.search.moves import pack_moves
+from src.search.opening_cut import compute_opening_cut
 from src.search.pgn import GameRecord, scan_pgn_files
+from src.search.position_hash import position_hash
 from src.search.schema import (
     OP_ECO_SOURCE_HEADER,
     OP_ECO_SOURCE_UNKNOWN,
@@ -26,7 +37,11 @@ from src.search.schema import (
     GameAliasRow,
     GameContentRow,
     GameRow,
+    GameWindowRow,
+    PositionRow,
 )
+from src.search.store import PositionStore
+from src.search.vector_codec import AffineCodec
 
 
 @dataclass(frozen=True)
@@ -213,4 +228,153 @@ def ingest_pgns(
         duplicates_exact=plan.duplicates_exact,
         duplicates_near=plan.duplicates_near,
         duplicates_ambiguous=plan.duplicates_ambiguous,
+    )
+
+
+def record_segments(record: GameRecord) -> tuple[list[np.ndarray], list[int]]:
+    """Replay a record into token segments and Polyglot position hashes."""
+    board = chess.Board(record.start_fen) if record.start_fen else chess.Board()
+    encoder = TokenStreamEncoder()
+    segments: list[np.ndarray] = []
+    hashes: list[int] = []
+    for uci in record.moves:
+        board.push_uci(uci)
+        segments.append(encoder.encode(board))
+        hashes.append(position_hash(board))
+    return segments, hashes
+
+
+def _position_rows(
+    record: GameRecord,
+    segments: Sequence[np.ndarray],
+    hashes: Sequence[int],
+    vectors: np.ndarray,
+    plies: Sequence[int],
+) -> list[PositionRow]:
+    date = record.metadata.date or UNKNOWN_DATE
+    year = date.year if date != UNKNOWN_DATE else 0
+    rows = []
+    for index, ply in enumerate(plies):
+        segment = np.asarray(segments[ply - 1], dtype=np.int16)
+        rows.append(
+            PositionRow(
+                vector=np.asarray(vectors[index], dtype=np.float32),
+                packed_position=encode_position(segment),
+                position_hash=int(hashes[ply - 1]),
+                game_id=record.game_id,
+                ply=int(ply),
+                white_elo=record.metadata.white_elo,
+                black_elo=record.metadata.black_elo,
+                utc_date=date,
+                year=year,
+                result=record.metadata.result,
+                split=split_for_game(record.game_id),
+                n_pieces=piece_count(segment),
+            )
+        )
+    return rows
+
+
+def _window_rows(
+    record: GameRecord,
+    windows,
+    vectors: np.ndarray,
+) -> list[GameWindowRow]:
+    date = record.metadata.date or UNKNOWN_DATE
+    year = date.year if date != UNKNOWN_DATE else 0
+    return [
+        GameWindowRow(
+            game_id=record.game_id,
+            window_index=window.index,
+            start_ply=window.start_ply,
+            end_ply=window.end_ply,
+            n_positions=window.n_positions,
+            vector=np.asarray(vectors[index], dtype=np.float32),
+            year=year,
+            utc_date=date,
+            white_elo=record.metadata.white_elo,
+            black_elo=record.metadata.black_elo,
+            result=record.metadata.result,
+            split=split_for_game(record.game_id),
+        )
+        for index, window in enumerate(windows)
+    ]
+
+
+def ingest_pass2(
+    records: Sequence[GameRecord],
+    *,
+    embedder,
+    positions_store: PositionStore,
+    game_windows_store: GameWindowsStore | None = None,
+    games_store: GamesStore | None = None,
+    book_hashes: set[int] | None = None,
+    codec: AffineCodec | None = None,
+    window_codec: AffineCodec | None = None,
+    window_embedder=None,
+) -> IngestStats:
+    """Build position rows and game windows for already-accepted games."""
+    books = set(book_hashes or ())
+    positions = windows_written = 0
+    for record in records:
+        segments, hashes = record_segments(record)
+        cut = compute_opening_cut(hashes, books, keep_occurrences=False)
+        plies = list(cut.retained_plies)
+        if plies:
+            retained_segments = [segments[ply - 1] for ply in plies]
+            vectors = np.asarray(embedder.embed(retained_segments), dtype=np.float32)
+            if codec is not None:
+                vectors = codec.quantize(vectors)
+            rows = _position_rows(record, segments, hashes, vectors, plies)
+            positions_store.add(rows)
+            positions += len(rows)
+
+        if game_windows_store is not None:
+            windows = game_windows(record.n_plies)
+            window_segments = [
+                segments[
+                    window.start_ply - 1 : window.start_ply - 1 + window.n_positions
+                ]
+                for window in windows
+            ]
+            if window_segments:
+                if window_embedder is None:
+                    model = getattr(embedder, "model", None)
+                    if model is None:
+                        raise ValueError("embedder has no model; pass window_embedder")
+                    vectors = embed_windows(
+                        model,
+                        window_segments,
+                        getattr(embedder, "device", "cpu"),
+                        batch_size=getattr(embedder, "batch_size", 256),
+                        bf16=getattr(embedder, "bf16", None),
+                    ).numpy()
+                else:
+                    vectors = np.asarray(
+                        window_embedder(window_segments), dtype=np.float32
+                    )
+                if window_codec is not None:
+                    vectors = window_codec.quantize(vectors)
+                rows = _window_rows(record, windows, vectors)
+                game_windows_store.add(rows)
+                windows_written += len(rows)
+
+        if games_store is not None:
+            game = games_store.get(record.game_id)
+            if game is not None:
+                games_store.update_metadata(
+                    [replace(game, book_end_ply=cut.book_end_ply)]
+                )
+
+    return IngestStats(
+        games_seen=len(records),
+        empty_games=0,
+        parse_failures=0,
+        games_accepted=len(records),
+        same_content_candidates=0,
+        duplicates_exact=0,
+        duplicates_near=0,
+        duplicates_ambiguous=0,
+        positions=positions,
+        game_windows=windows_written,
     )

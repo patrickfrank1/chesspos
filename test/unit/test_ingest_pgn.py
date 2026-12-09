@@ -6,6 +6,8 @@ import datetime as dt
 import json
 from pathlib import Path
 
+import numpy as np
+
 from bdd import given, then, when
 from src.search.dedup import (
     DedupCandidate,
@@ -15,8 +17,15 @@ from src.search.dedup import (
     plan_dedup,
 )
 from src.search.dedup_store import DedupStore
+from src.search.game_windows_store import GameWindowsStore
 from src.search.games_store import GamesStore
-from src.search.ingest import ingest_pgns
+from src.search.ingest import (
+    ingest_pass2,
+    ingest_pgns,
+    record_segments,
+    record_to_game_row,
+)
+from src.search.memory_store import MemoryPositionStore
 from src.search.pgn import scan_pgn
 
 
@@ -296,4 +305,76 @@ def test_ingest_cli_reports_the_pass1_stats(tmp_path, capsys):
         assert payload["games_seen"] == 1
         assert payload["games_accepted"] == 1
         assert payload["positions"] == 0
+    return
+
+
+class _FakeEmbedder:
+    dim = 8
+
+    def embed(self, segments):
+        values = np.ones((len(segments), self.dim), dtype=np.float32)
+        return values / np.linalg.norm(values, axis=1, keepdims=True)
+
+
+def _window_embedder(windows):
+    values = np.ones((len(windows), 8), dtype=np.float32)
+    return values / np.linalg.norm(values, axis=1, keepdims=True)
+
+
+def test_pass2_writes_retained_positions_and_game_windows(tmp_path):
+    with given("an accepted game with three plies"):
+        path = _write(tmp_path / "sample.pgn", [_pgn("1. e4 e5 2. Nf3")])
+        record = scan_pgn(path).records[0]
+        games = GamesStore(tmp_path / "db", create=True, overwrite=True)
+        games.add([record_to_game_row(record)])
+        positions = MemoryPositionStore(dim=8)
+        windows = GameWindowsStore(
+            tmp_path / "windows", dim=8, create=True, overwrite=True
+        )
+
+    with when("pass 2 runs with an empty book"):
+        stats = ingest_pass2(
+            [record],
+            embedder=_FakeEmbedder(),
+            positions_store=positions,
+            game_windows_store=windows,
+            games_store=games,
+            book_hashes=set(),
+            window_embedder=_window_embedder,
+        )
+
+    with then("all positions and the single window are written"):
+        assert stats.positions == 3
+        assert stats.game_windows == 1
+        assert positions.count() == 3
+        assert windows.count() == 1
+        assert [row.ply for row in positions.rows] == [1, 2, 3]
+        game = games.get(record.game_id)
+        assert game is not None and game.book_end_ply == 0
+    return
+
+
+def test_pass2_applies_the_opening_prefix_cut(tmp_path):
+    with given("a game whose first position is a book node"):
+        path = _write(tmp_path / "sample.pgn", [_pgn("1. e4 e5 2. Nf3")])
+        record = scan_pgn(path).records[0]
+        _, hashes = record_segments(record)
+        games = GamesStore(tmp_path / "db", create=True, overwrite=True)
+        games.add([record_to_game_row(record)])
+        positions = MemoryPositionStore(dim=8)
+
+    with when("pass 2 runs with the first position in the book"):
+        stats = ingest_pass2(
+            [record],
+            embedder=_FakeEmbedder(),
+            positions_store=positions,
+            games_store=games,
+            book_hashes={hashes[0]},
+        )
+
+    with then("the book prefix is cut and the absolute plies are preserved"):
+        assert stats.positions == 2
+        assert [row.ply for row in positions.rows] == [2, 3]
+        game = games.get(record.game_id)
+        assert game is not None and game.book_end_ply == 1
     return
