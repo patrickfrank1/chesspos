@@ -26,7 +26,6 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Sequence
 
-import chess
 import numpy as np
 import pyarrow as pa
 
@@ -35,12 +34,7 @@ from src.search.embedder import CheckpointEmbedder
 from src.search.ingest import record_segments, split_for_game
 from src.search.lancedb_store import LancePositionStore
 from src.search.pgn import PgnScan, scan_pgn, scan_pgn_files
-from src.dataset.token_stream import (
-    CASTLE_BASE,
-    EP_BASE,
-    PIECE_BASE,
-    TURN_WHITE,
-)
+from src.search.codec import encode_positions_batch
 from src.search.schema import (
     UNKNOWN_DATE,
     position_schema,
@@ -145,37 +139,6 @@ def _calibration_vectors(records, embedder, count: int, batch_size: int):
     }
 
 
-def _pack_positions(segments) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorised equivalent of encode_position + piece_count for a batch."""
-    values = np.stack([np.asarray(segment, dtype=np.int16) for segment in segments])
-    if values.ndim != 2 or values.shape[1] != 67:
-        raise ValueError("segments must have shape (n, 67)")
-    squares = values[:, :64]
-    codes = np.zeros((len(values), 64), dtype=np.uint8)
-    pieces = (squares >= PIECE_BASE) & (squares < PIECE_BASE + 12)
-    codes[pieces] = (squares[pieces] - PIECE_BASE + 1).astype(np.uint8)
-    packed = np.zeros((len(values), 34), dtype=np.uint8)
-    packed[:, :32] = (codes[:, 0::2] << 4) | codes[:, 1::2]
-
-    flags = (values[:, 64] == TURN_WHITE).astype(np.uint8)
-    castle = (values[:, 65] - CASTLE_BASE).astype(np.uint8)
-    if np.any(castle > 15):
-        raise ValueError("invalid castling token")
-    flags |= castle << 1
-    ep = values[:, 66].astype(np.int32) - EP_BASE
-    valid_ep = ep > 0
-    ep_square = np.where(
-        ep <= 8,
-        chess.A3 + ep - 1,
-        chess.A6 + ep - 9,
-    ).astype(np.uint8)
-    flags[valid_ep] |= 0x20
-    packed[:, 32] = flags
-    packed[valid_ep, 33] = ep_square[valid_ep]
-    counts = pieces.sum(axis=1).astype(np.uint8)
-    return packed, counts
-
-
 def _write_positions(
     records,
     embedder,
@@ -200,7 +163,7 @@ def _write_positions(
         started = time.perf_counter()
         codes = np.stack([row[4] for row in pending_rows]).astype(np.uint8)
         dates = [row[0].metadata.date or UNKNOWN_DATE for row in pending_rows]
-        packed, piece_counts = _pack_positions([row[3] for row in pending_rows])
+        packed, piece_counts = encode_positions_batch([row[3] for row in pending_rows])
         table = pa.table(
             {
                 "vector": pa.FixedSizeListArray.from_arrays(
