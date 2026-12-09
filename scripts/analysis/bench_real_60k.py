@@ -293,7 +293,7 @@ def _write_positions(
                 if len(pending_segments) >= batch_size:
                     embed_batch()
             if progress is not None and game_no % 5000 == 0:
-                progress(f"embedded {game_no:,}/{len(records):,} games", flush=True)
+                progress(f"embedded {game_no:,}/{len(records):,} games")
     embed_batch()
     write_rows()
     return written, {
