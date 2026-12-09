@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import multiprocessing
+import os
 import shutil
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+import pyarrow as pa
 
 from src.search.dedup import DedupCandidate, plan_dedup
 from src.search.embedder import CheckpointEmbedder
@@ -34,9 +36,15 @@ from src.search.ingest import record_segments, split_for_game
 from src.search.lancedb_store import LancePositionStore
 from src.search.pgn import PgnScan, scan_pgn, scan_pgn_files
 from src.search.codec import encode_position
-from src.search.schema import UNKNOWN_DATE, PositionRow
-from src.search.signature import query_signature
+from src.search.schema import (
+    UNKNOWN_DATE,
+    position_schema,
+    result_to_code,
+    split_to_code,
+)
+from src.search.signature import binary_signature, query_signature, signature_bytes
 from src.search.vector_codec import fit_affine_codec, save_affine_codec
+from segment_worker import tokenize_record
 
 
 def _scan_one(item) -> PgnScan:
@@ -116,13 +124,20 @@ def _embed_batches(embedder, segments, batch_size: int):
 
 
 def _calibration_vectors(records, embedder, count: int, batch_size: int):
+    started = time.perf_counter()
     segments = []
     for record in records:
         game, _ = record_segments(record)
         segments.extend(game)
         if len(segments) >= count:
             break
-    return _embed_batches(embedder, segments[:count], batch_size)
+    tokenize_seconds = time.perf_counter() - started
+    started = time.perf_counter()
+    vectors = _embed_batches(embedder, segments[:count], batch_size)
+    return vectors, {
+        "tokenize_seconds": tokenize_seconds,
+        "embed_seconds": time.perf_counter() - started,
+    }
 
 
 def _write_positions(
@@ -131,55 +146,126 @@ def _write_positions(
     store: LancePositionStore,
     codec,
     batch_size: int,
+    write_chunk: int,
+    workers: int,
     progress,
 ) -> int:
     pending_segments: list[np.ndarray] = []
     pending_meta = []
+    pending_rows: list[tuple] = []
     written = 0
+    wait_seconds = embed_seconds = build_seconds = add_seconds = 0.0
 
-    def flush() -> None:
-        nonlocal written
-        if not pending_segments:
+    def write_rows() -> None:
+        nonlocal written, build_seconds, add_seconds
+        if not pending_rows:
             return
-        vectors = np.asarray(embedder.embed(pending_segments), dtype=np.float32)
-        codes = codec.quantize(vectors)
-        rows = []
-        for index, (record, ply, hash_value, segment) in enumerate(pending_meta):
-            date = record.metadata.date or UNKNOWN_DATE
-            rows.append(
-                PositionRow(
-                    vector=codes[index],
-                    packed_position=encode_position(segment),
-                    position_hash=hash_value,
-                    game_id=record.game_id,
-                    ply=ply,
-                    white_elo=record.metadata.white_elo,
-                    black_elo=record.metadata.black_elo,
-                    utc_date=date,
-                    year=date.year if date != UNKNOWN_DATE else 0,
-                    result=record.metadata.result,
-                    split=split_for_game(record.game_id),
-                    n_pieces=piece_count(segment),
-                )
-            )
-        store.add(rows)
-        written += len(rows)
-        pending_segments.clear()
-        pending_meta.clear()
-        if progress is not None and written % 500_000 < batch_size:
+        dim = embedder.dim
+        started = time.perf_counter()
+        codes = np.stack([row[4] for row in pending_rows]).astype(np.uint8)
+        dates = [row[0].metadata.date or UNKNOWN_DATE for row in pending_rows]
+        table = pa.table(
+            {
+                "vector": pa.FixedSizeListArray.from_arrays(
+                    pa.array(codes.reshape(-1)), dim
+                ),
+                "vector_binary": pa.FixedSizeListArray.from_arrays(
+                    pa.array(binary_signature(codes).reshape(-1)),
+                    signature_bytes(dim),
+                ),
+                "packed_position": pa.array(
+                    [encode_position(row[3]) for row in pending_rows],
+                    pa.binary(34),
+                ),
+                "position_hash": pa.array(
+                    [row[2] for row in pending_rows], pa.uint64()
+                ),
+                "game_id": pa.array(
+                    [row[0].game_id for row in pending_rows], pa.uint64()
+                ),
+                "ply": pa.array([row[1] for row in pending_rows], pa.uint16()),
+                "white_elo": pa.array(
+                    [row[0].metadata.white_elo for row in pending_rows],
+                    pa.uint16(),
+                ),
+                "black_elo": pa.array(
+                    [row[0].metadata.black_elo for row in pending_rows],
+                    pa.uint16(),
+                ),
+                "utc_date": pa.array(dates, pa.date32()),
+                "year": pa.array(
+                    [date.year if date != UNKNOWN_DATE else 0 for date in dates],
+                    pa.uint16(),
+                ),
+                "result": pa.array(
+                    [result_to_code(row[0].metadata.result) for row in pending_rows],
+                    pa.uint8(),
+                ),
+                "split": pa.array(
+                    [
+                        split_to_code(split_for_game(row[0].game_id))
+                        for row in pending_rows
+                    ],
+                    pa.uint8(),
+                ),
+                "n_pieces": pa.array(
+                    [piece_count(row[3]) for row in pending_rows], pa.uint8()
+                ),
+            },
+            schema=position_schema(dim, dtype="int8"),
+        )
+        build_seconds += time.perf_counter() - started
+        started = time.perf_counter()
+        store.table.add(table)
+        add_seconds += time.perf_counter() - started
+        written += len(pending_rows)
+        pending_rows.clear()
+        if progress is not None:
             progress(f"wrote {written:,} positions")
 
-    for game_no, record in enumerate(records, start=1):
-        segments, hashes = record_segments(record)
-        for ply, (segment, hash_value) in enumerate(zip(segments, hashes), start=1):
-            pending_segments.append(segment)
-            pending_meta.append((record, ply, hash_value, segment))
-            if len(pending_segments) >= batch_size:
-                flush()
-        if progress is not None and game_no % 5000 == 0:
-            progress(f"embedded {game_no:,}/{len(records):,} games")
-    flush()
-    return written
+    def embed_batch() -> None:
+        nonlocal embed_seconds
+        if not pending_segments:
+            return
+        started = time.perf_counter()
+        vectors = np.asarray(embedder.embed(pending_segments), dtype=np.float32)
+        codes = codec.quantize(vectors)
+        embed_seconds += time.perf_counter() - started
+        for index, (record, ply, hash_value, segment) in enumerate(pending_meta):
+            pending_rows.append((record, ply, hash_value, segment, codes[index]))
+        pending_segments.clear()
+        pending_meta.clear()
+        if len(pending_rows) >= write_chunk:
+            write_rows()
+
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+        iterator = iter(zip(records, pool.map(tokenize_record, records, chunksize=4)))
+        game_no = 0
+        while True:
+            started = time.perf_counter()
+            try:
+                item = next(iterator)
+            except StopIteration:
+                break
+            wait_seconds += time.perf_counter() - started
+            game_no += 1
+            record, (segments, hashes) = item
+            for ply, (segment, hash_value) in enumerate(zip(segments, hashes), start=1):
+                pending_segments.append(segment)
+                pending_meta.append((record, ply, hash_value, segment))
+                if len(pending_segments) >= batch_size:
+                    embed_batch()
+            if progress is not None and game_no % 5000 == 0:
+                progress(f"embedded {game_no:,}/{len(records):,} games", flush=True)
+    embed_batch()
+    write_rows()
+    return written, {
+        "worker_wait_seconds": wait_seconds,
+        "embed_seconds": embed_seconds,
+        "table_build_seconds": build_seconds,
+        "lance_add_seconds": add_seconds,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -190,7 +276,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", required=True)
     parser.add_argument("--db", default="/workspace/bench60k/positions")
     parser.add_argument("--embed-batch", type=int, default=2048)
+    parser.add_argument("--write-chunk", type=int, default=50_000)
     parser.add_argument("--calibration", type=int, default=200_000)
+    parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--queries", type=int, default=50)
     parser.add_argument("--nprobes", type=int, default=20)
     parser.add_argument("--pools", default="500,2000,4000")
@@ -222,7 +310,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.checkpoint, device=args.device, batch_size=args.embed_batch
     )
     print("calibrating codec...", flush=True)
-    calibration = _calibration_vectors(
+    calibration, calibration_profile = _calibration_vectors(
         records, embedder, args.calibration, args.embed_batch
     )
     codec = fit_affine_codec(calibration)
@@ -238,13 +326,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print("embedding and writing positions...", flush=True)
     embed_started = time.time()
-    written = _write_positions(
+    written, write_profile = _write_positions(
         records,
         embedder,
         store,
         codec,
         args.embed_batch,
-        progress=print,
+        args.write_chunk,
+        args.workers,
+        progress=lambda message: print(message, flush=True),
     )
     embed_seconds = time.time() - embed_started
     print(f"positions={written:,} embed_s={embed_seconds:.1f}", flush=True)
@@ -284,6 +374,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "dim": embedder.dim,
         "embed_seconds": embed_seconds,
         "positions_per_second": written / embed_seconds if embed_seconds else 0.0,
+        "calibration_profile": calibration_profile,
+        "write_profile": write_profile,
         "index_seconds": index_seconds,
         "table_bytes": table_bytes,
         "bytes_per_row": table_bytes / written if written else 0.0,
