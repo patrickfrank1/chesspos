@@ -32,18 +32,18 @@ Implemented on `feature/position-search-database`:
 - Phase 3a candidate path: IVF_FLAT/Hamming stores for positions and game
   windows (`nprobes=20`, M=4,000) with exact int8 rerank, scalar indexes and
   the int8 query path.
-- U1/U2/U4/U5/U6 library queries: grouping, replay/assemble, position-hash
-  lookup, opening stats/codes and move-sequence lookup.
+- U1/U2/U4/U5/U6 library queries and HTTP endpoints: grouping, replay/assemble,
+  position-hash lookup, opening stats/codes and move-sequence lookup.
 - Phase 2a/2b: PGN pass-1 scan + dedup planning + games sidecar, pass-2
-  position/window ingest with the opening-prefix cut, opening-book tree build,
-  and transactional lock/tag/manifest commit with version rollback.
+  position/window ingest with the opening-prefix cut, opening-book tree build
+  (+ CLI), and transactional lock/tag/manifest commit with version rollback.
 - CLIs: packed-shard build (int8/codec flags), search/serve int8 branch, and
   the pass-1/pass-2 PGN ingest CLI.
 - Tiny end-to-end integration test (ingest → Hamming search → fetch → replay).
 
-Still open: U3 analytics (DuckDB/Polars), the expanded U3–U6 HTTP endpoints,
-the legacy `src/dataset/etl.py` games-sidecar output, real-data candidate
-recall/latency benchmarks, and the full 1 B build.
+Still open: U3 analytics (DuckDB/Polars), the legacy `src/dataset/etl.py`
+games-sidecar output, real-data candidate recall/latency benchmarks, and the
+full 1 B build.
 
 ## 1. Requirements
 
