@@ -174,6 +174,33 @@ def ingest_pgns(
     limit_per_file: int | None = None,
     today: dt.date | None = None,
 ) -> IngestStats:
+    """Run pass 1 and return only the counters."""
+    return ingest_pass1(
+        paths,
+        games_store=games_store,
+        dedup_store=dedup_store,
+        limit_per_file=limit_per_file,
+        today=today,
+    ).stats
+
+
+@dataclass(frozen=True)
+class IngestPass1Result:
+    """Pass-1 counters plus the accepted records for pass 2."""
+
+    stats: IngestStats
+    accepted: tuple[GameRecord, ...]
+    plan: DedupPlan
+
+
+def ingest_pass1(
+    paths: Sequence[str | Path],
+    *,
+    games_store: GamesStore,
+    dedup_store: DedupStore,
+    limit_per_file: int | None = None,
+    today: dt.date | None = None,
+) -> IngestPass1Result:
     """Run pass 1: scan, dedup, write games and the dedup projection."""
     scan = scan_pgn_files(paths, limit_per_file=limit_per_file)
     existing = existing_candidates(dedup_store, games_store)
@@ -219,7 +246,7 @@ def ingest_pgns(
     ]
     dedup_store.add_alias(alias_rows)
 
-    return IngestStats(
+    stats = IngestStats(
         games_seen=scan.games_seen,
         empty_games=scan.empty_games,
         parse_failures=scan.parse_failures,
@@ -229,6 +256,8 @@ def ingest_pgns(
         duplicates_near=plan.duplicates_near,
         duplicates_ambiguous=plan.duplicates_ambiguous,
     )
+    accepted = tuple(records_by_id[candidate.game_id] for candidate in plan.accepted)
+    return IngestPass1Result(stats=stats, accepted=accepted, plan=plan)
 
 
 def record_segments(record: GameRecord) -> tuple[list[np.ndarray], list[int]]:

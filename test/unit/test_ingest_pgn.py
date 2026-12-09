@@ -20,6 +20,7 @@ from src.search.dedup_store import DedupStore
 from src.search.game_windows_store import GameWindowsStore
 from src.search.games_store import GamesStore
 from src.search.ingest import (
+    ingest_pass1,
     ingest_pass2,
     ingest_pgns,
     record_segments,
@@ -377,4 +378,30 @@ def test_pass2_applies_the_opening_prefix_cut(tmp_path):
         assert [row.ply for row in positions.rows] == [2, 3]
         game = games.get(record.game_id)
         assert game is not None and game.book_end_ply == 1
+    return
+
+
+def test_pass1_returns_the_accepted_records_for_pass2(tmp_path):
+    with given("two unique games and one duplicate"):
+        path = _write(
+            tmp_path / "sample.pgn",
+            [
+                _pgn("1. e4 e5"),
+                _pgn("1. e4 e5", Event="Republished"),
+                _pgn("1. d4 d5"),
+            ],
+        )
+        games = GamesStore(tmp_path / "db", create=True, overwrite=True)
+        dedup = DedupStore(tmp_path / "db", create=True, overwrite=True)
+
+    with when("pass 1 runs"):
+        result = ingest_pass1([path], games_store=games, dedup_store=dedup)
+
+    with then("only the accepted canonical records are passed forward"):
+        assert result.stats.games_accepted == 2
+        assert len(result.accepted) == 2
+        assert len(result.plan.aliases) == 1
+        accepted_ids = {record.game_id for record in result.accepted}
+        assert len(accepted_ids) == 2
+        assert result.plan.aliases[0].alias_game_id not in accepted_ids
     return

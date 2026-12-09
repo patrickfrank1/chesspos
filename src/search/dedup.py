@@ -258,6 +258,9 @@ def plan_dedup(
                 continue
             decision = classify_pair(winner.metadata, candidate.metadata)
             if decision is DuplicateDecision.EXACT:
+                if candidate.game_id == winner.game_id:
+                    # Same header identity and content: no distinct alias id.
+                    continue
                 if _is_exact_metadata(winner.metadata, candidate.metadata):
                     exact += 1
                     reason = 0
