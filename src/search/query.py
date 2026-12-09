@@ -13,6 +13,9 @@ from src.search.codec import decode_board
 from src.search.game_windows_store import GameWindowHit, GameWindowsStore
 from src.search.games_store import GamesStore
 from src.search.moves import unpack_move
+from src.search.opening_book_store import OpeningBookStore
+from src.search.openings_store import OpeningsStore
+from src.search.position_hash import position_hash
 from src.search.schema import GameRow, game_id_to_hex
 from src.search.store import PositionFilter, PositionHit, PositionStore
 from src.search.vector_codec import AffineCodec
@@ -320,3 +323,111 @@ def search_game_windows(
         filter=filter,
     )
     return group_game_window_hits(hits, n_games=n_games)
+
+
+def opening_stats(store: OpeningBookStore, position_hash_value: int) -> dict:
+    """Return the U5 opening-statistics payload for one book node."""
+    node = store.node(position_hash_value)
+    stats = store.stats_for(position_hash_value)
+    yearly = store.yearly_for(position_hash_value)
+    moves = store.moves_for(position_hash_value)
+    payload = {
+        "position_hash": f"{int(position_hash_value):016x}",
+        "in_book": node is not None,
+        "games": stats.games if stats is not None else 0,
+        "white_wins": stats.white_wins if stats is not None else 0,
+        "black_wins": stats.black_wins if stats is not None else 0,
+        "draws": stats.draws if stats is not None else 0,
+        "score_white": stats.score_white if stats is not None else 0.0,
+        "avg_white_elo": stats.avg_white_elo if stats is not None else 0.0,
+        "avg_black_elo": stats.avg_black_elo if stats is not None else 0.0,
+        "first_year": stats.first_year if stats is not None else 0,
+        "last_year": stats.last_year if stats is not None else 0,
+        "yearly": [
+            {
+                "year": row.year,
+                "games": row.games,
+                "white_wins": row.white_wins,
+                "black_wins": row.black_wins,
+                "draws": row.draws,
+                "score_white": row.score_white,
+            }
+            for row in yearly
+        ],
+        "moves": [
+            {
+                "move_uci": row.move_uci,
+                "games": row.games,
+                "white_wins": row.white_wins,
+                "black_wins": row.black_wins,
+                "draws": row.draws,
+                "score_white": row.score_white,
+            }
+            for row in moves
+        ],
+    }
+    return payload
+
+
+def _opening_payload(
+    store: OpeningBookStore,
+    openings_store: OpeningsStore,
+    position_hash_value: int,
+) -> list[dict]:
+    payload = []
+    for code in store.codes_for(position_hash_value):
+        opening = openings_store.get(code.eco_id)
+        payload.append(
+            {
+                "eco_id": code.eco_id,
+                "eco": opening.eco if opening is not None else "",
+                "name": opening.name if opening is not None else "",
+                "variation": opening.variation if opening is not None else None,
+                "source": code.source,
+            }
+        )
+    payload.sort(key=lambda item: (item["eco"], item["eco_id"]))
+    return payload
+
+
+def opening_codes(
+    store: OpeningBookStore,
+    openings_store: OpeningsStore,
+    position_hash_value: int,
+) -> dict:
+    """Return the U6 codes for one position."""
+    codes = _opening_payload(store, openings_store, position_hash_value)
+    node = store.node(position_hash_value)
+    return {
+        "position_hash": f"{int(position_hash_value):016x}",
+        "in_book": node is not None or bool(codes),
+        "codes": codes,
+    }
+
+
+def opening_codes_for_moves(
+    store: OpeningBookStore,
+    openings_store: OpeningsStore,
+    moves: Sequence[str],
+    *,
+    start_fen: str | None = None,
+) -> dict:
+    """Walk a move sequence and return the deepest matching opening codes."""
+    board = chess.Board(start_fen) if start_fen else chess.Board()
+    matches = []
+    for ply, uci in enumerate(moves, start=1):
+        board.push(chess.Move.from_uci(str(uci)))
+        value = position_hash(board)
+        codes = _opening_payload(store, openings_store, value)
+        if codes:
+            matches.append({"ply": ply, "position_hash": value, "codes": codes})
+    deepest = matches[-1] if matches else None
+    return {
+        "in_book": deepest is not None,
+        "deepest_ply": deepest["ply"] if deepest is not None else 0,
+        "position_hash": (
+            f"{deepest['position_hash']:016x}" if deepest is not None else None
+        ),
+        "codes": deepest["codes"] if deepest is not None else [],
+        "matches": matches,
+    }
