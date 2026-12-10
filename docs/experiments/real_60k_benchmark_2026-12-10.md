@@ -73,12 +73,16 @@
 | LanceDB add | 2.88 s |
 | tokenizer worker wait | 4.82 s |
 | index build | 53.6 s |
-| database size | 1.81 GB (1.7 GiB) |
-| bytes/row | 348 B |
+| live table size | 713.7 MB (**137 B/row**) |
+| on-disk after version cleanup | **896 MB** (~172 B/row incl. indexes) |
+| pre-cleanup disk usage | 1.81 GB (LanceDB retained old versions) |
 | calibration tokenize / embed | 9.3 s / 8.8 s |
 
-The real on-disk size is **348 B/row**, higher than the synthetic 95 B/row
-measurement; report real sizes for capacity planning.
+The **live** table is exactly the planned 137 B/row (713.7 MB). The earlier
+1.81 GB figure included retained historical versions; after
+`optimize(cleanup_older_than=0)` the directory is **896 MB**, i.e. ~172 B/row
+including the Hamming and scalar indexes. Report the post-cleanup number for
+capacity planning.
 
 ## Retrieval results (nprobes = 20, 50 queries)
 
