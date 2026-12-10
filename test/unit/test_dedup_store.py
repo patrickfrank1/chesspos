@@ -118,3 +118,21 @@ def test_content_set_is_empty_for_an_empty_store(tmp_path):
         assert len(hashes) == 0
         assert b"\x00" * 16 not in hashes
     return
+
+
+def test_content_rows_for_hashes_returns_only_requested_rows(tmp_path):
+    with given("two canonical games with different content hashes"):
+        store = DedupStore(tmp_path / "db", create=True, overwrite=True)
+        store.add_content(
+            [
+                _content(7, content_hash=b"\x01" * 16),
+                _content(8, content_hash=b"\x02" * 16),
+            ]
+        )
+
+    with when("a mixed batch of present and absent hashes is queried"):
+        rows = store.content_rows_for_hashes({b"\x01" * 16, b"\x03" * 16})
+
+    with then("only the present canonical row is returned"):
+        assert [row.canonical_game_id for row in rows] == [7]
+    return

@@ -24,6 +24,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--book-db", default=None)
     parser.add_argument("--openings-db", default=None)
     parser.add_argument("--no-windows", action="store_true")
+    parser.add_argument(
+        "--no-index",
+        action="store_true",
+        help="skip vector/scalar index creation (bulk append)",
+    )
+    parser.add_argument(
+        "--no-optimize",
+        action="store_true",
+        help="skip per-batch compaction (bulk append)",
+    )
     parser.add_argument("--batch-id", type=int, default=1)
     parser.add_argument("--checkpoint-step", type=int, default=16000)
     parser.add_argument("--openings-revision", default="unknown")
@@ -133,27 +143,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                     window_codec=codec,
                     opening_store=book_store,
                 )
-                if book_store is not None:
+                if book_store is not None and not args.no_optimize:
                     book_store.optimize()
             finally:
                 if book_store is not None:
                     book_store.close()
             stats = _combined_stats(pass1.stats, pass2)
-            if dtype == "int8":
-                positions.create_signature_index()
-            else:
-                positions.create_index()
-            positions.create_scalar_indexes()
-            positions.optimize()
-            if windows is not None:
+            if not args.no_index:
                 if dtype == "int8":
-                    windows.create_signature_index()
+                    positions.create_signature_index()
                 else:
-                    windows.create_index()
-                windows.create_scalar_indexes()
-                windows.optimize()
-            games.optimize()
-            dedup.optimize()
+                    positions.create_index()
+                positions.create_scalar_indexes()
+                if windows is not None:
+                    if dtype == "int8":
+                        windows.create_signature_index()
+                    else:
+                        windows.create_index()
+                    windows.create_scalar_indexes()
+            if not args.no_optimize:
+                positions.optimize()
+                if windows is not None:
+                    windows.optimize()
+                games.optimize()
+                dedup.optimize()
 
             created = dt.datetime.now(dt.timezone.utc).isoformat()
             table_names = ["games", "game_content", "game_aliases", "positions"]

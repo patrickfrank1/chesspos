@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 from pathlib import Path
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import lancedb
 import pyarrow as pa
@@ -167,6 +167,34 @@ class DedupStore:
         """Load every content hash into a sorted membership set."""
         values = self._content.to_arrow().column("content_hash").to_pylist()
         return SortedHashSet.from_hashes(values)
+
+    def content_rows_for_hashes(
+        self,
+        hashes: Iterable[bytes],
+        *,
+        batch_size: int = 2048,
+    ) -> list[GameContentRow]:
+        """Return only the canonical rows whose hash is in ``hashes``.
+
+        This keeps cross-batch dedup bounded: a new batch queries just the
+        hashes it contains instead of loading the whole ``game_content`` table.
+        """
+        unique = sorted({bytes(value) for value in hashes})
+        if not unique:
+            return []
+        rows: list[GameContentRow] = []
+        for start in range(0, len(unique), batch_size):
+            batch = unique[start : start + batch_size]
+            predicate = (
+                "content_hash IN ("
+                + ", ".join(f"X'{value.hex()}'" for value in batch)
+                + ")"
+            )
+            rows.extend(
+                _content_from_arrow(row)
+                for row in self._content.search().where(predicate).to_list()
+            )
+        return rows
 
     def canonical_games(self, content_hash: bytes) -> list[GameContentRow]:
         """Return every canonical game that uses a content hash."""

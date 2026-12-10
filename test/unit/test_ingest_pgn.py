@@ -681,3 +681,80 @@ def test_ingest_cli_float16_manifest_declares_no_signature(
         assert reopened.count_occurrences() == 1
         assert reopened.stats_for(hashes[0]) is not None
     return
+
+
+def test_pass1_rerun_keeps_same_moves_with_different_players(tmp_path):
+    with given("two separate ingests of the same moves by different players"):
+        first = _write(
+            tmp_path / "first.pgn",
+            [_pgn("1. e4 e5 2. Nf3", White="Alice", Black="Bob")],
+        )
+        second = _write(
+            tmp_path / "second.pgn",
+            [_pgn("1. e4 e5 2. Nf3", White="Carol", Black="Dave")],
+        )
+        games = GamesStore(tmp_path / "db", create=True, overwrite=True)
+        dedup = DedupStore(tmp_path / "db", create=True, overwrite=True)
+        ingest_pgns([first], games_store=games, dedup_store=dedup)
+
+    with when("the second game is ingested"):
+        stats = ingest_pgns([second], games_store=games, dedup_store=dedup)
+
+    with then("the different-player game is kept"):
+        assert stats.games_accepted == 1
+        assert games.count() == 2
+        assert dedup.count_aliases() == 0
+    return
+
+
+def test_ingest_cli_can_skip_indexes_for_bulk_append(tmp_path, monkeypatch, capsys):
+    with given("a tiny PGN and a stub float16 embedder"):
+        path = _write(tmp_path / "sample.pgn", [_pgn("1. e4 e5 2. Nf3")])
+        checkpoint = tmp_path / "model.pt"
+        checkpoint.write_bytes(b"stub")
+
+        class _StubEmbedder:
+            dim = 8
+            quantized = False
+            batch_size = 8
+            device = "cpu"
+            bf16 = None
+            model = object()
+
+            def embed(self, segments):
+                return np.ones((len(segments), self.dim), dtype=np.float32)
+
+        monkeypatch.setattr(
+            "src.search.embedder.CheckpointEmbedder",
+            lambda *args, **kwargs: _StubEmbedder(),
+        )
+        db = tmp_path / "db"
+
+    with when("the CLI ingests with bulk-append flags"):
+        from src.run.ingest_pgn import main as ingest_main
+
+        code = ingest_main(
+            [
+                "--pgn",
+                str(path),
+                "--db",
+                str(db),
+                "--create",
+                "--checkpoint",
+                str(checkpoint),
+                "--no-windows",
+                "--no-index",
+                "--no-optimize",
+                "--json",
+            ]
+        )
+        capsys.readouterr()
+
+    with then("the positions table is written without any index"):
+        import lancedb
+
+        table = lancedb.connect(str(db)).open_table("positions")
+        assert code == 0
+        assert table.count_rows() == 3
+        assert table.list_indices() == []
+    return

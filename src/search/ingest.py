@@ -132,11 +132,13 @@ def record_to_game_row(
 
 
 def existing_candidates(
+    records: Sequence[GameRecord],
     dedup_store: DedupStore,
     games_store: GamesStore,
 ) -> dict[bytes, list[DedupCandidate]]:
-    """Build the content-hash lookup from the committed dedup/games tables."""
-    content_rows = dedup_store.all_content()
+    """Build the content-hash lookup for only the hashes in this batch."""
+    hashes = {record.content_hash for record in records}
+    content_rows = dedup_store.content_rows_for_hashes(hashes)
     games = games_store.get_many([row.canonical_game_id for row in content_rows])
     grouped: dict[bytes, list[DedupCandidate]] = {}
     for row in content_rows:
@@ -227,7 +229,7 @@ def ingest_pass1(
 ) -> IngestPass1Result:
     """Run pass 1: scan, dedup, write games and the dedup projection."""
     scan = scan_pgn_files(paths, limit_per_file=limit_per_file)
-    existing = existing_candidates(dedup_store, games_store)
+    existing = existing_candidates(scan.records, dedup_store, games_store)
     plan = build_plan(scan.records, existing=existing)
     day = today or dt.date.today()
 
