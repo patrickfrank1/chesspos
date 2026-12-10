@@ -191,13 +191,14 @@ def _merge_stats_rows(
     store,
     rows: Iterable[OpeningStatsRow],
 ) -> list[OpeningStatsRow]:
+    existing = {row.position_hash: row for row in store.all_stats()}
     merged = []
     seen: set[int] = set()
     for row in rows:
         if row.position_hash in seen:
             continue
         seen.add(row.position_hash)
-        merged.append(_merge_stats(store.stats_for(row.position_hash), row))
+        merged.append(_merge_stats(existing.get(row.position_hash), row))
     return merged
 
 
@@ -205,30 +206,21 @@ def _merge_yearly_rows(
     store,
     rows: Iterable[OpeningStatsYearlyRow],
 ) -> list[OpeningStatsYearlyRow]:
-    merged = []
-    existing: dict[tuple[int, int], OpeningStatsYearlyRow] = {}
-    for row in rows:
-        key = (row.position_hash, row.year)
-        if key not in existing:
-            old = store.yearly_for(row.position_hash)
-            existing.update({(item.position_hash, item.year): item for item in old})
-        merged.append(_merge_yearly(existing.get(key), row))
-    return merged
+    existing = {(row.position_hash, row.year): row for row in store.all_yearly()}
+    return [
+        _merge_yearly(existing.get((row.position_hash, row.year)), row) for row in rows
+    ]
 
 
 def _merge_move_rows(
     store,
     rows: Iterable[OpeningMoveRow],
 ) -> list[OpeningMoveRow]:
-    merged = []
-    existing: dict[tuple[int, int], OpeningMoveRow] = {}
-    for row in rows:
-        key = (row.position_hash, row.move_uci)
-        if key not in existing:
-            old = store.moves_for(row.position_hash)
-            existing.update({(item.position_hash, item.move_uci): item for item in old})
-        merged.append(_merge_move(existing.get(key), row))
-    return merged
+    existing = {(row.position_hash, row.move_uci): row for row in store.all_moves()}
+    return [
+        _merge_move(existing.get((row.position_hash, row.move_uci)), row)
+        for row in rows
+    ]
 
 
 def write_opening_batch(

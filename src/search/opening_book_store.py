@@ -360,6 +360,58 @@ class OpeningBookStore:
             for row in rows
         ]
 
+    def all_stats(self) -> list[OpeningStatsRow]:
+        """Return the whole overall-stats table for in-memory merging."""
+        return [
+            OpeningStatsRow(
+                position_hash=int(row["position_hash"]),
+                games=int(row["games"]),
+                white_wins=int(row["white_wins"]),
+                black_wins=int(row["black_wins"]),
+                draws=int(row["draws"]),
+                score_white=float(row["score_white"]),
+                avg_white_elo=float(row["avg_white_elo"]),
+                avg_black_elo=float(row["avg_black_elo"]),
+                first_year=int(row["first_year"]),
+                last_year=int(row["last_year"]),
+            )
+            for row in self._table(STATS).to_arrow().to_pylist()
+        ]
+
+    def all_yearly(self) -> list[OpeningStatsYearlyRow]:
+        """Return the whole yearly-stats table for in-memory merging."""
+        return [
+            OpeningStatsYearlyRow(
+                position_hash=int(row["position_hash"]),
+                year=int(row["year"]),
+                games=int(row["games"]),
+                white_wins=int(row["white_wins"]),
+                black_wins=int(row["black_wins"]),
+                draws=int(row["draws"]),
+                score_white=float(row["score_white"]),
+                avg_white_elo=float(row["avg_white_elo"]),
+                avg_black_elo=float(row["avg_black_elo"]),
+            )
+            for row in self._table(YEARLY).to_arrow().to_pylist()
+        ]
+
+    def all_moves(self) -> list[OpeningMoveRow]:
+        """Return the whole continuation table for in-memory merging."""
+        return [
+            OpeningMoveRow(
+                position_hash=int(row["position_hash"]),
+                move_uci=int(row["move_uci"]),
+                child_hash=int(row["child_hash"]),
+                games=int(row["games"]),
+                white_wins=int(row["white_wins"]),
+                black_wins=int(row["black_wins"]),
+                draws=int(row["draws"]),
+                score_white=float(row["score_white"]),
+                is_book=int(row["is_book"]),
+            )
+            for row in self._table(MOVES).to_arrow().to_pylist()
+        ]
+
     def count_positions(self) -> int:
         return int(self._table(POSITIONS).count_rows())
 

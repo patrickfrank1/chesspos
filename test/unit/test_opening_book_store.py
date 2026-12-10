@@ -183,3 +183,66 @@ def test_scalar_indexes_and_optimize_keep_the_store_queryable(tmp_path):
         assert store.node(100) is not None
         assert store.node(999) is None
     return
+
+
+def test_all_stats_yearly_and_moves_return_the_tables(tmp_path):
+    with given("a book store with one stats, yearly and move row"):
+        store = OpeningBookStore(tmp_path / "db", create=True, overwrite=True)
+        store.add_stats(
+            [
+                OpeningStatsRow(
+                    position_hash=100,
+                    games=2,
+                    white_wins=1,
+                    black_wins=1,
+                    draws=0,
+                    score_white=0.5,
+                    avg_white_elo=2500.0,
+                    avg_black_elo=2400.0,
+                    first_year=2020,
+                    last_year=2021,
+                )
+            ]
+        )
+        store.add_yearly(
+            [
+                OpeningStatsYearlyRow(
+                    position_hash=100,
+                    year=2021,
+                    games=1,
+                    white_wins=1,
+                    black_wins=0,
+                    draws=0,
+                    score_white=1.0,
+                    avg_white_elo=2500.0,
+                    avg_black_elo=2400.0,
+                )
+            ]
+        )
+        store.add_moves(
+            [
+                OpeningMoveRow(
+                    position_hash=100,
+                    move_uci=0x1234,
+                    child_hash=101,
+                    games=1,
+                    white_wins=1,
+                    black_wins=0,
+                    draws=0,
+                    score_white=1.0,
+                    is_book=1,
+                )
+            ]
+        )
+
+    with when("the tables are loaded in bulk"):
+        stats = store.all_stats()
+        yearly = store.all_yearly()
+        moves = store.all_moves()
+
+    with then("every row is returned with the same values"):
+        assert [row.position_hash for row in stats] == [100]
+        assert stats[0].games == 2
+        assert [row.year for row in yearly] == [2021]
+        assert [row.move_uci for row in moves] == [0x1234]
+    return
