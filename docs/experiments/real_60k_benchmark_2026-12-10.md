@@ -60,9 +60,51 @@
   the first 5,000 written rows match `rows_to_table` on all 13 columns with
   zero mismatches.
 
-## Retrieval results
+## Build result
 
-<!-- filled from /workspace/bench60k/results.json -->
+| metric | value |
+|---|---:|
+| games seen / accepted | 60,000 / 59,999 |
+| positions | **5,209,642** |
+| end-to-end wall clock | 1,371.8 s (22.9 min) |
+| positions/s (pipeline) | **4,793** |
+| embedding seconds | 1,086.8 s |
+| table build | 66.0 s |
+| LanceDB add | 2.88 s |
+| tokenizer worker wait | 4.82 s |
+| index build | 53.6 s |
+| database size | 1.81 GB (1.7 GiB) |
+| bytes/row | 348 B |
+| calibration tokenize / embed | 9.3 s / 8.8 s |
+
+The real on-disk size is **348 B/row**, higher than the synthetic 95 B/row
+measurement; report real sizes for capacity planning.
+
+## Retrieval results (nprobes = 20, 50 queries)
+
+| M | candidate recall@10 | reranked position recall@10 | latency |
+|---:|---:|---:|---:|
+| 500 | 0.744 | 0.682 | 70.0 ms |
+| 2,000 | 0.764 | 0.698 | 201.5 ms |
+| 4,000 | 0.772 | 0.708 | 355.5 ms |
+
+Game-level recall (U1 metric) at M=4,000:
+
+| nprobes | game recall@10 | position recall@10 | latency |
+|---:|---:|---:|---:|
+| 20 | 0.584 | 0.708 | 368.5 ms |
+| 100 | 0.730 | 0.852 | 379.3 ms |
+| 400 | 0.752 | 0.908 | 381.8 ms |
+
+A direct exact-Hamming test on the existing codes gave candidate recall@10 of
+**0.915 for 128-bit** and **0.880 for 256-bit** signatures (top-4,000,
+20 queries), so a wider signature alone does not reach the 0.975 gate.
+
+**Gate: FAILED.** C 64-bit is not shippable on real data. The 0.975 gate was
+measured on synthetic clustered data; real chess positions are much harder.
+The plan's fallback applies: float16 primary + IVF_PQ, or a redesigned
+game-diverse candidate path. The 64-bit benchmark database is kept only for
+reproducibility.
 
 ## Conclusions
 
@@ -70,5 +112,10 @@
   batches do not improve on this small model.
 - Bulk writes and vectorized packing remove the CPU-side stalls, leaving the
   GPU as the steady-state bottleneck.
+- Throughput is good (~4.8k positions/s), but retrieval quality is the
+  blocker: position recall 0.71 and game recall 0.58 at the default
+  nprobes/M. Raising nprobes to 400 only reaches 0.91 position / 0.75 game.
+- The measured 64-bit candidate index **fails the real-data 0.975 gate**.
+  Switch the plan to the float16 + IVF_PQ fallback before the full build.
 - The final database and metrics are uploaded under
   `hf://buckets/patrickfrank1/chesspos-checkpoints/position-db-60k/`.
