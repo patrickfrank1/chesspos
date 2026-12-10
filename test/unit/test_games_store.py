@@ -167,3 +167,20 @@ def test_rows_roundtrip_through_the_store(tmp_path):
         assert second.result == "0-1"
         assert second.split == "test"
     return
+
+
+def test_get_range_returns_append_order_rows(tmp_path):
+    with given("four games appended in order"):
+        store = GamesStore(tmp_path / "db", create=True, overwrite=True)
+        store.add([_row(game_id=index, white=f"W{index}") for index in range(4)])
+
+    with when("a two-row window is fetched by offset"):
+        rows = store.get_range(1, 2)
+
+    with then("the append-order rows are returned"):
+        assert [row.game_id for row in rows] == [1, 2]
+        assert [row.white for row in rows] == ["W1", "W2"]
+
+    with then("an out-of-range window is empty"):
+        assert store.get_range(10, 2) == []
+    return

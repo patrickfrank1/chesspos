@@ -758,3 +758,58 @@ def test_ingest_cli_can_skip_indexes_for_bulk_append(tmp_path, monkeypatch, caps
         assert table.count_rows() == 3
         assert table.list_indices() == []
     return
+
+
+def test_pass2_parallel_workers_match_sequential(tmp_path):
+    with given("two games and two stores"):
+        path = _write(
+            tmp_path / "sample.pgn",
+            [
+                _pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5"),
+                _pgn("1. d4 d5 2. c4 e6 3. Nc3", White="Carol", Black="Dave"),
+            ],
+        )
+        records = scan_pgn(path).records
+        sequential_positions = MemoryPositionStore(dim=8)
+        sequential_windows = GameWindowsStore(
+            tmp_path / "seq_windows", dim=8, create=True, overwrite=True
+        )
+        parallel_positions = MemoryPositionStore(dim=8)
+        parallel_windows = GameWindowsStore(
+            tmp_path / "par_windows", dim=8, create=True, overwrite=True
+        )
+
+    with when("pass 2 runs sequentially and with two workers"):
+        sequential = ingest_pass2(
+            records,
+            embedder=_FakeEmbedder(),
+            positions_store=sequential_positions,
+            game_windows_store=sequential_windows,
+            book_hashes=set(),
+            window_embedder=_window_embedder,
+        )
+        parallel = ingest_pass2(
+            records,
+            embedder=_FakeEmbedder(),
+            positions_store=parallel_positions,
+            game_windows_store=parallel_windows,
+            book_hashes=set(),
+            window_embedder=_window_embedder,
+            workers=2,
+            embed_batch=2,
+            write_chunk=2,
+            window_batch=2,
+        )
+
+    with then("both paths write the same positions and windows"):
+        assert parallel.positions == sequential.positions
+        assert parallel.game_windows == sequential.game_windows
+        assert [(row.game_id, row.ply) for row in parallel_positions.rows] == [
+            (row.game_id, row.ply) for row in sequential_positions.rows
+        ]
+        assert parallel_windows.count() == sequential_windows.count()
+        assert all(
+            np.allclose(left.vector, right.vector)
+            for left, right in zip(parallel_positions.rows, sequential_positions.rows)
+        )
+    return

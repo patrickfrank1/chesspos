@@ -34,6 +34,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="skip per-batch compaction (bulk append)",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="tokenizer worker processes (0 = in-process)",
+    )
+    parser.add_argument("--embed-batch", type=int, default=4096)
+    parser.add_argument("--write-chunk", type=int, default=50_000)
+    parser.add_argument("--window-batch", type=int, default=512)
     parser.add_argument("--batch-id", type=int, default=1)
     parser.add_argument("--checkpoint-step", type=int, default=16000)
     parser.add_argument("--openings-revision", default="unknown")
@@ -96,6 +105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     windows = None
     committed = None
     try:
+        game_offset = games.count()
         pass1 = ingest_pass1(
             [Path(path) for path in args.pgn],
             games_store=games,
@@ -142,6 +152,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     codec=codec,
                     window_codec=codec,
                     opening_store=book_store,
+                    workers=args.workers,
+                    embed_batch=args.embed_batch,
+                    write_chunk=args.write_chunk,
+                    window_batch=args.window_batch,
+                    game_offset=game_offset,
                 )
                 if book_store is not None and not args.no_optimize:
                     book_store.optimize()

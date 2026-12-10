@@ -119,6 +119,22 @@ class GamesStore:
         rows = self._table.search().where(predicate).limit(len(ids)).to_list()
         return {int(row["game_id"]): _row_from_arrow(row) for row in rows}
 
+    def get_range(self, offset: int, length: int) -> list[GameRow]:
+        """Fetch ``length`` rows starting at the append-order offset.
+
+        Bulk ingest appends the accepted games in order, so a chunk's rows can
+        be fetched without building a huge ``game_id IN (...)`` predicate.
+        """
+        offset = max(0, int(offset))
+        length = max(0, int(length))
+        if length == 0:
+            return []
+        stop = min(offset + length, self.count())
+        if offset >= stop:
+            return []
+        arrow = self._table.take_offsets(list(range(offset, stop))).to_arrow()
+        return [_row_from_arrow(row) for row in arrow.to_pylist()]
+
     def update_metadata(self, rows: Sequence[GameRow]) -> int:
         """Upsert game rows on ``game_id`` without touching vector tables."""
         if not rows:
