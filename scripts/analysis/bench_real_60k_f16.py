@@ -529,9 +529,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         results["embed_seconds"] = embed_seconds
         results["positions_per_second"] = rows / embed_seconds if embed_seconds else 0.0
         results["write_profile"] = write_profile
+        results["throughput"] = _throughput_summary(write_profile, rows)
         log(
-            f"positions={rows:,} in {embed_seconds:.1f}s ({results['positions_per_second']:,.0f}/s)"
+            f"positions={rows:,} in {embed_seconds:.1f}s "
+            f"({results['positions_per_second']:,.0f}/s)"
         )
+        log(f"throughput: {results['throughput']}")
         del records
 
     table = store.table
