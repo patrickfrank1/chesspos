@@ -43,6 +43,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--embed-batch", type=int, default=4096)
     parser.add_argument("--write-chunk", type=int, default=50_000)
     parser.add_argument("--window-batch", type=int, default=512)
+    parser.add_argument("--window-embed-batch", type=int, default=256)
     parser.add_argument("--batch-id", type=int, default=1)
     parser.add_argument("--checkpoint-step", type=int, default=16000)
     parser.add_argument("--openings-revision", default="unknown")
@@ -116,7 +117,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         stats = pass1.stats
         if args.checkpoint:
-            embedder = CheckpointEmbedder(args.checkpoint, device=args.device)
+            embedder = CheckpointEmbedder(
+                args.checkpoint,
+                device=args.device,
+                batch_size=args.embed_batch,
+            )
             codec = None
             if args.codec_json:
                 codec = load_affine_codec(args.codec_json)
@@ -156,6 +161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     embed_batch=args.embed_batch,
                     write_chunk=args.write_chunk,
                     window_batch=args.window_batch,
+                    window_embed_batch=args.window_embed_batch,
                     game_offset=game_offset,
                 )
                 if book_store is not None and not args.no_optimize:

@@ -383,6 +383,7 @@ def ingest_pass2(
     embed_batch: int = 4096,
     write_chunk: int = 50_000,
     window_batch: int = 512,
+    window_embed_batch: int = 256,
     game_offset: int | None = None,
 ) -> IngestStats:
     """Build position rows and game windows for already-accepted games."""
@@ -435,7 +436,7 @@ def ingest_pass2(
                 model,
                 pending_window_segments,
                 getattr(embedder, "device", "cpu"),
-                batch_size=getattr(embedder, "batch_size", 256),
+                batch_size=window_embed_batch,
                 bf16=getattr(embedder, "bf16", None),
             ).numpy()
         else:

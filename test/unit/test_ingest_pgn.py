@@ -643,10 +643,13 @@ def test_ingest_cli_float16_manifest_declares_no_signature(
             def embed(self, segments):
                 return np.ones((len(segments), self.dim), dtype=np.float32)
 
-        monkeypatch.setattr(
-            "src.search.embedder.CheckpointEmbedder",
-            lambda *args, **kwargs: _StubEmbedder(),
-        )
+        seen: dict = {}
+
+        def _stub_embedder(*args, **kwargs):
+            seen.update(kwargs)
+            return _StubEmbedder()
+
+        monkeypatch.setattr("src.search.embedder.CheckpointEmbedder", _stub_embedder)
         db = tmp_path / "db"
 
     with when("the CLI ingests with the default float16 dtype"):
@@ -664,6 +667,8 @@ def test_ingest_cli_float16_manifest_declares_no_signature(
                 "--book-db",
                 str(tmp_path / "book"),
                 "--no-windows",
+                "--embed-batch",
+                "4096",
                 "--json",
             ]
         )
@@ -671,6 +676,7 @@ def test_ingest_cli_float16_manifest_declares_no_signature(
 
     with then("the manifest declares that no signature exists"):
         assert code == 0
+        assert seen["batch_size"] == 4096
         assert payload["manifest"]["dtype"] == "float16"
         assert payload["manifest"]["signature_bits"] == 0
         assert payload["manifest"]["signature_threshold"] == 0
