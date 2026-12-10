@@ -121,5 +121,13 @@ reproducibility.
   nprobes/M. Raising nprobes to 400 only reaches 0.91 position / 0.75 game.
 - The measured 64-bit candidate index **fails the real-data 0.975 gate**.
   Switch the plan to the float16 + IVF_PQ fallback before the full build.
-- The final database and metrics are uploaded under
-  `hf://buckets/patrickfrank1/chesspos-checkpoints/position-db-60k/`.
+## Artifacts
+
+- **Database:** `hf://buckets/patrickfrank1/chesspos-checkpoints/position-db-60k/positions/`
+- **Metrics:** `.../results.json`
+- **Frozen codec:** `.../results.codec.json`
+- **Run log / profiles:** `.../run.log`, `.../profile.json`,
+  `.../profile4096.json`
+- Upload verified: 32 files, ~939 MB total (843 MB table sync).
+- The first 5,000 written rows were re-run through the standard
+  `rows_to_table` path: 13 columns, zero mismatches.
