@@ -203,3 +203,13 @@ within the 382 GB budget at 1B rows.
   live); decide whether game recall 0.85–0.87 is sufficient for U1 or needs
   a game-diverse candidate pass; benchmark the 1B index-training time and
   query latency before committing.
+
+## Artifacts
+
+- **Database:** `hf://buckets/patrickfrank1/chesspos-checkpoints/position-db-60k-float16/positions/`
+- **Metrics:** `.../results_float16.json`
+- **Board-level eval:** `.../eval_float16_boards.json`
+- **Logs:** `.../run_float16.log`, `.../eval_boards.log`
+- Upload verified: **33 files, ~1.36 GB**.
+- The database was rebuilt from the same 60k-game corpus as the C 64-bit
+  benchmark, so positions, metadata and queries are directly comparable.
