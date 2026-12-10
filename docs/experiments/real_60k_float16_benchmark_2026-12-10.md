@@ -101,6 +101,12 @@ Extrapolated at the measured on-disk rate:
 | 834M | 168 GB | **217 GB** | fits |
 | 1B | 201 GB | **261 GB** | fits with ~100 GB headroom (total DB ~280 GB) |
 
+The measurement includes the 8-byte zero `vector_binary` column that the
+benchmark schema still created. The production schema now omits it: budget
+**193 B/row live** and **~252.5 B/row on disk** (**~211 GB at 834M, ~253 GB at
+1B**). The uploaded artifact retains the 201/260.5 B/row layout for
+reproducibility.
+
 It does **not** fit the 128 GB RAM node; the 128 GB target is abandoned.
 
 ## Index build
@@ -199,10 +205,10 @@ within the 382 GB budget at 1B rows.
   (5 s window), 6,648 positions/s embedding-only on one RTX 3060.
 - **Storage:** 260.5 B/row on disk → 217 GB at 834M and 261 GB at 1B; it
   fits the 382 GB disk but not a 128 GB RAM node.
-- **Follow-ups:** drop `vector_binary` in the float16 schema (193 B/row
-  live); decide whether game recall 0.85–0.87 is sufficient for U1 or needs
-  a game-diverse candidate pass; benchmark the 1B index-training time and
-  query latency before committing.
+- **Follow-ups:** ~~drop `vector_binary` in the float16 schema~~ (done: the
+  production schema is 193 B/row live); decide whether game recall 0.85–0.87
+  is sufficient for U1 or needs a game-diverse candidate pass; benchmark the
+  1B index-training time and query latency before committing.
 
 ## Artifacts
 

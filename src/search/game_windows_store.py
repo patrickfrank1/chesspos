@@ -5,11 +5,13 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence, cast
 
 import lancedb
 import numpy as np
+import pyarrow as pa
 
+from src.search.index_config import vector_index_config
 from src.search.schema import (
     GameWindowRow,
     code_to_result,
@@ -76,6 +78,14 @@ def _hit_from_row(row: dict, *, distance: float) -> GameWindowHit:
     )
 
 
+def _vectors_from_arrow(table, dim: int) -> np.ndarray:
+    column = table.column("vector").combine_chunks()
+    values = np.asarray(column.flatten(), dtype=np.float32)
+    vectors = values.reshape(-1, dim)
+    vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+    return vectors
+
+
 def _codes_from_arrow(table, dim: int) -> np.ndarray:
     column = table.column("vector").combine_chunks()
     values = np.asarray(column.flatten(), dtype=np.uint8)
@@ -112,6 +122,7 @@ class GameWindowsStore:
         path: str | Path,
         *,
         dim: int,
+        dtype: str | None = None,
         codec: AffineCodec | None = None,
         create: bool = False,
         overwrite: bool = False,
@@ -119,8 +130,11 @@ class GameWindowsStore:
     ) -> None:
         if dim <= 0:
             raise ValueError("dim must be positive")
+        if dtype is None:
+            dtype = "int8" if codec is not None else "float16"
         self.path = Path(path)
         self.dim = dim
+        self.dtype = dtype
         self.codec = codec
         self.table_name = table_name
         self._db = lancedb.connect(str(self.path))
@@ -128,12 +142,18 @@ class GameWindowsStore:
             mode = "overwrite" if overwrite else "create"
             self._table = self._db.create_table(
                 table_name,
-                data=game_window_rows_to_table([], dim),
-                schema=game_window_schema(dim),
+                data=game_window_rows_to_table([], dim, dtype=dtype),
+                schema=game_window_schema(dim, dtype=dtype),
                 mode=mode,
             )
         else:
             self._table = self._db.open_table(table_name)
+            vector_type = self._table.schema.field("vector").type
+            if pa.types.is_fixed_size_list(vector_type):
+                self.dtype = (
+                    "float16" if pa.types.is_float16(vector_type.value_type) else "int8"
+                )
+        self.has_signature = "vector_binary" in self._table.schema.names
         return
 
     @property
@@ -145,7 +165,14 @@ class GameWindowsStore:
         """Append game-window rows."""
         if not rows:
             return 0
-        self._table.add(game_window_rows_to_table(rows, self.dim))
+        self._table.add(
+            game_window_rows_to_table(
+                rows,
+                self.dim,
+                dtype=self.dtype,
+                signature=self.has_signature,
+            )
+        )
         return len(rows)
 
     def count(self) -> int:
@@ -157,20 +184,17 @@ class GameWindowsStore:
         codes: np.ndarray,
         *,
         limit: int,
-        candidate_limit: int = 4000,
+        candidate_limit: int = 500,
         nprobes: int = 20,
         window_index: int | None = None,
         filter: PositionFilter | None = None,
         where: str | None = None,
     ) -> list[GameWindowHit]:
-        """Hamming-search signatures, then rerank int8 codes by exact cosine."""
+        """Search float16 vectors (or int8 codes) and rerank exactly."""
         if limit <= 0:
             return []
         if window_index is not None and not 0 <= int(window_index) <= 3:
             return []
-        query = np.asarray(codes, dtype=np.uint8).ravel()
-        if query.size != self.dim:
-            raise ValueError(f"query has {query.size} dimensions, expected {self.dim}")
         clauses: list[str] = []
         if where:
             clauses.append(f"({where})")
@@ -181,39 +205,66 @@ class GameWindowsStore:
         if window_index is not None:
             clauses.append(f"window_index = {int(window_index)}")
         pool = max(int(candidate_limit), int(limit))
-        builder = (
-            self._table.search(
-                query_signature(query),
-                vector_column_name="vector_binary",
+        columns = [
+            "game_id",
+            "window_index",
+            "start_ply",
+            "end_ply",
+            "n_positions",
+            "vector",
+            "year",
+            "utc_date",
+            "white_elo",
+            "black_elo",
+            "result",
+            "split",
+        ]
+
+        if self.dtype == "int8":
+            if self.dtype != "int8":
+                raise ValueError("signature search requires an int8 store")
+            query_codes = np.asarray(codes, dtype=np.uint8).ravel()
+            if query_codes.size != self.dim:
+                raise ValueError(
+                    f"query has {query_codes.size} dimensions, expected {self.dim}"
+                )
+            builder = cast(
+                Any,
+                self._table.search(
+                    query_signature(query_codes),
+                    vector_column_name="vector_binary",
+                ),
             )
-            .distance_type("hamming")
-            .nprobes(nprobes)
-            .limit(pool)
-        )
-        if clauses:
-            builder = builder.where(" AND ".join(clauses), prefilter=True)
-        result = builder.select(
-            [
-                "game_id",
-                "window_index",
-                "start_ply",
-                "end_ply",
-                "n_positions",
-                "vector",
-                "year",
-                "utc_date",
-                "white_elo",
-                "black_elo",
-                "result",
-                "split",
-            ]
-        ).to_arrow()
-        if result.num_rows == 0:
-            return []
-        candidate_codes = _codes_from_arrow(result, self.dim)
-        scores = _rerank_scores(query, candidate_codes, self.codec)
+            builder = builder.distance_type("hamming").nprobes(nprobes).limit(pool)
+            if clauses:
+                builder = builder.where(" AND ".join(clauses), prefilter=True)
+            result = builder.select(columns).to_arrow()
+            if result.num_rows == 0:
+                return []
+            scores = _rerank_scores(
+                query_codes, _codes_from_arrow(result, self.dim), self.codec
+            )
+        else:
+            query = np.asarray(codes, dtype=np.float32).ravel()
+            if query.size != self.dim:
+                raise ValueError(
+                    f"query has {query.size} dimensions, expected {self.dim}"
+                )
+            norm = float(np.linalg.norm(query))
+            if norm <= 0:
+                raise ValueError("query vector must be non-zero")
+            query = query / norm
+            builder = cast(Any, self._table.search(query.astype(np.float16)))
+            builder = builder.nprobes(nprobes).limit(pool)
+            if clauses:
+                builder = builder.where(" AND ".join(clauses), prefilter=True)
+            result = builder.select(columns).to_arrow()
+            if result.num_rows == 0:
+                return []
+            scores = _vectors_from_arrow(result, self.dim) @ query
+
         metadata = result.drop_columns(["vector"]).to_pylist()
-        order = np.argsort(-scores)[: int(limit)]
+        order = np.argsort(-scores, kind="stable")[: int(limit)]
         return [
             _hit_from_row(
                 metadata[int(index)], distance=1.0 - float(scores[int(index)])
@@ -223,6 +274,11 @@ class GameWindowsStore:
 
     def create_signature_index(self, *, num_partitions: int | None = None) -> None:
         """Build the IVF_FLAT/Hamming index on the 64-bit signature column."""
+        if self.dtype != "int8":
+            raise ValueError(
+                "signature index requires an int8 store; "
+                "the float16 store uses create_index()"
+            )
         rows = self.count()
         if rows < 2:
             return
@@ -234,6 +290,32 @@ class GameWindowsStore:
             config=_ivf_flat_hamming(num_partitions),
             replace=True,
         )
+        return
+
+    def create_index(
+        self,
+        *,
+        index_type: str = "ivf_pq",
+        num_partitions: int | None = None,
+        num_sub_vectors: int | None = None,
+    ) -> None:
+        """Build the production IVF_PQ index on the float16 vector column."""
+        rows = self.count()
+        if rows < 2:
+            return
+        if self.dtype == "int8":
+            raise ValueError(
+                "int8 game-window stores use create_signature_index(); "
+                "IVF_PQ requires float16"
+            )
+        config = vector_index_config(
+            index_type,
+            dim=self.dim,
+            rows=rows,
+            num_partitions=num_partitions,
+            num_sub_vectors=num_sub_vectors,
+        )
+        self._table.create_index("vector", config=config, replace=True)
         return
 
     def create_scalar_indexes(self) -> None:

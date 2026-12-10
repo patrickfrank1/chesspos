@@ -38,7 +38,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--signature-bits", type=int, default=64)
     parser.add_argument("--nprobes", type=int, default=20)
-    parser.add_argument("--rerank-candidates", type=int, default=4000)
+    parser.add_argument("--rerank-candidates", type=int, default=500)
     parser.add_argument("--batch-games", type=int, default=32)
     parser.add_argument("--limit-games", type=int, default=None)
     parser.add_argument(
@@ -183,7 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         codec_version="affine-v1" if codec is not None else None,
         scale=codec.scale.tolist() if codec is not None else None,
         low=codec.low.tolist() if codec is not None else None,
-        signature_bits=args.signature_bits,
+        signature_bits=args.signature_bits if args.dtype == "int8" else 0,
         nprobes=args.nprobes,
         rerank_candidates=args.rerank_candidates,
     )

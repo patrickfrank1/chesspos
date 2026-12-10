@@ -170,6 +170,7 @@ class PartitionedPositionStore:
         refine_factor: int | None = None,
         exact: bool = False,
         partitions: Sequence[str] | None = None,
+        candidate_limit: int = 500,
     ) -> list[PositionHit]:
         if limit <= 0:
             return []
@@ -191,6 +192,7 @@ class PartitionedPositionStore:
                     nprobes=nprobes,
                     refine_factor=refine_factor,
                     exact=exact,
+                    candidate_limit=candidate_limit,
                 )
             )
         hits.sort(key=lambda hit: (hit.distance, hit.game_id, hit.ply))

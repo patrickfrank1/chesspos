@@ -51,9 +51,9 @@ class BuildManifest:
     lancedb_version: str
     signature_bits: int = 64
     signature_threshold: int = 128
-    candidate_index: str = "ivf_flat_hamming"
+    candidate_index: str = "ivf_pq"
     nprobes: int = 20
-    rerank_candidates: int = 4000
+    rerank_candidates: int = 500
     manifest_version: int = MANIFEST_VERSION
 
     def __post_init__(self) -> None:

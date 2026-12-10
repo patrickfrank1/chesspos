@@ -122,7 +122,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             positions.create_scalar_indexes()
             positions.optimize()
             if windows is not None:
-                windows.create_signature_index()
+                if dtype == "int8":
+                    windows.create_signature_index()
+                else:
+                    windows.create_index()
                 windows.create_scalar_indexes()
                 windows.optimize()
             games.optimize()
@@ -177,6 +180,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 table_versions={},
                 tags={},
                 lancedb_version=lancedb.__version__,
+                candidate_index=("ivf_flat_hamming" if dtype == "int8" else "ivf_pq"),
+                nprobes=20,
+                rerank_candidates=4000 if dtype == "int8" else 500,
             )
             committed = commit_batch(db_path, manifest, table_names)
     finally:

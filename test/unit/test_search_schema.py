@@ -254,10 +254,10 @@ def test_game_window_schema_and_row_roundtrip():
         row = _window_row()
 
     with when("the row is converted with the int8 schema"):
-        table = game_window_rows_to_table([row], 64)
+        table = game_window_rows_to_table([row], 64, dtype="int8")
 
     with then("the row carries its window metadata and uint8 vector"):
-        schema = game_window_schema(64)
+        schema = game_window_schema(64, dtype="int8")
         assert table.schema == schema
         assert table.column("window_index").to_pylist() == [1]
         assert table.column("start_ply").to_pylist() == [31]

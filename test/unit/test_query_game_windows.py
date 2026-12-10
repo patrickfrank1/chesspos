@@ -106,7 +106,9 @@ def test_game_window_hit_serialises_to_a_hex_game_id():
 
 def test_search_game_windows_uses_hamming_candidates_and_rerank(tmp_path):
     with given("two games with matching and non-matching windows"):
-        store = GameWindowsStore(tmp_path / "db", dim=8, create=True, overwrite=True)
+        store = GameWindowsStore(
+            tmp_path / "db", dim=8, dtype="int8", create=True, overwrite=True
+        )
         store.add(
             [
                 _row(1, 0, _vector(0)),

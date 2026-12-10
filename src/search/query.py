@@ -108,7 +108,7 @@ def search_games(
     embedder,
     segment: np.ndarray,
     n_games: int = 10,
-    candidate_limit: int = 4000,
+    candidate_limit: int = 500,
     filter: PositionFilter | None = None,
     nprobes: int | None = 20,
     refine_factor: int | None = None,
@@ -140,6 +140,7 @@ def search_games(
             refine_factor=refine_factor,
             exact=exact,
             partitions=partitions,
+            candidate_limit=candidate_limit,
         )
     return group_position_hits(
         hits,
@@ -308,7 +309,7 @@ def search_game_windows(
     store: GameWindowsStore,
     codes: np.ndarray,
     n_games: int = 10,
-    candidate_limit: int = 4000,
+    candidate_limit: int = 500,
     nprobes: int = 20,
     window_index: int | None = None,
     filter: PositionFilter | None = None,

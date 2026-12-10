@@ -151,16 +151,39 @@ def _vector_type(dim: int, dtype: str) -> pa.DataType:
     raise ValueError(f"Unsupported vector dtype {dtype!r}")
 
 
-def position_schema(dim: int, *, dtype: str = "float16") -> pa.Schema:
-    """Return the compact Arrow schema for a position index."""
-    return pa.schema(
-        [
-            pa.field("vector", _vector_type(dim, dtype), nullable=False),
+def _signature_enabled(dtype: str, signature: bool | None) -> bool:
+    """Return whether the legacy ``vector_binary`` column is stored."""
+    if signature is not None:
+        return bool(signature)
+    if dtype == "int8":
+        return True
+    if dtype == "float16":
+        return False
+    raise ValueError(f"Unsupported vector dtype {dtype!r}")
+
+
+def position_schema(
+    dim: int, *, dtype: str = "float16", signature: bool | None = None
+) -> pa.Schema:
+    """Return the compact Arrow schema for a position index.
+
+    The production float16 schema has no ``vector_binary``; the int8
+    compatibility schema keeps the 64-bit signature.
+    """
+    include_signature = _signature_enabled(dtype, signature)
+    fields = [
+        pa.field("vector", _vector_type(dim, dtype), nullable=False),
+    ]
+    if include_signature:
+        fields.append(
             pa.field(
                 "vector_binary",
                 pa.list_(pa.uint8(), signature_bytes(dim)),
                 nullable=False,
-            ),
+            )
+        )
+    fields.extend(
+        [
             pa.field("packed_position", pa.binary(POSITION_BYTES), nullable=False),
             pa.field("position_hash", pa.uint64(), nullable=False),
             pa.field("game_id", pa.uint64(), nullable=False),
@@ -174,12 +197,18 @@ def position_schema(dim: int, *, dtype: str = "float16") -> pa.Schema:
             pa.field("n_pieces", pa.uint8(), nullable=False),
         ]
     )
+    return pa.schema(fields)
 
 
 def rows_to_table(
-    rows: Sequence[PositionRow], dim: int, *, dtype: str = "float16"
+    rows: Sequence[PositionRow],
+    dim: int,
+    *,
+    dtype: str = "float16",
+    signature: bool | None = None,
 ) -> pa.Table:
     """Convert position rows into an Arrow table with the index schema."""
+    include_signature = _signature_enabled(dtype, signature)
     dtype_value = np.float16 if dtype == "float16" else np.uint8
     vectors = []
     signatures = []
@@ -188,6 +217,8 @@ def rows_to_table(
         if vector.size != dim:
             raise ValueError(f"vector has {vector.size} dimensions, expected {dim}")
         vectors.append(vector)
+        if not include_signature:
+            continue
         if row.vector_binary is not None:
             signature = np.asarray(row.vector_binary, dtype=np.uint8).ravel()
         elif dtype == "int8":
@@ -200,34 +231,34 @@ def rows_to_table(
                 f"expected {signature_bytes(dim)}"
             )
         signatures.append(signature)
+    data = {
+        "vector": pa.array(vectors, type=_vector_type(dim, dtype)),
+        "packed_position": pa.array(
+            [bytes(row.packed_position) for row in rows],
+            type=pa.binary(POSITION_BYTES),
+        ),
+        "position_hash": pa.array(
+            [row.position_hash for row in rows], type=pa.uint64()
+        ),
+        "game_id": pa.array([row.game_id for row in rows], type=pa.uint64()),
+        "ply": pa.array([row.ply for row in rows], type=pa.uint16()),
+        "white_elo": pa.array([row.white_elo for row in rows], type=pa.uint16()),
+        "black_elo": pa.array([row.black_elo for row in rows], type=pa.uint16()),
+        "utc_date": pa.array([row.utc_date for row in rows], type=pa.date32()),
+        "year": pa.array([row.year for row in rows], type=pa.uint16()),
+        "result": pa.array(
+            [result_to_code(row.result) for row in rows], type=pa.uint8()
+        ),
+        "split": pa.array([split_to_code(row.split) for row in rows], type=pa.uint8()),
+        "n_pieces": pa.array([row.n_pieces for row in rows], pa.uint8()),
+    }
+    if include_signature:
+        data["vector_binary"] = pa.array(
+            signatures, type=pa.list_(pa.uint8(), signature_bytes(dim))
+        )
     return pa.table(
-        {
-            "vector": pa.array(vectors, type=_vector_type(dim, dtype)),
-            "vector_binary": pa.array(
-                signatures, type=pa.list_(pa.uint8(), signature_bytes(dim))
-            ),
-            "packed_position": pa.array(
-                [bytes(row.packed_position) for row in rows],
-                type=pa.binary(POSITION_BYTES),
-            ),
-            "position_hash": pa.array(
-                [row.position_hash for row in rows], type=pa.uint64()
-            ),
-            "game_id": pa.array([row.game_id for row in rows], type=pa.uint64()),
-            "ply": pa.array([row.ply for row in rows], type=pa.uint16()),
-            "white_elo": pa.array([row.white_elo for row in rows], type=pa.uint16()),
-            "black_elo": pa.array([row.black_elo for row in rows], type=pa.uint16()),
-            "utc_date": pa.array([row.utc_date for row in rows], type=pa.date32()),
-            "year": pa.array([row.year for row in rows], type=pa.uint16()),
-            "result": pa.array(
-                [result_to_code(row.result) for row in rows], type=pa.uint8()
-            ),
-            "split": pa.array(
-                [split_to_code(row.split) for row in rows], type=pa.uint8()
-            ),
-            "n_pieces": pa.array([row.n_pieces for row in rows], type=pa.uint8()),
-        },
-        schema=position_schema(dim, dtype=dtype),
+        data,
+        schema=position_schema(dim, dtype=dtype, signature=include_signature),
     )
 
 
@@ -417,21 +448,29 @@ class GameWindowRow:
         return
 
 
-def game_window_schema(dim: int, *, dtype: str = "int8") -> pa.Schema:
+def game_window_schema(
+    dim: int, *, dtype: str = "float16", signature: bool | None = None
+) -> pa.Schema:
     """Return the Arrow schema for the ``game_windows`` table."""
-    return pa.schema(
-        [
-            pa.field("game_id", pa.uint64(), nullable=False),
-            pa.field("window_index", pa.uint8(), nullable=False),
-            pa.field("start_ply", pa.uint16(), nullable=False),
-            pa.field("end_ply", pa.uint16(), nullable=False),
-            pa.field("n_positions", pa.uint8(), nullable=False),
-            pa.field("vector", _vector_type(dim, dtype), nullable=False),
+    include_signature = _signature_enabled(dtype, signature)
+    fields = [
+        pa.field("game_id", pa.uint64(), nullable=False),
+        pa.field("window_index", pa.uint8(), nullable=False),
+        pa.field("start_ply", pa.uint16(), nullable=False),
+        pa.field("end_ply", pa.uint16(), nullable=False),
+        pa.field("n_positions", pa.uint8(), nullable=False),
+        pa.field("vector", _vector_type(dim, dtype), nullable=False),
+    ]
+    if include_signature:
+        fields.append(
             pa.field(
                 "vector_binary",
                 pa.list_(pa.uint8(), signature_bytes(dim)),
                 nullable=False,
-            ),
+            )
+        )
+    fields.extend(
+        [
             pa.field("year", pa.uint16(), nullable=False),
             pa.field("utc_date", pa.date32(), nullable=False),
             pa.field("white_elo", pa.uint16(), nullable=False),
@@ -440,12 +479,18 @@ def game_window_schema(dim: int, *, dtype: str = "int8") -> pa.Schema:
             pa.field("split", pa.uint8(), nullable=False),
         ]
     )
+    return pa.schema(fields)
 
 
 def game_window_rows_to_table(
-    rows: Sequence[GameWindowRow], dim: int, *, dtype: str = "int8"
+    rows: Sequence[GameWindowRow],
+    dim: int,
+    *,
+    dtype: str = "float16",
+    signature: bool | None = None,
 ) -> pa.Table:
     """Convert game-window rows into an Arrow table."""
+    include_signature = _signature_enabled(dtype, signature)
     dtype_value = np.float16 if dtype == "float16" else np.uint8
     vectors = []
     signatures = []
@@ -454,6 +499,8 @@ def game_window_rows_to_table(
         if vector.size != dim:
             raise ValueError(f"vector has {vector.size} dimensions, expected {dim}")
         vectors.append(vector)
+        if not include_signature:
+            continue
         if row.vector_binary is not None:
             signature = np.asarray(row.vector_binary, dtype=np.uint8).ravel()
         elif dtype == "int8":
@@ -466,27 +513,27 @@ def game_window_rows_to_table(
                 f"expected {signature_bytes(dim)}"
             )
         signatures.append(signature)
+    data = {
+        "game_id": pa.array([row.game_id for row in rows], pa.uint64()),
+        "window_index": pa.array([row.window_index for row in rows], pa.uint8()),
+        "start_ply": pa.array([row.start_ply for row in rows], pa.uint16()),
+        "end_ply": pa.array([row.end_ply for row in rows], pa.uint16()),
+        "n_positions": pa.array([row.n_positions for row in rows], pa.uint8()),
+        "vector": pa.array(vectors, type=_vector_type(dim, dtype)),
+        "year": pa.array([row.year for row in rows], pa.uint16()),
+        "utc_date": pa.array([row.utc_date for row in rows], pa.date32()),
+        "white_elo": pa.array([row.white_elo for row in rows], pa.uint16()),
+        "black_elo": pa.array([row.black_elo for row in rows], pa.uint16()),
+        "result": pa.array([result_to_code(row.result) for row in rows], pa.uint8()),
+        "split": pa.array([split_to_code(row.split) for row in rows], pa.uint8()),
+    }
+    if include_signature:
+        data["vector_binary"] = pa.array(
+            signatures, type=pa.list_(pa.uint8(), signature_bytes(dim))
+        )
     return pa.table(
-        {
-            "game_id": pa.array([row.game_id for row in rows], pa.uint64()),
-            "window_index": pa.array([row.window_index for row in rows], pa.uint8()),
-            "start_ply": pa.array([row.start_ply for row in rows], pa.uint16()),
-            "end_ply": pa.array([row.end_ply for row in rows], pa.uint16()),
-            "n_positions": pa.array([row.n_positions for row in rows], pa.uint8()),
-            "vector": pa.array(vectors, type=_vector_type(dim, dtype)),
-            "vector_binary": pa.array(
-                signatures, type=pa.list_(pa.uint8(), signature_bytes(dim))
-            ),
-            "year": pa.array([row.year for row in rows], pa.uint16()),
-            "utc_date": pa.array([row.utc_date for row in rows], pa.date32()),
-            "white_elo": pa.array([row.white_elo for row in rows], pa.uint16()),
-            "black_elo": pa.array([row.black_elo for row in rows], pa.uint16()),
-            "result": pa.array(
-                [result_to_code(row.result) for row in rows], pa.uint8()
-            ),
-            "split": pa.array([split_to_code(row.split) for row in rows], pa.uint8()),
-        },
-        schema=game_window_schema(dim, dtype=dtype),
+        data,
+        schema=game_window_schema(dim, dtype=dtype, signature=include_signature),
     )
 
 
@@ -909,7 +956,7 @@ class IndexManifest:
     low: list[float] | None = None
     signature_bits: int = 64
     nprobes: int = 20
-    rerank_candidates: int = 4000
+    rerank_candidates: int = 500
 
     def to_dict(self) -> dict:
         return {

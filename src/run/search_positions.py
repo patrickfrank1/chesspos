@@ -32,7 +32,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--moves", nargs="*", default=[])
     parser.add_argument("--ply", type=int, default=None)
     parser.add_argument("--k", type=int, default=500)
-    parser.add_argument("--candidate-limit", type=int, default=4000)
+    parser.add_argument("--candidate-limit", type=int, default=500)
     parser.add_argument("--n-games", type=int, default=10)
     parser.add_argument("--by", choices=("game", "position"), default="game")
     parser.add_argument("--min-elo", type=int, default=None)
@@ -153,6 +153,7 @@ def run_search(
                 refine_factor=args.refine_factor,
                 exact=args.exact,
                 partitions=args.partitions,
+                candidate_limit=args.candidate_limit,
             )
         payload["positions"] = [_position_payload(hit) for hit in hits]
         return payload

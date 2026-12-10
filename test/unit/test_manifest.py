@@ -69,9 +69,9 @@ def test_manifest_roundtrips_through_json():
         assert restored.tags["games"] == "batch-3"
         assert restored.signature_bits == 64
         assert restored.signature_threshold == 128
-        assert restored.candidate_index == "ivf_flat_hamming"
+        assert restored.candidate_index == "ivf_pq"
         assert restored.nprobes == 20
-        assert restored.rerank_candidates == 4000
+        assert restored.rerank_candidates == 500
     return
 
 
@@ -164,17 +164,17 @@ def test_candidate_index_settings_are_validated():
             validate_manifest(
                 stale_signature,
                 signature_bits=64,
-                candidate_index="ivf_flat_hamming",
+                candidate_index="ivf_pq",
                 nprobes=20,
-                rerank_candidates=4000,
+                rerank_candidates=500,
             )
         with pytest.raises(ManifestMismatch, match="rerank candidate"):
             validate_manifest(
                 stale_pool,
                 signature_bits=64,
-                candidate_index="ivf_flat_hamming",
+                candidate_index="ivf_pq",
                 nprobes=20,
-                rerank_candidates=4000,
+                rerank_candidates=500,
             )
 
     with then("the append is refused"):

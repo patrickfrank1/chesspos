@@ -155,6 +155,7 @@ class PositionStore(Protocol):
         refine_factor: int | None = None,
         exact: bool = False,
         partitions: Sequence[str] | None = None,
+        candidate_limit: int = 500,
     ) -> list[PositionHit]: ...
 
     def find_by_position_hash(

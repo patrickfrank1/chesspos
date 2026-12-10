@@ -80,6 +80,7 @@ def test_schema_uses_compact_non_nullable_columns():
         assert fields["result"].type == pa.uint8()
         assert fields["split"].type == pa.uint8()
         assert fields["n_pieces"].type == pa.uint8()
+        assert "vector_binary" not in fields
         assert all(not field.nullable for field in schema)
     return
 
@@ -163,6 +164,6 @@ def test_manifest_roundtrips_as_json():
         assert restored == manifest
         assert restored.signature_bits == 64
         assert restored.nprobes == 20
-        assert restored.rerank_candidates == 4000
+        assert restored.rerank_candidates == 500
         assert restored.codec_version is None
     return

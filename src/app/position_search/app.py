@@ -111,7 +111,7 @@ def create_app(
     motif_workers: int | None = None,
     codec=None,
     nprobes: int = 20,
-    candidate_limit: int = 4000,
+    candidate_limit: int = 500,
     games_store=None,
     opening_book=None,
     openings_store=None,
@@ -193,7 +193,12 @@ def create_app(
                 nprobes=nprobes,
             )
         else:
-            hits = store.search(vectors[0], limit=pool)
+            hits = store.search(
+                vectors[0],
+                limit=pool,
+                nprobes=nprobes,
+                candidate_limit=max(candidate_limit, pool),
+            )
         if reranking:
             config = RerankConfig(
                 schema=schema,

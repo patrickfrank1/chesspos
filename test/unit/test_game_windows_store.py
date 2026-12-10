@@ -49,7 +49,9 @@ def _row(
 
 def test_add_and_count_windows(tmp_path):
     with given("an empty game-windows store"):
-        store = GameWindowsStore(tmp_path / "db", dim=8, create=True, overwrite=True)
+        store = GameWindowsStore(
+            tmp_path / "db", dim=8, dtype="int8", create=True, overwrite=True
+        )
         rows = [_row(game_id=index // 2, window_index=index % 2) for index in range(4)]
 
     with when("four windows are added"):
@@ -63,7 +65,9 @@ def test_add_and_count_windows(tmp_path):
 
 def test_search_returns_the_nearest_window(tmp_path):
     with given("windows with orthogonal code vectors"):
-        store = GameWindowsStore(tmp_path / "db", dim=8, create=True, overwrite=True)
+        store = GameWindowsStore(
+            tmp_path / "db", dim=8, dtype="int8", create=True, overwrite=True
+        )
         rows = [
             _row(game_id=index, window_index=0, vector=_vector(index))
             for index in range(4)
@@ -83,7 +87,9 @@ def test_search_returns_the_nearest_window(tmp_path):
 
 def test_window_index_filter_restricts_the_search(tmp_path):
     with given("two windows per game"):
-        store = GameWindowsStore(tmp_path / "db", dim=8, create=True, overwrite=True)
+        store = GameWindowsStore(
+            tmp_path / "db", dim=8, dtype="int8", create=True, overwrite=True
+        )
         store.add([_row(game_id=1, window_index=0), _row(game_id=1, window_index=1)])
 
     with when("window 1 is searched"):
@@ -97,7 +103,9 @@ def test_window_index_filter_restricts_the_search(tmp_path):
 
 def test_metadata_filters_are_applied(tmp_path):
     with given("windows from weak and strong games"):
-        store = GameWindowsStore(tmp_path / "db", dim=8, create=True, overwrite=True)
+        store = GameWindowsStore(
+            tmp_path / "db", dim=8, dtype="int8", create=True, overwrite=True
+        )
         store.add(
             [
                 _row(game_id=1, window_index=0, white_elo=2000),
@@ -115,7 +123,9 @@ def test_metadata_filters_are_applied(tmp_path):
 
 def test_unknown_window_index_returns_nothing(tmp_path):
     with given("a populated game-windows store"):
-        store = GameWindowsStore(tmp_path / "db", dim=8, create=True, overwrite=True)
+        store = GameWindowsStore(
+            tmp_path / "db", dim=8, dtype="int8", create=True, overwrite=True
+        )
         store.add([_row()])
 
     with when("an out-of-range window index is searched"):
@@ -128,7 +138,9 @@ def test_unknown_window_index_returns_nothing(tmp_path):
 
 def test_signature_index_supports_search(tmp_path):
     with given("a game-windows store with several rows"):
-        store = GameWindowsStore(tmp_path / "db", dim=8, create=True, overwrite=True)
+        store = GameWindowsStore(
+            tmp_path / "db", dim=8, dtype="int8", create=True, overwrite=True
+        )
         store.add(
             [
                 _row(game_id=index, window_index=0, vector=_vector(index))
@@ -148,7 +160,9 @@ def test_signature_index_supports_search(tmp_path):
 
 def test_hit_keeps_window_boundaries_and_metadata(tmp_path):
     with given("a partial second window"):
-        store = GameWindowsStore(tmp_path / "db", dim=8, create=True, overwrite=True)
+        store = GameWindowsStore(
+            tmp_path / "db", dim=8, dtype="int8", create=True, overwrite=True
+        )
         store.add([_row(window_index=1, n_positions=15)])
 
     with when("the window is searched"):

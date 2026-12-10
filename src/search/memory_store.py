@@ -64,8 +64,9 @@ class MemoryPositionStore:
         refine_factor: int | None = None,
         exact: bool = False,
         partitions: Sequence[str] | None = None,
+        candidate_limit: int = 500,
     ) -> list[PositionHit]:
-        del nprobes, refine_factor, exact, partitions
+        del nprobes, refine_factor, exact, partitions, candidate_limit
         if where is not None:
             raise ValueError("MemoryPositionStore only accepts PositionFilter")
         if limit <= 0:
