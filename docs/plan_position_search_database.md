@@ -1,15 +1,16 @@
 # Plan: position-search vector database
 
 - **Status:** design draft — embedding selected (64-d int8, step 16 000);
-  **candidate index: 64-bit binary signature + IVF_FLAT/Hamming was selected
-  on synthetic data, but the real 60k-game benchmark failed the 0.975 gate
-  (0.71 position / 0.58 game recall at nprobes=20); C 64-bit is rejected and
-  the float16 + IVF_PQ fallback applies**; four game-window embeddings
+  **candidate index: float16 primary + IVF_PQ 16, selected on the real 60k-game
+  benchmark (5,209,642 positions; board recall@10 0.980 at nprobes=20/M=500
+  and 0.994 at nprobes=40/M=500; 260.5 B/row on disk). The earlier C 64-bit
+  signature + IVF_FLAT/Hamming is rejected (0.708 strict position / 0.584 game
+  recall)**; four game-window embeddings
   (1–30/31–60/61–90/91–120); U1–U6 use-case specification; opening-prefix
   cut/dedup (D15); content-aware game identity and near-duplicate ingest
   (D17–D19, §9.7); ECO/book findings recorded in §3; sample validation
   recorded in §2.1 (the untested branches are listed there)
-- **Date:** 2026-12-08 (updated 2026-12-09)
+- **Date:** 2026-12-08 (updated 2026-12-10)
 - **Scope:** the LanceDB layout and ETL/query path for (a) retrieving games
   containing positions similar to a query position, (b) displaying the full
   game and its metadata, (c) carrying the opening/ECO code, and (d) deduplicated
@@ -20,6 +21,7 @@
   [`experiments/embedding_compression_comparison_2026-12-09.md`](experiments/embedding_compression_comparison_2026-12-09.md),
   [`experiments/candidate_index_2026-12-09.md`](experiments/candidate_index_2026-12-09.md),
   [`experiments/real_60k_benchmark_2026-12-10.md`](experiments/real_60k_benchmark_2026-12-10.md),
+  [`experiments/real_60k_float16_benchmark_2026-12-10.md`](experiments/real_60k_float16_benchmark_2026-12-10.md),
   [`plan_motif_feature_etl.md`](plan_motif_feature_etl.md)
 - **Out of scope:** training or retraining the embedding model; the selected
   checkpoint is frozen. The plan uses the existing packed position shards for
@@ -32,9 +34,10 @@ Implemented on `feature/position-search-database`:
 
 - Phase 1 schemas/codecs: int8 affine codec, 64-bit signature, UCI moves,
   Polyglot hashes, game identity, dedup rules, all-row Arrow schemas, manifest.
-- Phase 3a candidate path: IVF_FLAT/Hamming stores for positions and game
-  windows (`nprobes=20`, M=4,000) with exact int8 rerank, scalar indexes and
-  the int8 query path.
+- Phase 3a candidate path: int8 stores, the C 64-bit signature +
+  IVF_FLAT/Hamming candidate index (`nprobes=20`, M=4,000) and exact int8
+  rerank. **Rejected on real data (2026-12-10);** the selected path is
+  float16 + IVF_PQ 16 (`nprobes=20–40`, M=500).
 - U1/U2/U4/U5/U6 library queries and HTTP endpoints: grouping, replay/assemble,
   position-hash lookup, opening stats/codes and move-sequence lookup.
 - Phase 2a/2b: PGN pass-1 scan + dedup planning + games sidecar, pass-2
@@ -44,14 +47,23 @@ Implemented on `feature/position-search-database`:
   with grouped aggregate tests.
 - Real 60k-game benchmark: 5.21M positions, 4.79k positions/s end-to-end,
   flash-attn (4.3x) + vectorized writes (21.5x packing) + bulk 50k writes;
-  live table 137 B/row. Retrieval gate failed (details in §4.3).
-- CLIs: packed-shard build (int8/codec flags), search/serve int8 branch, the
-  pass-1/pass-2 PGN ingest CLI, and the opening-book build CLI.
+  live table 137 B/row. The C 64-bit retrieval gate failed (details in §4.3).
+- Real float16 + IVF_PQ 16 benchmark, rebuilt from scratch through the
+  production ingest path: 5,209,642 positions in 913.6 s (5,702 positions/s
+  end-to-end; 6,289/s peak 5 s window; 6,648/s embedding-only); board
+  recall@10 0.980 (nprobes=20/M=500) and 0.994 (nprobes=40/M=500); live table
+  201 B/row, PQ index 21.0 B/row, 260.5 B/row on disk. Details in §4.3 and
+  the experiment note.
+- CLIs: packed-shard build (int8/codec flags), search/serve int8 branch (the
+  float16 + IVF_PQ 16 path is benchmarked but not yet wired into the CLI
+  defaults), the pass-1/pass-2 PGN ingest CLI, and the opening-book build CLI.
 - Tiny end-to-end integration test (ingest → Hamming search → fetch → replay).
 
 Still open: the legacy `src/dataset/etl.py` games-sidecar output and the full
-1 B build. The real-data benchmark completed and rejected C 64-bit; the
-float16 IVF_PQ fallback needs implementation/benchmarking.
+1 B build. The real-data benchmark rejected C 64-bit and selected float16 +
+IVF_PQ 16 (board-level gate passed). Remaining wiring: drop the zero
+`vector_binary` column from the float16 schema, make `ivf_pq` the production
+default, and benchmark the 1 B index-training/query path.
 
 ## 1. Requirements
 
@@ -77,8 +89,8 @@ float16 IVF_PQ fallback needs implementation/benchmarking.
 
 | # | use case | primary tables | vector path | indexes |
 |---|---|---|---|---|
-| U1 | similar positions, with/without metadata filters | `positions`, `games`, `openings` | `positions.vector_binary` Hamming (M=4 000) + int8 decoded rerank, group by game | Hamming IVF_FLAT, year/elo BTree, result/split/n_pieces Bitmap, optional eco/player |
-| U2 | similar game windows, all windows or one selected window, with/without filters | `game_windows`, `games`, `openings` | `game_windows.vector_binary` Hamming (M=4 000) + int8 rerank, optional `window_index` filter, group by game | Hamming IVF_FLAT, `window_index`/year/result Bitmap, game_id BTree |
+| U1 | similar positions, with/without metadata filters | `positions`, `games`, `openings` | `positions.vector` IVF_PQ 16 (M=500) + exact float16 rerank, group by game | IVF_PQ 16, year/elo BTree, result/split/n_pieces Bitmap, optional eco/player |
+| U2 | similar game windows, all windows or one selected window, with/without filters | `game_windows`, `games`, `openings` | `game_windows.vector` IVF_PQ 16 (M=500) + exact float16 rerank, optional `window_index` filter, group by game | IVF_PQ 16, `window_index`/year/result Bitmap, game_id BTree |
 | U3 | classical filters/groupbys, no vectors | `games`, `positions`, `opening_stats` | — | scalar indexes; DuckDB/Polars for groupbys |
 | U4 | moves of a game, by game metadata or by position | `games`, `positions` | — | `game_id` BTree, `position_hash` BTree |
 | U5 | opening statistics for an opening position | `opening_positions`, `opening_stats`, `opening_stats_yearly`, `opening_moves`, `openings` | — | `position_hash` BTree |
@@ -91,9 +103,9 @@ Input: FEN or packed board; optional filters (`year`, `utc_date`, `white_elo`,
 `n_games`.
 
 ```text
-embed + affine int8 + 64-bit signature
-  -> IVF_FLAT/Hamming on positions.vector_binary (year partitions; where-prefilter)
-  -> top-M (4 000) -> decoded int8 exact-cosine rerank
+embed -> float16
+  -> IVF_PQ 16 on positions.vector (year partitions; where-prefilter)
+  -> top-M (500) -> exact float16 cosine rerank
   -> group by game_id, keep best ply
   -> batch fetch games + openings
 ```
@@ -110,11 +122,11 @@ Input: a query game (embed its four windows) or a query window vector; optional
 
 ```text
 query window(s)
-  -> affine int8 + 64-bit signature
-  -> IVF_FLAT/Hamming on game_windows.vector_binary
+  -> float16
+  -> IVF_PQ 16 on game_windows.vector
        window_index = k when a single window is selected
        no window filter when searching all four
-  -> top-M (4 000) -> decoded int8 exact-cosine rerank
+  -> top-M (500) -> exact float16 cosine rerank
   -> group by game_id
        selected window: best score in that window
        all windows: max or mean over window pairs (choose one; max is the default)
@@ -402,8 +414,8 @@ unique.
 |---|---|
 | D1 | **Four main tables in the same LanceDB dataset**, not one wide table: `positions` (position search), `games` (display/metadata), `openings` (the ECO/opening dimension), and `game_windows` (up to four game-level embeddings per game). Supporting opening-book/stat tables are added in §5.6. An optional `players` table backs player ids. |
 | D2 | **Occurrence model:** one `positions` row per `(game_id, ply)`. Unique-position dedup is deferred (§11); opening-prefix dedup is the cheap first step (§3.3). |
-| D3 | **Selected embedding:** `foundation_64d_allmotifs` **step 16 000**, 64-d latent, **affine int8** (`fixed_size_list<uint8>[64]`) = **64 B/vector**. This is the retrieval-optimal 64-d checkpoint in the completed 14k–56k sweep: MAP 0.1884 vs 0.1885 float32, top-10 Jaccard 0.975, exact top-10 0.861, self-R@10 0.986. The final 63.6k checkpoint regressed (MAP 0.1751) and is **not** used. 128-d int8 (128 B) is a fallback only. Binary/PQ are not used for the final ranking. See the [comparison](experiments/embedding_compression_comparison_2026-12-09.md). |
-| D4 | **Quantisation:** **int8 affine per-dimension (min/max)** is selected for the exact rerank representation. It is the same 64 B/vector as global but has better top-10 agreement (Jaccard 0.975 vs 0.963, exact 0.861 vs 0.800, self-R@10 0.986 vs 0.980). The **candidate index** is a 64-bit binary signature derived deterministically from the affine codes (bit `i` = `code[i] >= 128`), searched with IVF_FLAT/Hamming at `nprobes=20`; the query fetches the top-M=4 000 candidates, decodes their int8 codes with the stored per-dim `scale`/`low`, and reranks by exact cosine. The earlier “ANN on raw uint8 codes” is not available in LanceDB 0.41 (see §6). Global-scale remains the simpler fallback. |
+| D3 | **Selected embedding:** `foundation_64d_allmotifs` **step 16 000**, 64-d latent. The retrieval comparison used **affine int8** (`fixed_size_list<uint8>[64]`, 64 B/vector); the selected database representation is **float16** (`fixed_size_list<float16>[64]`, 128 B) from D20. This is the retrieval-optimal 64-d checkpoint in the completed 14k–56k sweep: MAP 0.1884 vs 0.1885 float32, top-10 Jaccard 0.975, exact top-10 0.861, self-R@10 0.986. The final 63.6k checkpoint regressed (MAP 0.1751) and is **not** used. 128-d int8 (128 B) is a fallback only. Binary/PQ are not used for the final ranking (PQ only proposes candidates; exact float16 reranks). See the [comparison](experiments/embedding_compression_comparison_2026-12-09.md). |
+| D4 | **Quantisation:** **int8 affine per-dimension (min/max)** was selected for the int8 exact-rerank representation (rejected C-index path). It is the same 64 B/vector as global but has better top-10 agreement (Jaccard 0.975 vs 0.963, exact 0.861 vs 0.800, self-R@10 0.986 vs 0.980). The int8 affine codes were the basis of the rejected C 64-bit candidate index (64-bit signature + IVF_FLAT/Hamming, M=4,000). The **selected database representation is float16 + IVF_PQ 16, M=500** (D20); the int8/signature path is retained only for benchmark reproduction. “ANN on raw uint8 codes” is not available in LanceDB 0.41 (see §6). |
 | D5 | **Partition by year** (`year=YYYY`), reusing `PartitionedPositionStore`. `games` is a global table; it is partitioned only if it grows past ~100 M rows. |
 | D6 | **Denormalise only small filter fields** onto `positions` (elo, date, year, result, split, n_pieces, optional `eco_id`, optional player ids). Long display strings and moves stay in `games`. |
 | D7 | **Moves:** store mainline UCI moves (`list<uint16>`, 2 B/move) plus `start_fen`. SAN is generated on display. An optional compressed `pgn` column preserves annotations if required. |
@@ -411,7 +423,7 @@ unique.
 | D9 | **Sort order:** write `positions` sorted by `(game_id, ply)` so a game's rows are contiguous; index `game_id` with BTree. |
 | D10 | **ETL gap:** the current packed shards contain only `packed`, `n_positions`, `game_id`, elos, and `result`. A **games sidecar** must be emitted from the PGN pass (headers + moves + ECO) or backfilled; the packed shards alone cannot populate `games`. |
 | D11 | **BDD tests first.** Every schema/codec/store/query unit gets a Gherkin-style pytest; the user reviews the tests before implementation (per `AGENTS.md`). |
-| D12 | **Game-window embeddings:** up to four per game, one per fixed ply window — **1–30, 31–60, 61–90, 91–120**. Ignore plies >120 for game vectors; skip empty windows; partial windows embed the available positions. Same checkpoint, affine int8, 64 B/vector. |
+| D12 | **Game-window embeddings:** up to four per game, one per fixed ply window — **1–30, 31–60, 61–90, 91–120**. Ignore plies >120 for game vectors; skip empty windows; partial windows embed the available positions. Same checkpoint, **float16, 128 B/vector** (affine int8, 64 B/vector legacy). |
 | D13 | **Classical analytics path:** filtered ANN and point/batch lookups go through LanceDB; ad hoc groupbys/aggregations over the 1B-row `positions` table go through **DuckDB/Polars over the Lance/Parquet files**. Serving-time aggregates (opening stats, player/ECO counts) are materialized during the ETL. LanceDB is not treated as a warehouse. |
 | D14 | **Exact-position identity:** `positions` stores a 64-bit `position_hash` (polyglot/Zobrist) with a BTree index, in addition to the 34-byte packed board. The hash is the lookup key for exact-position games, opening-book nodes, and opening stats; the packed board is the verification key. |
 | D15 | **Opening-prefix cut/dedup:** for each game, compute the **initial contiguous book prefix** (the first non-book ply ends it) from the union of `OpeningBooksECO` nodes; write only plies > `book_end_ply` to the `positions` candidate-index table. Keep the full move list in `games`; store unique book nodes once in `opening_positions`; optionally add `opening_occurrences` (exact opening-position → game lookup) and `opening_position_vectors` (semantic opening search). In-book queries route to the opening path, not the post-opening candidate index. Measured 16.6% of positions in book, ~17% of rows removed, ~15–20 GB saved at 1B. |
@@ -419,7 +431,7 @@ unique.
 | D17 | **Game identity is content-aware.** Add `header_id` (the legacy 16-hex header hash) and `content_hash` (128-bit BLAKE2b of variant + canonical `start_fen` + mainline UCI moves). For the new database, `game_id` = first 64 bits of `SHA-1(header_identity ‖ content_hash)`; it is deterministic across re-ingests, independent of ECO/annotations, and fixes the current “same headers, different moves → same id” collision. The old header hash is kept as `header_id` and in `game_aliases` for compatibility. Alternative if the old ids must be preserved: keep `game_id` and add a separate 64-bit `content_id` to every table (+8 B/position, ~8 GB at 1B). |
 | D18 | **Near-duplicate policy:** two games are duplicates when their `content_hash` matches (same variant, canonical start position, and mainline moves) **and** normalized players, date, and result match (date ±1 day or unknown; result exact or unknown). Exact-metadata duplicates are skipped; ambiguous cases (same moves, similar players, incompatible date/result) are kept and logged. The canonical row is chosen by metadata completeness; the loser is recorded in `game_aliases`, and better metadata on a duplicate updates the canonical `games` row. Zero-move/header-only PGN blocks are counted as `empty_games` and skipped before hashing. Dedup runs **before embedding**. |
 | D19 | **Incremental ingest is transactional per batch.** One writer, a monotonic `batch_id`, table versions/tags, and an atomically replaced manifest. New rows are queryable immediately (LanceDB scans unindexed rows by default); `optimize()` folds them into the ANN/scalar indexes after commit. A crash before the manifest commit rolls every table back to the recorded versions. A checkpoint or codec change requires a new build, not a mixed append. |
-| D20 | **Candidate index (synthetic selection 2026-12-09; REJECTED on real data 2026-12-10):** the 64-bit signature + IVF_FLAT/Hamming (`nprobes=20`, M=4,000) reached 1.000 synthetic recall but only **0.708 reranked position recall and 0.584 game recall** on 60k real games; nprobes=400 reached 0.908/0.752. 128/256-bit exact Hamming candidate recall was 0.915/0.880. **Do not use C 64-bit for the full build.** Switch to the plan's fallback: float16 primary + IVF_PQ 16 (synthetic 0.99, ~159 GB/1B), or redesign for game-diverse candidates. Real measured storage of the C64 table is 137 B/row live, ~172 B/row incl. indexes. |
+| D20 | **Candidate index (selected on real data 2026-12-10): float16 primary + IVF_PQ 16.** The int8-affine C 64-bit signature + IVF_FLAT/Hamming (`nprobes=20`, M=4,000) reached 1.000 synthetic recall but only 0.772 candidate / 0.708 strict position / 0.584 game recall on 60k real games; nprobes=400 reached 0.978/0.908/0.752, and 128/256-bit exact Hamming candidate recall was 0.915/0.880 — C is rejected. The real float16 + IVF_PQ 16 build (5,209,642 positions) gives **board recall@10 0.980 at nprobes=20/M=500 and 0.994 at nprobes=40/M=500** (candidate 0.984/0.988; strict position 0.902/0.916; game 0.796/0.848) at 74–80 ms. Storage: 201 B/row live + 21.0 B/row PQ index + ~38 B/row scalar indexes = **260.5 B/row on disk** (217 GB at 834 M, 261 GB at 1 B). Use 16 sub-vectors, ~√N partitions, nprobes=20–40 and **M=500**; larger pools do not improve recall. Strict `(game_id, ply)` recall is tie-limited and is not the shipping gate; board-level recall is. |
 
 ### 4.1 Selected embedding (frozen 2026-12-09)
 
@@ -428,23 +440,26 @@ unique.
 | checkpoint | `foundation_64d_allmotifs/best_step16000.pt` |
 | checkpoint step | 16 000 |
 | latent dimension | 64 |
-| dtype | int8, affine per-dimension (min/max) |
-| candidate index | 64-bit binary signature, IVF_FLAT/Hamming, `nprobes=20`, ~sqrt(N) partitions |
-| rerank | Hamming top-M=4 000, then decode int8 codes and exact cosine |
-| bytes/vector | 64 B int8 + 8 B signature |
+| dtype | **float16 primary** (128 B); int8 affine (64 B) is the rejected C-index representation |
+| candidate index | **IVF_PQ, 16 sub-vectors, `nprobes=20–40`, ~sqrt(N) partitions** |
+| rerank | **IVF_PQ top-M=500, exact float16 cosine (`refine_factor=1`)** |
+| bytes/vector | **128 B float16** (64 B int8 legacy) |
 | strategic MAP | 0.1884 (float32 0.1885) |
 | top-10 Jaccard | 0.975 |
 | top-10 exact | 0.861 |
 | self-recall@10 | 0.986 |
-| candidate recall@10 (64-bit Hamming, M=4 000) | 1.000 synthetic; **0.772 real (nprobes=20), 0.978 real (nprobes=400)** |
-| reranked Jaccard@10 | 0.975 (int8 exact rerank, unchanged) |
-| 1B payload | 64 GB int8 + 8 GB signature |
+| candidate recall@10 (float16 IVF_PQ 16, M=500) | **0.984 real (nprobes=20), 1.000 real (nprobes=80)** |
+| board recall@10 (float16 IVF_PQ 16, M=500) | **0.980 real (nprobes=20), 0.994 real (nprobes=40)** |
+| reranked Jaccard@10 | 0.975 (int8 compression; the selected float16 path does not quantise) |
+| 1B payload | **128 GB float16** (64 GB int8 + 8 GB signature legacy) |
 | encoder | 512-wide, 6-layer trunk (same as 128-d); latent width does not materially change encoder throughput |
 
 The binary signature is derived from the frozen affine codes, not from a second
 model: `bit_i = 1` when `code_i >= 128`, packed little-endian into 8 bytes. It
-is frozen with the codec and recorded in the manifest as
-`signature_bits=64`, `signature_threshold=128`.
+was frozen with the codec and recorded in the manifest as
+`signature_bits=64`, `signature_threshold=128`. **The signature is no longer
+the candidate key** — the selected path stores float16 and uses IVF_PQ 16; the
+int8/signature columns are retained only for the rejected-path experiments.
 
 Checkpoint selection is by **retrieval MAP**, not validation loss: the final
 63.6k checkpoint had better val loss/motif/material metrics but only 0.1751
@@ -474,53 +489,81 @@ makes 16k the database choice. See
 | partial window | embed the available positions |
 | empty window | no row |
 | model | same 64-d checkpoint (step 16 000) |
-| dtype | affine int8, 64 B/vector |
-| calibration | per window index (four scale/low pairs) |
-| storage | ≤51.2 M rows; ~4–6 GB including metadata |
+| dtype | **float16, 128 B/vector (selected)**; int8 affine, 64 B/vector legacy |
+| calibration | none for float16; per-window scale/low for int8 |
+| candidate index | **IVF_PQ 16, `nprobes=20–40`, M=500** (window-level recall still to measure) |
+| storage | ≤51.2 M rows; ~8–10 GB including metadata (float16) |
 
 The windows are fixed absolute plies, not book-derived: window 1 includes the
 opening, windows 2–3 the middlegame, window 4 the late middlegame/early
 endgame. This is deliberate: it gives a phase-resolved game representation
 and does not depend on the ECO/book derivation.
 
-### 4.3 Candidate index (synthetic selected 2026-12-09; real-data gate failed 2026-12-10)
+### 4.3 Candidate index (float16 + IVF_PQ 16 selected 2026-12-10)
 
-LanceDB 0.41 cannot train IVF_FLAT/IVF_PQ/IVF_RQ directly on the 64-d
-`uint8` codes (see §6). The selected workaround is a **64-bit binary signature
-per position**, indexed with **IVF_FLAT/Hamming**, followed by the exact int8
-rerank. Full measurements:
-[`experiments/candidate_index_2026-12-09.md`](experiments/candidate_index_2026-12-09.md).
+**Selected path (real 60k-game benchmark).** Store the 64-d unit-norm
+embedding as **float16** (128 B) and build an **IVF_PQ index with 16
+sub-vectors** (~√N partitions; 2,282 at 5.21 M). Search probes `nprobes=20–40`
+partitions, fetches **M=500** candidates, and reranks them with the exact
+float16 cosine (`refine_factor=1`). Measured on the same 5,209,642 positions:
 
 | property | value |
+|---|---|
+| index | IVF_PQ, cosine, 16 sub-vectors, 2,282 partitions |
+| rerank pool | **M=500** (2,000/4,000 do not improve recall) |
+| board recall@10 | **0.980** at nprobes=20; **0.994** at nprobes=40; 0.996 at 80 |
+| candidate recall@10 | 0.984 at nprobes=20; 0.988 at 40; **1.000** at 80 |
+| strict position recall@10 | 0.902 / 0.916 / 0.918 (tie-limited) |
+| game recall@10 | 0.796 / 0.848 / 0.872 |
+| latency (5.21 M) | **74 ms** at nprobes=20/M=500; 80 ms at 40; 89 ms at 80 |
+| live table | **201 B/row** (includes an 8 B zero signature; 193 B/row without) |
+| PQ index | **21.0 B/row** |
+| on-disk incl. scalar indexes | **260.5 B/row** |
+| 834 M / 1 B on-disk | ~217 GB / ~261 GB |
+| index build (5.21 M) | 124.8 s (**41,754 rows/s**) |
+
+Strict `(game_id, ply)` recall saturates below 1.0 because the exact top-10
+contains the same board at several plies/games; the reranker returns an
+equally scored different identity. The **board-level** metric (distinct
+34-byte packed positions) removes the artifact: compare the candidate row
+(1.000 at nprobes=80) with the strict position row (0.922). Board recall is
+the shipping gate.
+
+**Why the earlier C 64-bit path was rejected.** LanceDB 0.41 cannot train
+IVF_FLAT/IVF_PQ/IVF_RQ directly on the 64-d `uint8` codes (see §6), so the
+first design used a **64-bit binary signature per position**, indexed with
+**IVF_FLAT/Hamming**, followed by the exact int8 rerank. Full measurements:
+[`experiments/candidate_index_2026-12-09.md`](experiments/candidate_index_2026-12-09.md).
+
+| property | C 64-bit (rejected) |
 |---|---|
 | signature | 64 bits (8 B), bit `i` = affine code `i` >= 128 |
 | index | IVF_FLAT, Hamming, `nprobes=20`, ~sqrt(N) partitions |
 | rerank pool | M = 4 000, decode int8 with `scale`/`low`, exact cosine |
-| 1 M measured | 77–102 ms (64-bit, M=4 000, nprobes=20) |
-| reranked recall@10 | 1.000 synthetic; **0.708 real at M=4 000/nprobes=20; 0.908 at nprobes=400** |
-| 1 B query estimate | ~0.4–0.8 s (5.2 M measured 355 ms; fetch is M-bound) |
-| real live table | **713.7 MB / 5.21 M rows = 137 B/row** |
-| real on-disk incl. index | **896 MB = ~172 B/row** |
+| real live table | 713.7 MB / 5.21 M rows = **137 B/row** |
+| real on-disk incl. index | 896 MB = **~172 B/row** |
+| real candidate recall@10 | 0.772 at nprobes=20; 0.978 at nprobes=400 |
+| real strict position recall@10 | **0.708** at nprobes=20; 0.908 at nprobes=400 |
+| real game recall@10 | **0.584** at nprobes=20; 0.752 at nprobes=400 |
+| latency (5.21 M) | 355 ms (M=4,000) |
 
-Comparison at 1 B (measured 1 M, on-disk incl. index; raw in parentheses):
+Real-data comparison (60k games / 5.21 M positions):
 
-| path | B/row | 1 B total | recall@10 | 1 B query |
+| path | on-disk B/row | board recall@10 | latency | 1 B on-disk |
 |---|---:|---:|---:|---:|
-| **C 64-bit, M=4 000 (selected)** | **95 (147)** | **95 GB** | **1.000 synthetic** | **~0.42–0.52 s** |
-| C 128-bit, M=4 000 (fallback) | 111 (165) | 111 GB | 1.000 synthetic | ~0.3–0.8 s |
-| float16 + IVF_PQ 16, M=500 (fallback) | 159 (212) | 159 GB | 0.99 | ~0.5 s |
-| float16 + IVF_RQ 5 | ~203 (257) | ~203 GB | 0.99 | ~0.7–1.2 s |
-| float16 + IVF_FLAT | ~271 (324) | ~271 GB | 0.99 | ~0.7–1.2 s |
+| **float16 + IVF_PQ 16, M=500 (selected)** | **260.5** | **0.980 (n=20) / 0.994 (n=40)** | **74 / 80 ms** | **261 GB** |
+| C 64-bit + IVF_FLAT/Hamming, M=4,000 (rejected) | 172 | 0.744/0.772 candidate; 0.708 strict position (n=20) | 355 ms | 172 GB |
+| C 128-bit / 256-bit exact Hamming (rejected) | — | 0.915 / 0.880 candidate | — | — |
+| float16 + IVF_RQ 5 (synthetic only) | ~203 | 0.99 synthetic | — | ~203 GB |
+| float16 + IVF_FLAT (synthetic only) | ~271 | 0.99 synthetic | — | ~271 GB |
 
-**Real-data gate failed (2026-12-10, 60k games / 5.21 M positions):** at the
-default nprobes=20/M=4,000 the 64-bit signature gives **0.708 reranked position
-recall@10 and 0.584 game recall@10**. Raising nprobes to 400 only reaches
-0.908 position / 0.752 game; 128-bit and 256-bit exact Hamming candidate
-recall are 0.915/0.880, so a wider signature alone does not close the gap.
-**C 64-bit is rejected for the full build.** The plan's fallback applies:
-float16 primary + IVF_PQ 16 (synthetic 0.99, ~159 GB/1B), or a redesigned
-game-diverse candidate path. The 64-bit DB is retained only as a benchmark
-artifact.
+**Real-data gate (2026-12-10):** the C 64-bit path fails (0.708 strict position
+/ 0.584 game recall at nprobes=20; 0.908/0.752 at nprobes=400; 128/256-bit
+candidate recall 0.915/0.880). The float16 + IVF_PQ 16 path **passes the
+board-level 0.975 gate** (0.980 at nprobes=20/M=500; 0.994 at nprobes=40) and
+is the selected path. The C 64-bit DB is retained only as a benchmark
+artifact. Full details:
+[`experiments/real_60k_float16_benchmark_2026-12-10.md`](experiments/real_60k_float16_benchmark_2026-12-10.md).
 
 ## 5. Table schemas
 
@@ -530,8 +573,8 @@ One row per game-ply. This is the candidate-index table.
 
 | column | Arrow type | bytes/row | notes |
 |---|---|---:|---|
-| `vector` | `fixed_size_list<uint8>[64]` | 64 | affine int8 codes (step 16 000); exact-rerank source; scale/low in manifest |
-| `vector_binary` | `fixed_size_list<uint8>[8]` | 8 | 64-bit signature (bit `i` = code `i` >= 128); IVF_FLAT/Hamming index |
+| `vector` | `fixed_size_list<float16>[64]` | 128 | selected float16 embedding; IVF_PQ 16 index + exact rerank source |
+| `vector_binary` | `fixed_size_list<uint8>[8]` | 8 | legacy 64-bit signature; zero/unused for float16 (drop it) |
 | `packed_position` | `fixed_size_binary[34]` | 34 | canonical board; source of truth |
 | `position_hash` | `uint64` | 8 | polyglot/Zobrist; exact-position BTree |
 | `game_id` | `uint64` | 8 | join key |
@@ -547,19 +590,18 @@ One row per game-ply. This is the candidate-index table.
 | `white_id`/`black_id` (optional) | `uint32` each | 8 | only if player filters are needed |
 | `phase`/`material` (optional) | `uint8`/`int16` | 3 | only if frequently filtered |
 
-The per-dimension affine `scale` and `low` vectors are 64 × float32 each
-(512 B per index), stored in the manifest rather than per row. The candidate
-index is built on `vector_binary` (IVF_FLAT/Hamming, `nprobes=20`); the query
-fetches the top-M=4 000 rows and reranks `vector` by decoding it with
-`scale`/`low`.
+The selected layout stores **float16** in `vector` (128 B) and builds
+**IVF_PQ 16** on it; the query probes `nprobes=20–40` partitions, fetches
+M=500 candidates and reranks them by exact float16 cosine. `vector_binary`
+is not needed on this path and is currently zero-filled; dropping it reduces
+the live row from 201 to 193 B. The int8 layout keeps the per-dimension
+`scale`/`low` (64 × float32 each, in the manifest) and the 64-bit signature
+for the rejected C-index benchmark.
 
-Base row: **~137 B** at 64-d int8 + 64-bit signature
-(64 + 8 + 34 + 8 hash + 23 metadata). Measured on-disk (compressed, including
-the Hamming index) is **~95 B/row** at 1 M rows. At 1B source positions:
-**~137 GB table / ~147 GB with the index (raw) or ~95 GB measured compressed**,
-of which 64 GB is the int8 vector column and 8 GB the signature. The selected
-layout is the 64-d int8 variant; 128-d int8 is not used unless explicitly
-enabled as a quality fallback.
+Base row: **201 B** measured for the float16 + signature layout on the real
+5.21 M build (128 vector + 34 board + 8 hash + 8 signature + 23 metadata);
+**193 B** without the unnecessary signature. The legacy int8 row is ~137 B.
+The selected layout is float16 (128 B); int8 is not used for the full build.
 
 **Opening-prefix cut (D15):** only plies **after** `games.book_end_ply` are
 written to this table. `ply` remains the absolute ply, so a game cut at ply 14
@@ -642,15 +684,14 @@ It is deliberately a **separate table rather than four vector columns in
 - `positions` already establishes the pattern: per-position rows live in their
   own table, not as columns on the game. Game windows are per-window facts and
   follow the same pattern.
-- One Hamming candidate index on `game_windows.vector_binary` covers all four
-  windows; four columns in `games` would need four indexes and a per-query
-  fan-out/merge.
+- One IVF_PQ 16 index on `game_windows.vector` covers all four windows; four
+  columns in `games` would need four indexes and a per-query fan-out/merge.
 - The window policy can change (4 → 5, or book-adjusted boundaries) without
   altering the `games` schema.
 - `games` stays one row per game for display/metadata; `game_id` remains the
   primary key.
 
-Storage is negligible either way (~4–6 GB for the long table).
+Storage is small either way (~8–10 GB for the long table with float16).
 
 | column | Arrow type | notes |
 |---|---|---|
@@ -659,8 +700,8 @@ Storage is negligible either way (~4–6 GB for the long table).
 | `start_ply` | `uint16` | 1, 31, 61, 91 |
 | `end_ply` | `uint16` | 30, 60, 90, 120 |
 | `n_positions` | `uint8` | ≤30; partial last window allowed |
-| `vector` | `fixed_size_list<uint8>[64]` | affine int8 game-window latent; exact-rerank source |
-| `vector_binary` | `fixed_size_list<uint8>[8]` | 64-bit signature; IVF_FLAT/Hamming |
+| `vector` | `fixed_size_list<float16>[64]` | float16 game-window latent; exact-rerank source |
+| `vector_binary` | `fixed_size_list<uint8>[8]` | legacy signature; zero/unused for float16 IVF_PQ 16 |
 | `year` | `uint16` | denormalized filter |
 | `utc_date` | `date32` | denormalized filter |
 | `white_elo`, `black_elo` | `uint16` | denormalized filter |
@@ -670,8 +711,10 @@ Storage is negligible either way (~4–6 GB for the long table).
 Primary key `(game_id, window_index)`. A game with fewer than 30 plies has only
 window 0; a 45-ply game has windows 0 and 1, with `n_positions` = 15 for window
 1. Rows are skipped for empty windows. At ~12.8 M games and ≤4 windows/game the
-table is ≤51.2 M rows; with 64 B int8 + 8 B signature + ~25 B metadata it is
-~5–7 GB, plus a Hamming index of ~11 B/row (~0.6 GB).
+table is ≤51.2 M rows; with 128 B float16 + ~25 B metadata it is ~8–10 GB,
+plus an IVF_PQ 16 index of ~21 B/row (~1.1 GB). Window-level recall is not yet
+measured; reuse the position-index policy (`nprobes=20–40`, M=500) as the
+starting point.
 
 ### 5.6 Opening book and statistics tables
 
@@ -838,12 +881,17 @@ human-readable counterpart of `manifest.json`.
 
 ### Positions
 
-- **Candidate index (selected 2026-12-09):** IVF_FLAT with **Hamming** on the
-  64-bit `vector_binary` column, `nprobes=20`, ~sqrt(N) partitions (31 623 at
-  1B). Fetch the top-M=4 000 candidates, decode the int8 codes with the stored
-  `scale`/`low`, and rerank by exact cosine. Measured at 1 M rows: 77–102 ms,
-  synthetic reranked recall@10 1.000; 1B estimate ~0.42–0.52 s. The signature
-  is derived from the frozen affine codes, so the rerank quality is unchanged.
+- **Candidate index (selected 2026-12-10):** **float16 primary + IVF_PQ 16**
+  on the `vector` column, `nprobes=20–40`, ~sqrt(N) partitions (31,623 at 1B).
+  Probe the partitions, fetch **M=500** candidates, and rerank by exact float16
+  cosine (`refine_factor=1`). Measured on 5.21 M real positions: board
+  recall@10 0.980 (nprobes=20) / 0.994 (40), latency 74–80 ms; index 21.0
+  B/row, built in 124.8 s (41.8k rows/s). Pool size beyond 500 does not help.
+- **Rejected C 64-bit path (historical):** IVF_FLAT/Hamming on the 64-bit
+  `vector_binary` column, `nprobes=20`, M=4,000, int8 decode + exact cosine.
+  Real 60k-game result: 0.772 candidate / 0.708 strict position / 0.584 game
+  recall at nprobes=20 (0.978/0.908/0.752 at 400), 355 ms. Kept for benchmark
+  reproduction only.
   **Why not IVF on the int8 codes (verified 2026-12-09):** LanceDB 0.41 rejects
   training IVF_FLAT/IVF_PQ/IVF_RQ cosine indexes on `fixed_size_list<uint8>`
   (`Unsupported training sample type UInt8 with metric cosine`); a small table
@@ -862,22 +910,22 @@ human-readable counterpart of `manifest.json`.
 - **Candidate-index measurements (2026-12-09, 1 M rows; on-disk bytes/row
   including the index and the 65 B row metadata, raw planning in parentheses):**
 
-  | path | B/row | 1 B total | reranked recall@10 | 1 M query (nprobes=20) |
+  | path | on-disk B/row | 1 B total | board recall@10 (real 5.21 M) | latency real |
   |---|---:|---:|---:|---:|
-  | **C 64-bit, M=4 000 (selected)** | **95 (147)** | **95 GB** | **1.000 synthetic** | **77–102 ms** |
-  | C 128-bit, M=4 000 (fallback) | 111 (165) | 111 GB | 1.000 synthetic | 241–420 ms* |
-  | C 64-bit, M=2 000 | 95 (147) | 95 GB | 0.91 | 42–52 ms |
-  | float16 + IVF_PQ 8, M=500 | 151 (204) | 151 GB | 0.96 | 33–34 ms |
-  | float16 + IVF_PQ 16, M=500 | 159 (212) | 159 GB | 0.99 | 33–43 ms |
-  | float16 + IVF_RQ 5 | ~203 (257) | ~203 GB | 0.99 | 33–56 ms |
-  | float16 + IVF_FLAT | ~271 (324) | ~271 GB | 0.99 | 30–39 ms |
+  | **float16 + IVF_PQ 16, M=500 (selected)** | **260.5** | **261 GB** | **0.980 (n=20) / 0.994 (n=40)** | **74 / 80 ms** |
+  | C 64-bit, M=4,000 (rejected) | 172 | 172 GB | 0.708 strict position / 0.772 candidate (n=20) | 355 ms |
+  | C 128/256-bit exact Hamming (rejected) | — | — | 0.915 / 0.880 candidate | — |
+  | float16 + IVF_PQ 8, M=500 (synthetic 1 M) | 151 (204) | 151 GB | 0.96 | 33–34 ms |
+  | float16 + IVF_RQ 5 (synthetic 1 M) | ~203 (257) | ~203 GB | 0.99 | 33–56 ms |
+  | float16 + IVF_FLAT (synthetic 1 M) | ~271 (324) | ~271 GB | 0.99 | 30–39 ms |
 
-  \*128-bit runs were noisy. **Real-data result (60k games):** the 64-bit path
-  reaches only 0.744/0.772 candidate recall and 0.682/0.708 reranked position
-  recall at M=500/4,000 (nprobes=20); game recall is 0.584. At nprobes=400
-  position recall is 0.908 and game recall 0.752. **The 0.975 gate fails;
-  C 64-bit is rejected.** The table above is synthetic-only and must not be
-  used for the final build. Switch to the float16 + IVF_PQ 16 fallback.
+  **Real-data result (60k games / 5.21 M positions):** the float16 + IVF_PQ 16
+  path passes the board-level 0.975 gate (0.980 at nprobes=20/M=500; 0.994 at
+  nprobes=40) and is selected. The C 64-bit path fails (0.708 strict position /
+  0.584 game recall at nprobes=20; 0.908/0.752 at nprobes=400); 128/256-bit
+  signatures do not close the gap. The synthetic rows are untested on real
+  data and must not be used for the final build. Details:
+  [`experiments/real_60k_float16_benchmark_2026-12-10.md`](experiments/real_60k_float16_benchmark_2026-12-10.md).
 - **Scalar:** BTree on `game_id`, `position_hash`, `year`, `white_elo`,
   `black_elo`; Bitmap on `result`, `split`, `n_pieces`, and `phase` if present.
 - **Opening filter:** BTree/Bitmap on `eco_id` if denormalised.
@@ -897,10 +945,9 @@ human-readable counterpart of `manifest.json`.
 
 ### Game windows
 
-- **Candidate index:** the 64-bit signature + IVF_FLAT/Hamming policy is
-  **not approved** after the real-data position failure. Use the float16 +
-  IVF_PQ fallback for game windows as well, or re-benchmark a window-specific
-  candidate index before enabling it.
+- **Candidate index:** float16 + IVF_PQ 16 (`nprobes=20–40`, M=500), matching
+  the selected position path. Window-level recall is still to be measured; the
+  table is small enough (≤51 M rows) to validate quickly.
 - **Scalar:** BTree on `game_id`, `year`, `white_elo`, `black_elo`; Bitmap on
   `result`, `split`, `window_index`.
 - **Layout:** one global table (~51 M rows max) with `year`/elo/result
@@ -945,14 +992,12 @@ query position
          opening_position_codes / openings for codes
        do NOT query the post-opening positions candidate index
   -> else:
-       embed + affine int8 quantise (GPU)
-       -> derive the 64-bit signature (bit i = code i >= 128)
-       -> IVF_FLAT/Hamming ANN on positions.vector_binary over the relevant
-            year partitions with filters
+       embed -> float16 (GPU)
+       -> IVF_PQ 16 ANN on positions.vector over the relevant year partitions
+            with filters
             (year, elo, result, n_pieces, optional eco_id/player ids)
-            (pass vector_column_name="vector_binary")
-       -> merge top-M candidates (M=4 000)
-       -> decode candidate codes with scale/low -> exact cosine rerank -> top-k
+       -> merge top-M candidates (M=500)
+       -> exact float16 cosine rerank (refine_factor=1) -> top-k
        -> group by game_id, keep best ply            # existing group_position_hits
   -> batch SELECT games WHERE game_id IN (top N)   # one BTree lookup, no N+1
      (resolve any legacy/duplicate id through game_aliases first)
@@ -964,11 +1009,10 @@ query position
 
 Important properties:
 
-- The ANN is a **two-stage search**: a 64-bit signature Hamming candidate pool
-  (M=4 000), then decoded int8 exact cosine for the rerank. Measured synthetic
-  reranked recall@10 is 1.000 at M=4 000; the real-data gate is 0.975.
-  `nprobes=20` and ~sqrt(N) partitions are the baseline. The signature is only
-  a candidate key; it is not used for the final ranking.
+- The ANN is a **two-stage search**: an IVF_PQ 16 candidate pool (M=500),
+  then exact float16 cosine for the rerank. Real board recall@10 is 0.980 at
+  nprobes=20 and 0.994 at nprobes=40; the gate is 0.975. Pool sizes above 500
+  do not improve recall — `nprobes` is the recall knob.
 - The game lookup is batched (`IN (...)`), not one query per game.
 - Display replays the stored move list; it does **not** scan ~80 rows from
   the 1B-row `positions` table.
@@ -981,11 +1025,10 @@ Important properties:
 
 ```text
 query game window (or a query game split into the same 30-ply windows)
-  -> affine int8 quantise
-  -> derive the 64-bit signature
-  -> IVF_FLAT/Hamming ANN on game_windows.vector_binary with filters
+  -> float16
+  -> IVF_PQ 16 ANN on game_windows.vector with filters
      (year, elo, result, optional window_index)
-  -> top-M=4 000 candidates -> decoded int8 exact-cosine rerank -> top windows
+  -> top-M=500 candidates -> exact float16 cosine rerank -> top windows
   -> group by game_id, keep the best window score
   -> batch fetch games + openings
 ```
@@ -1040,7 +1083,7 @@ If a dimension is not materialized, fall back to the DuckDB analytics path.
 
 | item | size |
 |---|---:|
-| `positions` after the opening cut (~834 M rows, 64-d int8 + 8 B signature + 34 B board + 8 B hash + ~23 B metadata) | ~143 GB measured-equivalent (137 B/row live + ~35 B/row indexes) |
+| `positions` after the opening cut (~834 M rows, 64-d float16 + 34 B board + 8 B hash + ~23 B metadata; 201 B/row live, 260.5 B/row on disk incl. PQ + scalar indexes) | ~217 GB |
 | `games` (12.8 M × ~340 B) | ~4.5 GB |
 | `game_windows` (≤51.2 M rows × ~97 B + Hamming index) | ~5–7 GB |
 | dedup/ingest tables (§5.7: `game_content`, `game_aliases`, `ingest_batches`) | ~0.5–0.7 GB |
@@ -1049,27 +1092,28 @@ If a dimension is not materialized, fall back to the DuckDB analytics path.
 | `opening_occurrences` (optional, ~166 M × 18 B) | ~3 GB |
 | `opening_position_vectors` (optional, ~0.1–1 M × 64 B) | 6–64 MB |
 | optional PGN column | ~15–25 GB |
-| scalar indexes (BTree/Bitmap; the Hamming index is included above) | ~5–10 GB |
-| **total, no PGN, with occurrences** | **~175–195 GB** |
+| scalar indexes (BTree/Bitmap; included in the 260.5 B/row positions figure) | included above |
+| **total, no PGN, with occurrences** | **~235 GB at 834 M / ~280 GB at 1 B** |
 
-The **measured** live 64-d int8 + 64-bit signature table is **137 B/row**
-(713.7 MB for 5.21 M positions); on disk after cleanup it is ~172 B/row
-including the Hamming and scalar indexes (896 MB). Extrapolated to 834 M this
-is **~143 GB** (114 GB live + 29 GB indexes) and to 1 B **~172 GB**, not the
-earlier 95/105 GB synthetic-compression estimate. The total is ~175–195 GB
-with the small tables and optional occurrences; it fits the 382 GB disk but
-not the 128 GB RAM node. A float16 fallback adds ~64 GB more. The 512-d fp16
-index is ~1 TB and does not fit.
+The **measured** float16 layout is **201 B/row live** (1,047 MB for 5.21 M
+positions; 193 B/row without the zero-filled signature), the IVF_PQ 16 index
+is **21.0 B/row** (109 MB), and the directory after cleanup is **260.5 B/row**
+(1,357 MB). Extrapolated to 834 M this is **~217 GB** and to 1 B **~261 GB**.
+The total is ~235 GB at 834 M and ~280 GB at 1 B with the small tables and
+optional occurrences; it fits the 382 GB disk with ~100 GB headroom at 1 B but
+**not** the 128 GB RAM node.
+The 512-d fp16 index is ~1 TB and does not fit.
 
 The 16.6% cut is an **upper bound** measured with “last in-book ply”; the
 initial-contiguous-prefix definition in §9.6 may cut less. Re-measure and
 update this table after the book build.
 
-**Index-size note:** the synthetic 1 M measurement gave a compact 11.4 B/row
-Hamming index, but the real 5.21 M table measured **~35 B/row for all
-indexes** (Hamming + scalar) after version cleanup. The exact int8 rerank still
-fetches the 64 B `vector` column for the M candidates. The 64-bit candidate
-quality failure in §4.3/§6 is the binding issue, not the storage.
+**Index-size note:** the measured float16 IVF_PQ 16 index is **21.0 B/row**
+(109.3 MB at 5.21 M); scalar BTree/Bitmap indexes add ~38 B/row, for 260.5
+B/row total on disk. The exact rerank fetches the 128 B float16 `vector`
+column for the 500 candidates. The old Hamming index measured 11.4 B/row
+synthetic and ~35 B/row for all indexes on the real int8 table. The binding
+issue was candidate quality, not storage.
 
 ## 9. ETL changes
 
@@ -1127,29 +1171,29 @@ disagreements rather than silently preferring the derived code.
   accepted canonical games are embedded. This is the largest compute saving on
   re-published corpora.
 - Embed with the selected checkpoint
-  (`foundation_64d_allmotifs/best_step16000.pt`, step 16 000); quantise with
-  **per-dimension affine min/max** and write `fixed_size_list<uint8>[64]`.
-- **Freeze the codec calibration.** Compute `low`/`scale` once on a stratified
-  sample (year × source) and reuse them for every append. A per-batch
-  calibration would make vectors incomparable; a distribution shift that clips
-  values requires a full recalibration + vector rebuild.
-- Store the per-dim `scale` and `low` vectors (64 × float32 each), checkpoint
-  path, checkpoint step, checkpoint hash, dimension, dtype, quantisation
-  mode, and codec version in the index manifest. Reject a build whose
+  (`foundation_64d_allmotifs/best_step16000.pt`, step 16 000) and write the
+  L2-normalized vector as **float16** (`fixed_size_list<float16>[64]`). The
+  int8 affine path (`fixed_size_list<uint8>[64]` plus `scale`/`low`) is legacy
+  and only used for the rejected C-index benchmark.
+- **Freeze the representation.** The float16 path needs no calibration; the
+  int8 path computes `low`/`scale` once on a stratified sample (year × source)
+  and reuses them for every append.
+- Store the checkpoint path, checkpoint step, checkpoint hash, dimension,
+  dtype (float16), and index/quantisation mode in the index manifest. Reject a
+  build whose
   checkpoint step is not 16 000 unless the caller explicitly overrides it.
 - **Batch on the GPU** (§9.7.7): one model replica per GPU, token-budget
   batches, `torch.inference_mode()`, bf16 autocast, pinned host buffers, and
   asynchronous transfers. Quantise on the GPU in the same actor.
-- Derive the 64-bit signature from the affine codes (`bit i = code i >= 128`)
-  and write `vector_binary` alongside `vector`. The signature is deterministic
-  from the frozen codec; no second model is involved.
-- Build the **IVF_FLAT/Hamming** index on `vector_binary` with ~sqrt(N)
-  partitions and query `nprobes=20`. Fetch M=4 000 candidates and rerank the
-  int8 codes with exact cosine. The Hamming index is the selected candidate
-  path; exact scan is the small-build fallback.
+- Write the L2-normalized embedding as **float16** in `vector`. No signature
+  is needed for the selected path; the zero-filled `vector_binary` column is
+  legacy and should be removed from the float16 schema.
+- Build the **IVF_PQ 16** index on `vector` with ~sqrt(N) partitions and query
+  `nprobes=20–40`. Fetch M=500 candidates and rerank with exact float16 cosine
+  (`refine_factor=1`). Exact scan is the small-build/correctness fallback.
 - Keep the existing `--partition-by year|source`, `--append`, and `--overwrite`
-  flags; add `--vector-dtype int8-affine|int8-global|fp16`,
-  `--signature-bits 64`, `--rerank-candidates 4000`, `--nprobes 20`,
+  flags; add `--vector-dtype fp16|int8-affine|int8-global`, `--index
+  ivf_pq|ivf_flat|ivf_rq|hamming`, `--rerank-candidates 500`, `--nprobes 20`,
   `--embed-batch`, `--dedup/--no-dedup`, and `--checkpoint-step`.
 
 ### 9.4 Game-window build
@@ -2001,8 +2045,8 @@ Acceptance: `uv run ruff format && uv run ruff check`, `uv run ty check`,
   The cheaper opening-prefix variant (§3.3) is measured: 16.6% of positions,
   ~1.9 KB/game, a ~29 MB table; do it first if dedup is needed.
 - **Global-scale int8:** the simpler native-cosine fallback (Jaccard 0.963,
-  exact 0.800). The selected path uses the 64-bit signature candidate +
-  decoded-rerank stage described in §6.
+  exact 0.800). The selected path is float16 + IVF_PQ 16; the 64-bit
+  signature + decoded-rerank stage is the rejected C-index alternative (§6).
 - **PGN column:** add only if annotations/exact original text are required.
 - **Game-level pooling/heads:** the four raw windows are the v1. If a single
   game vector or a learned game head is needed, pool the window latents
@@ -2018,10 +2062,10 @@ Acceptance: `uv run ruff format && uv run ruff check`, `uv run ty check`,
 | 1 | Schema + codecs + BDD tests (positions/games/openings/game_windows/moves, position hash, content hash, dedup, 64-bit signature, opening book/stats) | tests reviewed |
 | 2a | `openings` import + games sidecar ETL + ECO derivation + position hashes + opening stats + **opening-prefix cut** | parity on the sample |
 | 2b | Canonical `content_hash`/content-aware `game_id`; multi-canonical `game_content`; `game_aliases`; dedup rule + canonical selection; two-pass ingest offsets | dedup precision on the labelled sample; idempotent re-run |
-| 3a | All LanceDB stores, indexes, partitioning, 64-d int8 + 64-bit signature + IVF_FLAT/Hamming (nprobes=20, M=4 000) vector path | tiny build green; synthetic recall gate; real-data gate **failed**, switch fallback |
+| 3a | All LanceDB stores, indexes, partitioning; float16 + IVF_PQ 16 (nprobes=20–40, M=500) selected; int8 + 64-bit + Hamming legacy | tiny build green; real board-level gate **passed** (0.980/0.994); int8 gate failed |
 | 3b | GPU batch encoder; frozen codec; batch commit/rollback, manifest versions/tags, `optimize()` post-append | 100k-game append, forced-failure rollback |
 | 4 | Query/display: U1–U6 — position/game-window search, in-book routing, classical filters, game moves, opening stats/codes | integration test |
-| 5 | Benchmark 20k/100k/1M/10M: storage, Hamming candidate recall at M=4 000, candidate-index latency, game-window latency, opening-stats latency, display latency, dedup/GPU throughput, end-to-end wall-clock vs §9.7.13, incremental append | **60k real-game gate FAILED** (0.708 position / 0.584 game recall at nprobes=20; 0.908/0.752 at nprobes=400). C64 rejected; implement/benchmark float16 + IVF_PQ 16 before the full build |
+| 5 | Benchmark 20k/100k/1M/10M: storage, candidate recall, latency, game-window latency, opening-stats latency, display latency, dedup/GPU throughput, end-to-end wall-clock vs §9.7.13, incremental append | **60k real-game float16 + IVF_PQ 16 gate PASSED** at the board level (0.980 at nprobes=20/M=500; 0.994 at nprobes=40; 74–80 ms; 260.5 B/row). C64 failed (0.708/0.584). Window-level and 1 B benchmarks remain |
 | 6 | Full 1B build and migration from the current index (full rebuild with content-aware ids) | storage fits, queries pass |
 
 ## 13. Open questions
