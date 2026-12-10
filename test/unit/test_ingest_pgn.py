@@ -27,7 +27,15 @@ from src.search.ingest import (
     record_to_game_row,
 )
 from src.search.memory_store import MemoryPositionStore
+from src.search.opening_book_store import OpeningBookStore
+from src.search.openings_store import OpeningsStore
 from src.search.pgn import scan_pgn
+from src.search.schema import (
+    OP_ECO_SOURCE_HEADER,
+    OP_ECO_SOURCE_UNKNOWN,
+    OpeningPositionRow,
+    OpeningRow,
+)
 
 
 def _pgn(moves: str, **headers: str) -> str:
@@ -404,4 +412,272 @@ def test_pass1_returns_the_accepted_records_for_pass2(tmp_path):
         accepted_ids = {record.game_id for record in result.accepted}
         assert len(accepted_ids) == 2
         assert result.plan.aliases[0].alias_game_id not in accepted_ids
+    return
+
+
+def test_record_to_game_row_maps_the_eco_code_to_an_openings_id(tmp_path):
+    with given("a game with an ECO code and opening name"):
+        path = _write(
+            tmp_path / "sample.pgn",
+            [
+                _pgn(
+                    "1. e4 c5",
+                    ECO="B48",
+                    Opening="Sicilian",
+                    Variation="Taimanov",
+                )
+            ],
+        )
+        record = scan_pgn(path).records[0]
+
+    with when("the game row is built with the openings mapping"):
+        row = record_to_game_row(record, code_ids={"B48": 4})
+
+    with then("the ECO id and header source are stored"):
+        assert row.eco == "B48"
+        assert row.eco_id == 4
+        assert row.eco_source == OP_ECO_SOURCE_HEADER
+    return
+
+
+def test_record_to_game_row_prefers_the_name_mapping(tmp_path):
+    with given("a game whose code and name resolve to different ids"):
+        path = _write(
+            tmp_path / "sample.pgn",
+            [_pgn("1. e4 c5", ECO="B48", Opening="Sicilian")],
+        )
+        record = scan_pgn(path).records[0]
+
+    with when("the row is built with both mappings"):
+        row = record_to_game_row(
+            record,
+            code_ids={"B48": 4},
+            name_ids={("B48", "Sicilian"): 9},
+        )
+
+    with then("the name-specific id wins"):
+        assert row.eco_id == 9
+        assert row.eco_source == OP_ECO_SOURCE_HEADER
+    return
+
+
+def test_record_to_game_row_keeps_unknown_eco_at_zero(tmp_path):
+    with given("games with an unmapped code and without an ECO header"):
+        path = _write(
+            tmp_path / "sample.pgn",
+            [
+                _pgn("1. e4 e5", ECO="C99"),
+                _pgn("1. d4 d5", White="Carol", Black="Dave"),
+            ],
+        )
+        unknown_code, missing = scan_pgn(path).records
+
+    with when("the rows are built with a partial mapping"):
+        unknown_row = record_to_game_row(unknown_code, code_ids={"B48": 4})
+        missing_row = record_to_game_row(missing, code_ids={"B48": 4})
+
+    with then("a missing mapping leaves eco_id zero but keeps the header source"):
+        assert unknown_row.eco == "C99"
+        assert unknown_row.eco_id == 0
+        assert unknown_row.eco_source == OP_ECO_SOURCE_HEADER
+
+    with then("a missing header is recorded as unknown"):
+        assert missing_row.eco == ""
+        assert missing_row.eco_id == 0
+        assert missing_row.eco_source == OP_ECO_SOURCE_UNKNOWN
+    return
+
+
+def test_pass1_ingest_threads_the_openings_mapping(tmp_path):
+    with given("a PGN with one ECO-coded game and an openings mapping"):
+        path = _write(tmp_path / "sample.pgn", [_pgn("1. e4 c5", ECO="B48")])
+        record = scan_pgn(path).records[0]
+        games = GamesStore(tmp_path / "db", create=True, overwrite=True)
+        dedup = DedupStore(tmp_path / "db", create=True, overwrite=True)
+
+    with when("pass 1 runs with the mapping"):
+        ingest_pgns(
+            [path],
+            games_store=games,
+            dedup_store=dedup,
+            code_ids={"B48": 4},
+        )
+
+    with then("the stored game points at the openings row"):
+        stored = games.get(record.game_id)
+        assert stored is not None
+        assert stored.eco_id == 4
+        assert stored.eco_source == OP_ECO_SOURCE_HEADER
+    return
+
+
+def test_ingest_cli_accepts_an_openings_database():
+    with given("the ingest CLI arguments"):
+        from src.run.ingest_pgn import parse_args
+
+    with when("an openings database is supplied"):
+        args = parse_args(["--pgn", "a.pgn", "--db", "db", "--openings-db", "openings"])
+
+    with then("the path is parsed"):
+        assert args.openings_db == "openings"
+    return
+
+
+def test_ingest_cli_links_games_to_the_openings_dimension(tmp_path, capsys):
+    with given("an openings dimension containing B48"):
+        path = _write(tmp_path / "sample.pgn", [_pgn("1. e4 c5", ECO="B48")])
+        openings = OpeningsStore(tmp_path / "openings", create=True, overwrite=True)
+        openings.add(
+            [
+                OpeningRow(
+                    eco_id=4,
+                    eco="B48",
+                    name="Sicilian",
+                    variation="Taimanov",
+                    family_id=2,
+                    parent_id=None,
+                    pgn="1. e4 c5",
+                )
+            ]
+        )
+        db = tmp_path / "db"
+
+    with when("the pass-1 CLI runs with the openings database"):
+        from src.run.ingest_pgn import main as ingest_main
+
+        code = ingest_main(
+            [
+                "--pgn",
+                str(path),
+                "--db",
+                str(db),
+                "--create",
+                "--openings-db",
+                str(tmp_path / "openings"),
+                "--json",
+            ]
+        )
+        capsys.readouterr()
+
+    with then("the stored game carries the linked eco_id"):
+        games = GamesStore(db)
+        rows = games.table.to_arrow().to_pylist()
+        assert code == 0
+        assert len(rows) == 1
+        assert rows[0]["eco"] == "B48"
+        assert rows[0]["eco_id"] == 4
+        assert rows[0]["eco_source"] == OP_ECO_SOURCE_HEADER
+    return
+
+
+def test_pass2_writes_opening_occurrences_and_stats(tmp_path):
+    with given("a game whose first position is a book node"):
+        path = _write(tmp_path / "sample.pgn", [_pgn("1. e4 e5 2. Nf3")])
+        record = scan_pgn(path).records[0]
+        _, hashes = record_segments(record)
+        opening_store = OpeningBookStore(tmp_path / "book", create=True, overwrite=True)
+        opening_store.add_positions(
+            [
+                OpeningPositionRow(
+                    position_hash=hashes[0],
+                    packed_position=b"\x00" * 34,
+                    book_depth=1,
+                    in_book=1,
+                )
+            ]
+        )
+        games = GamesStore(tmp_path / "db", create=True, overwrite=True)
+        games.add([record_to_game_row(record)])
+        positions = MemoryPositionStore(dim=8)
+
+    with when("pass 2 runs with the opening store"):
+        stats = ingest_pass2(
+            [record],
+            embedder=_FakeEmbedder(),
+            positions_store=positions,
+            games_store=games,
+            book_hashes={hashes[0]},
+            opening_store=opening_store,
+        )
+
+    with then("the occurrence and its statistics are written"):
+        assert stats.opening_occurrences == 1
+        assert opening_store.count_occurrences() == 1
+        assert len(opening_store.occurrences_for(hashes[0])) == 1
+        opening_stats = opening_store.stats_for(hashes[0])
+        assert opening_stats is not None
+        assert opening_stats.games == 1
+        assert opening_stats.white_wins == 1
+    return
+
+
+def test_ingest_cli_float16_manifest_declares_no_signature(
+    tmp_path, monkeypatch, capsys
+):
+    with given("a tiny PGN, a one-node book and a stub float16 embedder"):
+        path = _write(tmp_path / "sample.pgn", [_pgn("1. e4 e5 2. Nf3")])
+        checkpoint = tmp_path / "model.pt"
+        checkpoint.write_bytes(b"stub")
+        record = scan_pgn(path).records[0]
+        _, hashes = record_segments(record)
+        book = OpeningBookStore(tmp_path / "book", create=True, overwrite=True)
+        book.add_positions(
+            [
+                OpeningPositionRow(
+                    position_hash=hashes[0],
+                    packed_position=b"\x00" * 34,
+                    book_depth=1,
+                    in_book=1,
+                )
+            ]
+        )
+
+        class _StubEmbedder:
+            dim = 8
+            quantized = False
+            batch_size = 8
+            device = "cpu"
+            bf16 = None
+            model = object()
+
+            def embed(self, segments):
+                return np.ones((len(segments), self.dim), dtype=np.float32)
+
+        monkeypatch.setattr(
+            "src.search.embedder.CheckpointEmbedder",
+            lambda *args, **kwargs: _StubEmbedder(),
+        )
+        db = tmp_path / "db"
+
+    with when("the CLI ingests with the default float16 dtype"):
+        from src.run.ingest_pgn import main as ingest_main
+
+        code = ingest_main(
+            [
+                "--pgn",
+                str(path),
+                "--db",
+                str(db),
+                "--create",
+                "--checkpoint",
+                str(checkpoint),
+                "--book-db",
+                str(tmp_path / "book"),
+                "--no-windows",
+                "--json",
+            ]
+        )
+        payload = json.loads(capsys.readouterr().out)
+
+    with then("the manifest declares that no signature exists"):
+        assert code == 0
+        assert payload["manifest"]["dtype"] == "float16"
+        assert payload["manifest"]["signature_bits"] == 0
+        assert payload["manifest"]["signature_threshold"] == 0
+
+    with then("the opening occurrence is reported and stored"):
+        assert payload["stats"]["opening_occurrences"] == 1
+        reopened = OpeningBookStore(tmp_path / "book")
+        assert reopened.count_occurrences() == 1
+        assert reopened.stats_for(hashes[0]) is not None
     return

@@ -22,6 +22,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", default=None)
     parser.add_argument("--codec-json", default=None)
     parser.add_argument("--book-db", default=None)
+    parser.add_argument("--openings-db", default=None)
     parser.add_argument("--no-windows", action="store_true")
     parser.add_argument("--batch-id", type=int, default=1)
     parser.add_argument("--checkpoint-step", type=int, default=16000)
@@ -38,6 +39,7 @@ def _combined_stats(pass1, pass2):
         pass1,
         positions=pass2.positions,
         game_windows=pass2.game_windows,
+        opening_occurrences=pass2.opening_occurrences,
     )
 
 
@@ -54,7 +56,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     from src.search.lancedb_store import LancePositionStore
     from src.search.manifest import BuildManifest
     from src.search.opening_book_store import OpeningBookStore
+    from src.search.openings_store import OpeningsStore
     from src.search.vector_codec import load_affine_codec
+
+    code_ids: dict[str, int] = {}
+    name_ids: dict[tuple[str, str], int] = {}
+    if args.openings_db:
+        openings = OpeningsStore(args.openings_db, create=False)
+        try:
+            for row in openings.all_rows():
+                code_ids.setdefault(row.eco, row.eco_id)
+                if row.name:
+                    name_ids[(row.eco, row.name)] = row.eco_id
+        finally:
+            openings.close()
 
     db_path = Path(args.db)
     db_path.mkdir(parents=True, exist_ok=True)
@@ -76,6 +91,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             games_store=games,
             dedup_store=dedup,
             limit_per_file=args.limit_per_file,
+            code_ids=code_ids,
+            name_ids=name_ids,
         )
         stats = pass1.stats
         if args.checkpoint:
@@ -100,20 +117,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                     create=args.create and "game_windows" not in existing,
                 )
             books = set()
+            book_store = None
             if args.book_db:
                 book_store = OpeningBookStore(args.book_db, create=False)
                 books = book_store.position_hashes()
-                book_store.close()
-            pass2 = ingest_pass2(
-                pass1.accepted,
-                embedder=embedder,
-                positions_store=positions,
-                game_windows_store=windows,
-                games_store=games,
-                book_hashes=books,
-                codec=codec,
-                window_codec=codec,
-            )
+            try:
+                pass2 = ingest_pass2(
+                    pass1.accepted,
+                    embedder=embedder,
+                    positions_store=positions,
+                    game_windows_store=windows,
+                    games_store=games,
+                    book_hashes=books,
+                    codec=codec,
+                    window_codec=codec,
+                    opening_store=book_store,
+                )
+                if book_store is not None:
+                    book_store.optimize()
+            finally:
+                if book_store is not None:
+                    book_store.close()
             stats = _combined_stats(pass1.stats, pass2)
             if dtype == "int8":
                 positions.create_signature_index()
@@ -183,6 +207,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 candidate_index=("ivf_flat_hamming" if dtype == "int8" else "ivf_pq"),
                 nprobes=20,
                 rerank_candidates=4000 if dtype == "int8" else 500,
+                signature_bits=64 if dtype == "int8" else 0,
+                signature_threshold=128 if dtype == "int8" else 0,
             )
             committed = commit_batch(db_path, manifest, table_names)
     finally:

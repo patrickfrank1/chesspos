@@ -203,6 +203,45 @@ class OpeningBookStore:
         self._table(MOVES).add(_moves_table(rows))
         return len(rows)
 
+    def merge_stats(self, rows: Sequence[OpeningStatsRow]) -> int:
+        """Upsert aggregate rows keyed by ``position_hash``."""
+        if not rows:
+            return 0
+        (
+            self._table(STATS)
+            .merge_insert("position_hash")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(_stats_table(rows))
+        )
+        return len(rows)
+
+    def merge_yearly(self, rows: Sequence[OpeningStatsYearlyRow]) -> int:
+        """Upsert per-year rows keyed by ``(position_hash, year)``."""
+        if not rows:
+            return 0
+        (
+            self._table(YEARLY)
+            .merge_insert(["position_hash", "year"])
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(_yearly_table(rows))
+        )
+        return len(rows)
+
+    def merge_moves(self, rows: Sequence[OpeningMoveRow]) -> int:
+        """Upsert continuation rows keyed by ``(position_hash, move_uci)``."""
+        if not rows:
+            return 0
+        (
+            self._table(MOVES)
+            .merge_insert(["position_hash", "move_uci"])
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(_moves_table(rows))
+        )
+        return len(rows)
+
     def node(self, position_hash: int) -> OpeningPositionRow | None:
         rows = (
             self._table(POSITIONS)

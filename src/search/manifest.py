@@ -67,8 +67,8 @@ class BuildManifest:
             raise ValueError("dim must be positive")
         if int(self.checkpoint_step) < 0:
             raise ValueError("checkpoint_step must be non-negative")
-        if int(self.signature_bits) not in (64, 128, 256):
-            raise ValueError("signature_bits must be 64, 128 or 256")
+        if int(self.signature_bits) not in (0, 64, 128, 256):
+            raise ValueError("signature_bits must be 0, 64, 128 or 256")
         if not 0 <= int(self.signature_threshold) <= 255:
             raise ValueError("signature_threshold must be in 0–255")
         if not self.candidate_index:

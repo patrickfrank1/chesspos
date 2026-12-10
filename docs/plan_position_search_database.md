@@ -28,7 +28,7 @@
   the vector path and adds a PGN-derived game/dedup sidecar; the full build
   re-parses PGNs for content hashes, metadata, and dedup.
 
-### Implementation status (2026-12-09)
+### Implementation status (2026-12-10)
 
 Implemented on `feature/position-search-database`:
 
@@ -43,6 +43,15 @@ Implemented on `feature/position-search-database`:
 - Phase 2a/2b: PGN pass-1 scan + dedup planning + games sidecar, pass-2
   position/window ingest with the opening-prefix cut, opening-book tree build
   (+ CLI), and transactional lock/tag/manifest commit with version rollback.
+- Opening ingestion (2026-12-10): `--openings-db` resolves PGN ECO headers to
+  `games.eco_id` (name match first, then code; `eco_source` stays header). Pass
+  2 with `--book-db` writes `opening_occurrences`, `opening_stats`,
+  `opening_stats_yearly` and `opening_moves` for the initial contiguous book
+  prefix and merges them incrementally (weighted Elo, min/max year, per-move
+  counts). BDD coverage: `test/unit/test_opening_ingest.py` plus the new cases
+  in `test/unit/test_ingest_pgn.py`.
+- Float16 manifests record `signature_bits=0` / `signature_threshold=0` (int8
+  keeps 64/128), matching the schema that omits `vector_binary`.
 - U3 analytics: DuckDB `AnalyticsDB` over projected Arrow/Lance tables,
   with grouped aggregate tests.
 - Real 60k-game benchmark: 5.21M positions, 4.79k positions/s end-to-end,
@@ -70,8 +79,10 @@ Still open: the legacy `src/dataset/etl.py` games-sidecar output and the full
 1 B build. The real-data benchmark rejected C 64-bit and selected float16 +
 IVF_PQ 16 (board-level gate passed). The float16/IVF_PQ/M=500 defaults are now
 wired into the schema, stores, CLIs and app (`vector_binary` is no longer
-created for float16). Remaining: the 1 B index-training/query benchmark and the
-window-level recall measurement.
+created for float16). Remaining: the 1 B index-training/query benchmark, the
+window-level recall measurement, and an authoritative `openings` name source
+(the opening ingestion test used PGN headers; `../chessdata` books are
+code-only).
 
 ## 1. Requirements
 
@@ -1951,6 +1962,7 @@ compute=ActorPoolStrategy(...))` is the batch-inference path.
 | `src/search/openings.py` | parse ECO headers; longest-prefix/position-hash derivation; `eco_id` mapping |
 | `src/search/position_hash.py` | polyglot/Zobrist hash for packed boards and move sequences |
 | `src/search/opening_cut.py` | initial-contiguous-book-prefix cut, `book_end_ply`, optional occurrences |
+| `src/search/opening_ingest.py` | derive occurrences/stats/yearly/moves from a game's book prefix; merge into the opening stores |
 | `src/search/opening_book_store.py` | LanceDB stores for `opening_positions`, `opening_occurrences`, `opening_position_vectors`, `opening_position_codes`, `opening_stats`, `opening_stats_yearly`, `opening_moves` |
 | `src/search/analytics.py` | DuckDB/Polars groupbys over the columnar files (U3/U5 fallback) |
 | `src/search/moves.py` | pack/unpack UCI moves (`uint16`) |
@@ -1981,6 +1993,8 @@ compute=ActorPoolStrategy(...))` is the batch-inference path.
   en-passant; packed-board verification; collision sample.
 - `test/unit/test_opening_book_store.py`: book nodes, many-to-many codes,
   stats, yearly stats, continuations.
+- `test/unit/test_opening_ingest.py`: book-prefix observations, continuation
+  edges, aggregate population and incremental stats/yearly/move merges.
 - `test/unit/test_opening_stats_build.py`: aggregation counts/results/score
   against a small hand-checked corpus.
 - `test/unit/test_analytics.py`: DuckDB/Polars filters and groupbys on the

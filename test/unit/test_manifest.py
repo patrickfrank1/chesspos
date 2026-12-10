@@ -235,3 +235,45 @@ def test_batch_tag_name_is_derived_from_the_batch_id():
     with then("it is the documented batch tag"):
         assert tag == "batch-7"
     return
+
+
+def test_a_float16_manifest_can_declare_no_signature():
+    with given("a float16 manifest without a binary signature"):
+        manifest = _manifest(
+            dtype="float16",
+            codec_version="none",
+            scale_sha256="",
+            low_sha256="",
+            signature_bits=0,
+            signature_threshold=0,
+            candidate_index="ivf_pq",
+        )
+
+    with when("it is serialised, parsed back and validated"):
+        restored = BuildManifest.from_dict(manifest.to_dict())
+        validate_manifest(
+            restored,
+            dtype="float16",
+            signature_bits=0,
+            candidate_index="ivf_pq",
+            nprobes=20,
+            rerank_candidates=500,
+        )
+
+    with then("the zero-signature policy is preserved"):
+        assert restored.signature_bits == 0
+        assert restored.signature_threshold == 0
+    return
+
+
+def test_an_unsupported_signature_width_is_rejected():
+    with given("a manifest with a 32-bit signature"):
+        values = {"signature_bits": 32}
+
+    with when("the manifest is constructed"):
+        with pytest.raises(ValueError, match="signature_bits"):
+            _manifest(**values)
+
+    with then("the invalid width is refused"):
+        pass
+    return
