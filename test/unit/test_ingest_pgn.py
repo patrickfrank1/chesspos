@@ -29,7 +29,7 @@ from src.search.ingest import (
 from src.search.memory_store import MemoryPositionStore
 from src.search.opening_book_store import OpeningBookStore
 from src.search.openings_store import OpeningsStore
-from src.search.pgn import scan_pgn
+from src.search.pgn import scan_pgn, scan_pgn_files
 from src.search.schema import (
     OP_ECO_SOURCE_HEADER,
     OP_ECO_SOURCE_UNKNOWN,
@@ -63,6 +63,7 @@ def _write(path: Path, games: list[str]) -> Path:
 def _meta(
     *,
     content: bytes = b"\x01" * 16,
+    n_plies: int = 40,
     white: str = "Alice",
     black: str = "Bob",
     date: dt.date | None = dt.date(2026, 12, 9),
@@ -72,7 +73,7 @@ def _meta(
 ) -> GameMetadata:
     return GameMetadata(
         content_hash=content,
-        n_plies=40,
+        n_plies=n_plies,
         white=white,
         black=black,
         white_elo=2500,
@@ -178,9 +179,9 @@ def test_exact_duplicates_collapse_and_alias():
 
 
 def test_result_mismatch_is_kept_as_an_ambiguous_alias():
-    with given("the same players/date but a different result"):
-        first = _candidate(1, _meta(result="1-0"))
-        second = _candidate(2, _meta(result="1/2-1/2"))
+    with given("a short game with the same players/date but a different result"):
+        first = _candidate(1, _meta(n_plies=10, result="1-0"))
+        second = _candidate(2, _meta(n_plies=10, result="1/2-1/2"))
 
     with when("the batch is planned"):
         plan = plan_dedup([first, second])
@@ -197,9 +198,9 @@ def test_result_mismatch_is_kept_as_an_ambiguous_alias():
 
 
 def test_same_moves_different_players_are_both_kept():
-    with given("one content hash under two different player pairs"):
-        first = _candidate(1, _meta(white="Alice", black="Bob"))
-        second = _candidate(2, _meta(white="Carol", black="Dave"))
+    with given("one short content hash under two different player pairs"):
+        first = _candidate(1, _meta(n_plies=10, white="Alice", black="Bob"))
+        second = _candidate(2, _meta(n_plies=10, white="Carol", black="Dave"))
 
     with when("the batch is planned"):
         plan = plan_dedup([first, second])
@@ -211,9 +212,9 @@ def test_same_moves_different_players_are_both_kept():
 
 
 def test_same_players_far_apart_dates_are_both_kept():
-    with given("a rematch a year later with identical moves"):
-        first = _candidate(1, _meta(date=dt.date(2020, 1, 1)))
-        second = _candidate(2, _meta(date=dt.date(2021, 1, 1)))
+    with given("a short rematch a year later with identical moves"):
+        first = _candidate(1, _meta(n_plies=10, date=dt.date(2020, 1, 1)))
+        second = _candidate(2, _meta(n_plies=10, date=dt.date(2021, 1, 1)))
 
     with when("the batch is planned"):
         plan = plan_dedup([first, second])
@@ -818,4 +819,137 @@ def test_pass2_parallel_workers_match_sequential(tmp_path):
             np.allclose(left.vector, right.vector)
             for left, right in zip(parallel_positions.rows, sequential_positions.rows)
         )
+    return
+
+
+def test_long_same_content_different_players_collapses():
+    with given("a long identical game under two different player pairs"):
+        first = _candidate(1, _meta(n_plies=40, white="Alice", black="Bob"))
+        second = _candidate(2, _meta(n_plies=40, white="Carol", black="Dave"))
+
+    with when("the batch is planned"):
+        plan = plan_dedup([first, second])
+
+    with then("the long content duplicate is aliased as a near duplicate"):
+        assert [candidate.game_id for candidate in plan.accepted] == [1]
+        assert plan.duplicates_near == 1
+        assert plan.duplicates_ambiguous == 0
+        assert plan.aliases[0].canonical_game_id == 1
+        assert plan.aliases[0].reason == 1
+    return
+
+
+def test_long_same_content_different_result_collapses():
+    with given("a long identical game with different results"):
+        first = _candidate(1, _meta(n_plies=40, result="1-0"))
+        second = _candidate(2, _meta(n_plies=40, result="0-1"))
+
+    with when("the batch is planned"):
+        plan = plan_dedup([first, second])
+
+    with then("the content duplicate is aliased as a near duplicate"):
+        assert [candidate.game_id for candidate in plan.accepted] == [1]
+        assert plan.duplicates_near == 1
+        assert plan.duplicates_ambiguous == 0
+    return
+
+
+def test_scan_pgn_files_parallel_matches_sequential(tmp_path):
+    with given("two PGN files with unique games"):
+        first = _write(
+            tmp_path / "first.pgn",
+            [_pgn("1. e4 e5"), _pgn("1. d4 d5", White="Carol", Black="Dave")],
+        )
+        second = _write(
+            tmp_path / "second.pgn",
+            [_pgn("1. c4 e5", White="Eve", Black="Frank")],
+        )
+
+    with when("the files are scanned sequentially and with two workers"):
+        sequential = scan_pgn_files([first, second])
+        parallel = scan_pgn_files([first, second], workers=2)
+
+    with then("the records and counters match"):
+        assert [record.game_id for record in parallel.records] == [
+            record.game_id for record in sequential.records
+        ]
+        assert [record.moves for record in parallel.records] == [
+            record.moves for record in sequential.records
+        ]
+        assert parallel.games_seen == sequential.games_seen
+        assert parallel.empty_games == sequential.empty_games
+        assert parallel.parse_failures == sequential.parse_failures
+    return
+
+
+def test_pass1_parallel_scan_matches_sequential(tmp_path):
+    with given("two PGN files and separate stores"):
+        first = _write(
+            tmp_path / "first.pgn",
+            [_pgn("1. e4 e5"), _pgn("1. d4 d5", White="Carol", Black="Dave")],
+        )
+        second = _write(
+            tmp_path / "second.pgn",
+            [_pgn("1. c4 e5", White="Eve", Black="Frank")],
+        )
+        sequential_games = GamesStore(
+            tmp_path / "sequential", create=True, overwrite=True
+        )
+        sequential_dedup = DedupStore(
+            tmp_path / "sequential", create=True, overwrite=True
+        )
+        parallel_games = GamesStore(tmp_path / "parallel", create=True, overwrite=True)
+        parallel_dedup = DedupStore(tmp_path / "parallel", create=True, overwrite=True)
+
+    with when("pass 1 scans sequentially and in parallel"):
+        sequential = ingest_pass1(
+            [first, second],
+            games_store=sequential_games,
+            dedup_store=sequential_dedup,
+        )
+        parallel = ingest_pass1(
+            [first, second],
+            games_store=parallel_games,
+            dedup_store=parallel_dedup,
+            scan_workers=2,
+        )
+
+    with then("the accepted games and counters match"):
+        assert parallel.stats.games_accepted == sequential.stats.games_accepted
+        assert {record.game_id for record in parallel.accepted} == {
+            record.game_id for record in sequential.accepted
+        }
+        assert parallel_games.count() == sequential_games.count()
+        assert parallel_dedup.count_content() == sequential_dedup.count_content()
+    return
+
+
+def test_ingest_cli_accepts_scan_workers():
+    with given("the ingest CLI arguments"):
+        from src.run.ingest_pgn import parse_args
+
+    with when("a scan worker count is supplied"):
+        args = parse_args(["--pgn", "a.pgn", "--db", "db", "--scan-workers", "8"])
+
+    with then("the count is parsed"):
+        assert args.scan_workers == 8
+    return
+
+
+def test_pgn_scan_sanitizes_out_of_range_elo(tmp_path):
+    with given("a game with implausible Elo values"):
+        path = _write(
+            tmp_path / "sample.pgn",
+            [_pgn("1. e4 e5", WhiteElo="99999", BlackElo="-7")],
+        )
+
+    with when("the game is scanned and converted to a game row"):
+        record = scan_pgn(path).records[0]
+        row = record_to_game_row(record)
+
+    with then("the values are treated as unknown instead of overflowing uint16"):
+        assert record.metadata.white_elo == 0
+        assert record.metadata.black_elo == 0
+        assert row.white_elo == 0
+        assert row.black_elo == 0
     return

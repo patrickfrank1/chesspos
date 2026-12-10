@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -52,9 +54,12 @@ class PgnScan:
 def _int_header(headers: chess.pgn.Headers, key: str) -> int:
     raw = (headers.get(key) or "").strip()
     try:
-        return int(raw)
+        value = int(raw)
     except ValueError:
         return 0
+    if 0 <= value < 2**16:
+        return value
+    return 0
 
 
 def _record(source: str, offset: int, game: chess.pgn.Game) -> GameRecord:
@@ -114,14 +119,36 @@ def scan_pgn(path: str | Path, *, limit: int | None = None) -> PgnScan:
     )
 
 
+def _scan_one(item: tuple[str, int | None]) -> PgnScan:
+    path, limit = item
+    return scan_pgn(path, limit=limit)
+
+
 def scan_pgn_files(
-    paths: Sequence[str | Path], *, limit_per_file: int | None = None
+    paths: Sequence[str | Path],
+    *,
+    limit_per_file: int | None = None,
+    workers: int = 0,
 ) -> PgnScan:
-    """Scan several PGNs and merge their counts and records."""
+    """Scan several PGNs, optionally in parallel worker processes."""
+    string_paths = [str(path) for path in paths]
+    if workers and workers > 1 and len(string_paths) > 1:
+        context = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(
+            max_workers=min(int(workers), len(string_paths)),
+            mp_context=context,
+        ) as pool:
+            scans = list(
+                pool.map(
+                    _scan_one,
+                    [(path, limit_per_file) for path in string_paths],
+                )
+            )
+    else:
+        scans = [scan_pgn(path, limit=limit_per_file) for path in string_paths]
     records: list[GameRecord] = []
     games_seen = empty_games = parse_failures = 0
-    for path in paths:
-        scan = scan_pgn(path, limit=limit_per_file)
+    for scan in scans:
         records.extend(scan.records)
         games_seen += scan.games_seen
         empty_games += scan.empty_games

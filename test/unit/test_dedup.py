@@ -87,7 +87,11 @@ def test_names_match_handles_token_sets_and_containment():
         pairs = [
             ("Carlsen, Magnus", "Magnus Carlsen", True),
             ("Magnus Carlsen", "Magnus Carlsen Jr.", True),
-            ("Carlsen", "Carlsen Magnus", False),
+            ("Carlsen", "Carlsen Magnus", True),
+            ("Le Pen, S", "Le Pen, Steven", True),
+            ("Kosteniuk,A", "Kosteniuk, Alexandra", True),
+            ("Varga,Zo", "Varga, Zoltan", True),
+            ("Smith, John", "Smith, Jane", False),
             ("Carlsen, Magnus", "Nakamura, Hikaru", False),
         ]
 
@@ -165,9 +169,9 @@ def test_exact_metadata_is_an_exact_duplicate():
 
 
 def test_same_moves_with_different_players_are_kept():
-    with given("the same content under two different player pairs"):
-        first = _meta()
-        second = _meta(white="Doe, Jane", black="Roe, Richard")
+    with given("a short game with the same content under two player pairs"):
+        first = _meta(n_plies=10)
+        second = _meta(n_plies=10, white="Doe, Jane", black="Roe, Richard")
 
     with when("the pair is classified"):
         decision = classify_pair(first, second)
@@ -178,9 +182,9 @@ def test_same_moves_with_different_players_are_kept():
 
 
 def test_same_players_far_apart_dates_are_kept():
-    with given("a rematch months later with identical moves"):
-        first = _meta()
-        second = _meta(date=dt.date(2021, 3, 1))
+    with given("a short rematch months later with identical moves"):
+        first = _meta(n_plies=10)
+        second = _meta(n_plies=10, date=dt.date(2021, 3, 1))
 
     with when("the pair is classified"):
         decision = classify_pair(first, second)
@@ -191,9 +195,9 @@ def test_same_players_far_apart_dates_are_kept():
 
 
 def test_same_players_and_date_but_different_results_are_ambiguous():
-    with given("the same moves, players and date but a different result"):
-        first = _meta(result="1-0")
-        second = _meta(result="1/2-1/2")
+    with given("a short game with the same moves but a different result"):
+        first = _meta(n_plies=10, result="1-0")
+        second = _meta(n_plies=10, result="1/2-1/2")
 
     with when("the pair is classified"):
         decision = classify_pair(first, second)
@@ -299,4 +303,49 @@ def test_metadata_rejects_a_malformed_content_hash():
 
     with then("the invalid hash is rejected"):
         pass
+    return
+
+
+def test_long_same_content_is_a_duplicate_regardless_of_metadata():
+    with given("a long identical game with different players, date and result"):
+        first = _meta(n_plies=40)
+        second = _meta(
+            n_plies=40,
+            white="Doe, Jane",
+            black="Roe, Richard",
+            date=dt.date(2021, 3, 1),
+            result="0-1",
+        )
+
+    with when("the pair is classified"):
+        decision = classify_pair(first, second)
+
+    with then("the identical long game is a duplicate"):
+        assert decision is DuplicateDecision.EXACT
+    return
+
+
+def test_long_same_content_with_different_result_is_a_duplicate():
+    with given("a long identical game with a different recorded result"):
+        first = _meta(n_plies=60, result="1-0")
+        second = _meta(n_plies=60, result="1/2-1/2")
+
+    with when("the pair is classified"):
+        decision = classify_pair(first, second)
+
+    with then("the content wins and the game is a duplicate"):
+        assert decision is DuplicateDecision.EXACT
+    return
+
+
+def test_short_same_content_with_initial_names_is_exact():
+    with given("a short game whose player names use initials"):
+        first = _meta(n_plies=12, white="Le Pen, Steven", black="Adrian, Claude")
+        second = _meta(n_plies=12, white="Le Pen,S", black="Adrian,C")
+
+    with when("the pair is classified"):
+        decision = classify_pair(first, second)
+
+    with then("the initial-aware name match keeps it exact"):
+        assert decision is DuplicateDecision.EXACT
     return

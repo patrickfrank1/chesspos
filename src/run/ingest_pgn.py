@@ -44,6 +44,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--write-chunk", type=int, default=50_000)
     parser.add_argument("--window-batch", type=int, default=512)
     parser.add_argument("--window-embed-batch", type=int, default=256)
+    parser.add_argument(
+        "--scan-workers",
+        type=int,
+        default=0,
+        help="parallel pass-1 PGN scan workers (0 = in-process)",
+    )
     parser.add_argument("--batch-id", type=int, default=1)
     parser.add_argument("--checkpoint-step", type=int, default=16000)
     parser.add_argument("--openings-revision", default="unknown")
@@ -114,6 +120,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit_per_file=args.limit_per_file,
             code_ids=code_ids,
             name_ids=name_ids,
+            scan_workers=args.scan_workers,
         )
         stats = pass1.stats
         if args.checkpoint:
@@ -217,7 +224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 embed_batch_size=getattr(embedder, "batch_size", 0),
                 openings_revision=args.openings_revision,
                 book_revision=args.book_revision,
-                dedup_policy_version="v1",
+                dedup_policy_version="v2",
                 content_hash_algorithm="blake2b-128",
                 source_pgns=[
                     {

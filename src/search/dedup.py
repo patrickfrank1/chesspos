@@ -13,6 +13,8 @@ from typing import Iterable, Mapping, Sequence
 
 _NON_WORD = re.compile(r"[^\w\s]")
 
+CONTENT_DUPLICATE_MIN_PLIES = 20
+
 
 class DuplicateDecision(enum.Enum):
     """Outcome of comparing a new game with a canonical candidate."""
@@ -59,7 +61,14 @@ def normalise_name(value: str) -> frozenset[str]:
 
 
 def names_match(first: str, second: str) -> bool:
-    """Apply the player-token rule from the dedup policy."""
+    """Apply the player-token rule from the dedup policy.
+
+    Initials, abbreviations, and truncated first names are accepted when every
+    token of the shorter name matches a token of the longer one, either
+    literally or by one being a prefix of the other. This catches PGN variants
+    such as ``Le Pen,S`` vs ``Le Pen, Steven`` and ``Varga,Zo`` vs
+    ``Varga, Zoltan`` without matching genuinely different first names.
+    """
     left = normalise_name(first)
     right = normalise_name(second)
     if not left or not right:
@@ -70,7 +79,14 @@ def names_match(first: str, second: str) -> bool:
     if len(shared) >= 2 and (left <= right or right <= left):
         return True
     union = left | right
-    return len(shared) / len(union) >= 0.9
+    if len(shared) / len(union) >= 0.9:
+        return True
+    smaller, larger = (left, right) if len(left) <= len(right) else (right, left)
+    return all(
+        token in larger
+        or any(token.startswith(other) or other.startswith(token) for other in larger)
+        for token in smaller
+    )
 
 
 def parse_pgn_date(headers: Mapping[str, str]) -> dt.date | None:
@@ -101,18 +117,27 @@ def results_match(first: str, second: str) -> bool:
 
 
 def classify_pair(first: GameMetadata, second: GameMetadata) -> DuplicateDecision:
-    """Classify two games using the content hash plus the metadata gate."""
+    """Classify two games using the content hash plus the metadata gate.
+
+    A sufficiently long identical move sequence is treated as a duplicate
+    regardless of metadata: real games of that length essentially never repeat
+    move-for-move, and the metadata differences are almost always PGN
+    re-publications, name variants, or OCR/date errors. Short identical games
+    still go through the player/date/result gate.
+    """
     if first.content_hash != second.content_hash:
         return DuplicateDecision.KEEP
     if first.n_plies != second.n_plies:
         return DuplicateDecision.KEEP
+    if first.n_plies >= CONTENT_DUPLICATE_MIN_PLIES:
+        return DuplicateDecision.EXACT
     players = names_match(first.white, second.white) and names_match(
         first.black, second.black
     )
     if not players:
         return DuplicateDecision.KEEP
     if not dates_match(first.date, second.date):
-        # A rematch months later is a real repeated game, not a re-publication.
+        # A short rematch months later is a real repeated game, not a re-publication.
         return DuplicateDecision.KEEP
     if not results_match(first.result, second.result):
         return DuplicateDecision.AMBIGUOUS

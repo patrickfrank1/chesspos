@@ -196,6 +196,7 @@ def ingest_pgns(
     today: dt.date | None = None,
     code_ids: Mapping[str, int] | None = None,
     name_ids: Mapping[tuple[str, str], int] | None = None,
+    scan_workers: int = 0,
 ) -> IngestStats:
     """Run pass 1 and return only the counters."""
     return ingest_pass1(
@@ -206,6 +207,7 @@ def ingest_pgns(
         today=today,
         code_ids=code_ids,
         name_ids=name_ids,
+        scan_workers=scan_workers,
     ).stats
 
 
@@ -227,9 +229,10 @@ def ingest_pass1(
     today: dt.date | None = None,
     code_ids: Mapping[str, int] | None = None,
     name_ids: Mapping[tuple[str, str], int] | None = None,
+    scan_workers: int = 0,
 ) -> IngestPass1Result:
     """Run pass 1: scan, dedup, write games and the dedup projection."""
-    scan = scan_pgn_files(paths, limit_per_file=limit_per_file)
+    scan = scan_pgn_files(paths, limit_per_file=limit_per_file, workers=scan_workers)
     existing = existing_candidates(scan.records, dedup_store, games_store)
     plan = build_plan(scan.records, existing=existing)
     day = today or dt.date.today()
