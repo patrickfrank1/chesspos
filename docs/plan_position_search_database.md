@@ -2234,9 +2234,13 @@ prunes old versions first, because every committed chunk tagged its table
 versions (`batch-N`) and Lance refuses to delete tagged versions; the tags are
 provenance only and never read back, so they are dropped before
 `cleanup_old_versions(delete_unverified=True)`. Small tables are compacted,
-then the position and window indexes are built. Rewriting the ~150 GB
-positions table is opt-in (`--optimize-positions`): its 50 k-row appends are
-already dense (~164 B/row), so compaction buys little for a full rewrite.
+then the position and window indexes are built. The positions table must also
+be compacted (`--optimize-positions`): its 50 k-row appends are dense but
+number one fragment file per append, which reaches ~17 k files and exceeds the
+Hub's 10 000 files-per-directory limit. For the same reason the publish
+deletes the old `position-db-otb/db` folder before uploading the compacted
+tree, and mid-build snapshots are skipped once any table directory crosses
+9 000 files.
 Upload `db/`, `book_db/`, `openings_db/`, and the work logs to
 `patrickfrank1/test` under `position-db-otb/` with three attempts, verify the
 remote file list, then destroy the instance. Any failure stops before
