@@ -2229,11 +2229,18 @@ Flushing per embed batch (192 rows) creates one Lance data file per flush:
 35 k files, ~1.7 MB of block overhead each, and 9.1 KB stored per 154 B row.
 Positions flush at 50 k rows and do not show the effect.
 
-Finish sequence: remove leftover chunk PGNs, run `finalize_db.py` (indexes;
-`--skip-optimize` when free disk is under 120 GB), upload `db/`, `book_db/`,
-`openings_db/`, and the work logs to `patrickfrank1/test` under
-`position-db-otb/` with three attempts, verify the remote file list, then
-destroy the instance. Any failure stops before destruction.
+Finish sequence: remove leftover chunk PGNs, then run `finalize_db.py`. It
+prunes old versions first, because every committed chunk tagged its table
+versions (`batch-N`) and Lance refuses to delete tagged versions; the tags are
+provenance only and never read back, so they are dropped before
+`cleanup_old_versions(delete_unverified=True)`. Small tables are compacted,
+then the position and window indexes are built. Rewriting the ~150 GB
+positions table is opt-in (`--optimize-positions`): its 50 k-row appends are
+already dense (~164 B/row), so compaction buys little for a full rewrite.
+Upload `db/`, `book_db/`, `openings_db/`, and the work logs to
+`patrickfrank1/test` under `position-db-otb/` with three attempts, verify the
+remote file list, then destroy the instance. Any failure stops before
+destruction.
 
 Snapshots upload the same layout every five committed chunks, so a lost pod
 resumes from at most five chunks back.
