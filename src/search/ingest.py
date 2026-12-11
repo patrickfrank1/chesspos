@@ -385,8 +385,8 @@ def ingest_pass2(
     workers: int = 0,
     embed_batch: int = 4096,
     write_chunk: int = 50_000,
-    window_batch: int = 512,
     window_embed_batch: int = 256,
+    window_write_chunk: int = 20_000,
     game_offset: int | None = None,
 ) -> IngestStats:
     """Build position rows and game windows for already-accepted games."""
@@ -482,7 +482,10 @@ def ingest_pass2(
                     continue
                 pending_window_segments.append(window_segments)
                 pending_window_meta.append((record, window, date, year))
-                if len(pending_window_segments) >= window_batch:
+                # Append in large batches: every tiny append becomes its own
+                # Lance data file, and the per-file block overhead dwarfs the
+                # ~154 B row. ``window_batch`` only sizes the embed batch.
+                if len(pending_window_segments) >= window_write_chunk:
                     flush_windows()
 
         if games_store is not None:

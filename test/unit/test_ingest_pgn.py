@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 
@@ -361,6 +362,49 @@ def test_pass2_writes_retained_positions_and_game_windows(tmp_path):
         assert [row.ply for row in positions.rows] == [1, 2, 3]
         game = games.get(record.game_id)
         assert game is not None and game.book_end_ply == 0
+    return
+
+
+class _RecordingWindowStore:
+    """Window store double that records the size of every append."""
+
+    def __init__(self) -> None:
+        self.batches: list[int] = []
+        self.total = 0
+
+    def add(self, rows) -> int:
+        self.batches.append(len(rows))
+        self.total += len(rows)
+        return len(rows)
+
+
+def test_pass2_batches_window_appends_independently_of_embed_batch(tmp_path):
+    with given("four short games producing one window each"):
+        path = _write(
+            tmp_path / "sample.pgn",
+            [
+                _pgn("1. e4 e5 2. Nf3", White=f"White{i}", Black=f"Black{i}")
+                for i in range(4)
+            ],
+        )
+        records = scan_pgn(path).records
+
+    with when("pass 2 runs with a 2-window embed batch and a 3-window write chunk"):
+        store = _RecordingWindowStore()
+        stats = ingest_pass2(
+            records,
+            embedder=_FakeEmbedder(),
+            positions_store=MemoryPositionStore(dim=8),
+            game_windows_store=cast(GameWindowsStore, store),
+            book_hashes=set(),
+            window_embedder=_window_embedder,
+            window_write_chunk=3,
+        )
+
+    with then("windows are appended once per write chunk, not per embed batch"):
+        assert stats.game_windows == 4
+        assert store.total == 4
+        assert store.batches == [3, 1]
     return
 
 
@@ -805,7 +849,7 @@ def test_pass2_parallel_workers_match_sequential(tmp_path):
             workers=2,
             embed_batch=2,
             write_chunk=2,
-            window_batch=2,
+            window_write_chunk=2,
         )
 
     with then("both paths write the same positions and windows"):

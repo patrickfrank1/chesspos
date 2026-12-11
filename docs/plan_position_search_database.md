@@ -2219,10 +2219,15 @@ Polls every 60 s and handles four failure classes, then finishes the run:
 | > 8 failures without progress | stop, leave the pod alive for inspection |
 | build complete | finalize → upload → verify → destroy pod |
 
-Batch ladder (embed / window-embed / window): 1024/128/256 → 768/96/192 →
-512/64/128 → 384/32/96 → 256/32/64. The 12 GB card peaks at ~11.0 GB on the
-positions phase at the 768 rung, so the first OOM steps down immediately
-instead of paying for a second failed 35-minute chunk.
+Batch ladder (embed / window-embed): 1024/128 → 768/96 → 512/64 →
+384/32 → 256/32. The 12 GB card peaks at ~11.0 GB on the positions phase at
+the 768 rung, so the first OOM steps down immediately instead of paying for a
+second failed 35-minute chunk.
+
+Game windows are appended 20 k rows at a time regardless of the embed batch.
+Flushing per embed batch (192 rows) creates one Lance data file per flush:
+35 k files, ~1.7 MB of block overhead each, and 9.1 KB stored per 154 B row.
+Positions flush at 50 k rows and do not show the effect.
 
 Finish sequence: remove leftover chunk PGNs, run `finalize_db.py` (indexes;
 `--skip-optimize` when free disk is under 120 GB), upload `db/`, `book_db/`,

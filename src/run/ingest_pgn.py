@@ -42,7 +42,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--embed-batch", type=int, default=4096)
     parser.add_argument("--write-chunk", type=int, default=50_000)
-    parser.add_argument("--window-batch", type=int, default=512)
+    parser.add_argument(
+        "--window-write-chunk",
+        type=int,
+        default=20_000,
+        help="game windows per Lance append (large batches avoid per-file overhead)",
+    )
     parser.add_argument("--window-embed-batch", type=int, default=256)
     parser.add_argument(
         "--scan-workers",
@@ -167,7 +172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     workers=args.workers,
                     embed_batch=args.embed_batch,
                     write_chunk=args.write_chunk,
-                    window_batch=args.window_batch,
+                    window_write_chunk=args.window_write_chunk,
                     window_embed_batch=args.window_embed_batch,
                     game_offset=game_offset,
                 )
