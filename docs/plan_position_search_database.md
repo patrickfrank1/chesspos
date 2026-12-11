@@ -2176,3 +2176,66 @@ Acceptance: `uv run ruff format && uv run ruff check`, `uv run ty check`,
     IVF_PQ 16, `nprobes=20–40`, M=500, exact float16 rerank. Rationale and
     measurements in §4.3/§6. Gate: real-data recall@10 ≥ 0.975 at M=500; the
     real board-level gate passed (0.980 at nprobes=20, 0.994 at 40).
+
+## 14. Operations: full OTB build
+
+The one-billion-position build runs unattended on a single rented GPU pod
+(RTX 4070 12 GB, 13.4 effective cores, 31.8 GB cgroup, 500 GB disk,
+$0.189/h). These operational scripts live on the pod under `/workspace`, not
+in the repository.
+
+### 14.1 Driver (`/workspace/run_full_ingest.py`)
+
+Reads the PGN once, splits into 100 k-game chunks (10 k-game sub-chunks), and
+runs one `src.run.ingest_pgn` per chunk with `--no-index --no-optimize`. State
+lives in the work dir:
+
+| file | meaning |
+|---|---|
+| `progress.json` | `games_done` / `chunk_index` / `batch_id`; written only after a chunk commits |
+| `pending.json` | in-flight chunk: sub-chunk paths + LanceDB table versions before the chunk |
+| `run.log` | one JSON record per committed chunk (positions, windows, occurrences, rate) |
+
+Resume is two-level. After a process crash, the next run reads `pending.json`,
+restores every table to its recorded version, deletes the chunk files, and
+re-ingests that chunk. After pod loss, the HF snapshot supplies `db/`,
+`book_db/`, `openings_db/`, and `work/progress.json`.
+
+Each chunk runs in its own session with `--chunk-timeout 5400`; on timeout the
+driver kills the whole process group. This matters because a SIGKILL of the
+ingest parent alone leaves `multiprocessing` workers holding the stdout pipe,
+which blocks the driver's `communicate()` forever.
+
+### 14.2 Watchdog (`/workspace/watchdog.py`, under `supervise_watchdog.sh`)
+
+Polls every 60 s and handles four failure classes, then finishes the run:
+
+| condition | action |
+|---|---|
+| driver gone, log has no `all sources complete` | kill leftover workers, restart the chunk |
+| kill leaves orphaned pool workers | killed by process-tree, session, and work-dir scope |
+| no progress for 120 min | kill the build, restart |
+| GPU OOM | step down one batch ladder rung per failure |
+| > 8 failures without progress | stop, leave the pod alive for inspection |
+| build complete | finalize → upload → verify → destroy pod |
+
+Batch ladder (embed / window-embed / window): 1024/128/256 → 768/96/192 →
+512/64/128 → 384/32/96 → 256/32/64. The 12 GB card peaks at ~11.0 GB on the
+positions phase at the 768 rung, so the first OOM steps down immediately
+instead of paying for a second failed 35-minute chunk.
+
+Finish sequence: remove leftover chunk PGNs, run `finalize_db.py` (indexes;
+`--skip-optimize` when free disk is under 120 GB), upload `db/`, `book_db/`,
+`openings_db/`, and the work logs to `patrickfrank1/test` under
+`position-db-otb/` with three attempts, verify the remote file list, then
+destroy the instance. Any failure stops before destruction.
+
+Snapshots upload the same layout every five committed chunks, so a lost pod
+resumes from at most five chunks back.
+
+Successive kill-scoping bugs in this watchdog showed the same root cause: a
+pattern match on `src.run.ingest_pgn` is global, so restarts must scope to the
+driver's session, its descendants, and ingest children whose `--pgn` lies in
+this build's work dir. The sandbox suite (`/workspace/wdtest/wd_selftest.py`)
+covers the OOM ladder, stall give-up, orphan cleanup, session teardown, and a
+foreign-process guard.
