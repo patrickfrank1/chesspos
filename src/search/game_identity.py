@@ -55,8 +55,14 @@ def content_hash(
 
 
 def game_id(headers: Mapping[str, str], content: bytes, *, salt: int = 0) -> int:
-    """Return the content-aware ``uint64`` game id (D17)."""
+    """Return the content-aware ``uint64`` game id (D17).
+
+    The result is part of the id because the dedup policy keeps short games
+    that share moves but disagree on the result; without it those games would
+    collide on a single id key and the games merge would reject the batch.
+    """
     payload = header_identity(headers).encode("utf-8") + bytes(content)
+    payload += b"\x00" + (headers.get("Result") or "").encode("utf-8")
     if salt:
         payload += b"\x00" + str(int(salt)).encode("ascii")
     return int.from_bytes(hashlib.sha1(payload).digest()[:8], "big")

@@ -134,6 +134,35 @@ def test_different_moves_produce_a_different_game_id():
     return
 
 
+def test_same_moves_with_different_result_produce_different_game_ids():
+    with given("identical headers and moves but a different result"):
+        first = _game(_pgn("1. e4 e5", Result="1-0"))
+        second = _game(_pgn("1. e4 e5", Result="0-1"))
+
+    with when("the identities are computed"):
+        first_identity = compute_identity(first)
+        second_identity = compute_identity(second)
+
+    with then("the content matches but the ids stay distinct"):
+        assert first_identity.content_hash == second_identity.content_hash
+        assert first_identity.game_id != second_identity.game_id
+    return
+
+
+def test_same_moves_and_result_keep_the_same_game_id():
+    with given("two games with identical headers, moves and result"):
+        first = _game(_pgn("1. e4 e5", Result="1-0"))
+        second = _game(_pgn("1. e4 e5", Result="1-0"))
+
+    with when("the identities are computed"):
+        first_identity = compute_identity(first)
+        second_identity = compute_identity(second)
+
+    with then("both ids agree"):
+        assert first_identity.game_id == second_identity.game_id
+    return
+
+
 def test_different_start_position_produces_a_different_content_hash():
     with given("the same moves from the standard and a different board"):
         standard = _game(_pgn("1. e4 e5"))
