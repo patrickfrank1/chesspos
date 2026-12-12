@@ -278,6 +278,7 @@ def plan_dedup(
         )
         winner = group[winner_index]
         survivors = [winner]
+        kept_ids = {winner.game_id}
         for index, candidate in enumerate(group):
             if index == winner_index:
                 continue
@@ -313,7 +314,14 @@ def plan_dedup(
                     )
                 )
             else:
+                if candidate.game_id in kept_ids:
+                    # The canonical row belongs to a different game that shares
+                    # these moves, so this copy is not a duplicate of it. It is
+                    # still the same game as an already-kept survivor, and two
+                    # stored rows cannot share one game id.
+                    continue
                 survivors.append(candidate)
+                kept_ids.add(candidate.game_id)
 
         for candidate in survivors:
             match: tuple[DedupCandidate, int] | None = None

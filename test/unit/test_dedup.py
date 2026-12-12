@@ -10,6 +10,7 @@ import pytest
 
 from bdd import given, then, when
 from src.search.dedup import (
+    DedupCandidate,
     DuplicateDecision,
     GameMetadata,
     SortedHashSet,
@@ -20,6 +21,7 @@ from src.search.dedup import (
     names_match,
     normalise_name,
     parse_pgn_date,
+    plan_dedup,
     results_match,
 )
 
@@ -348,4 +350,32 @@ def test_short_same_content_with_initial_names_is_exact():
 
     with then("the initial-aware name match keeps it exact"):
         assert decision is DuplicateDecision.EXACT
+    return
+
+
+def test_identical_candidates_cannot_survive_a_different_canonical():
+    with given("three identical games and a same-content game with other players"):
+        content = b"content-ident-01"
+        identical = [
+            DedupCandidate(game_id=7, metadata=_meta(content=content, n_plies=18))
+            for _ in range(3)
+        ]
+        other = DedupCandidate(
+            game_id=3,
+            metadata=_meta(
+                content=content,
+                n_plies=18,
+                white="Other, Player",
+                black="Second, Player",
+            ),
+        )
+
+    with when("the batch is planned"):
+        plan = plan_dedup([*identical, other])
+
+    with then("no two accepted games share a game id"):
+        ids = [candidate.game_id for candidate in plan.accepted]
+        assert len(ids) == len(set(ids)), ids
+        assert ids.count(7) == 1, ids
+        assert 3 in ids, ids
     return
