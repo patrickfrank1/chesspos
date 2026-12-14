@@ -64,6 +64,7 @@ def make_position_row(
     split: str = "train",
     tokens: np.ndarray | None = None,
     dim: int = 8,
+    position_hash: int = 0,
 ) -> PositionRow:
     if tokens is None:
         tokens = TokenStreamEncoder().encode(chess.Board())
@@ -83,4 +84,5 @@ def make_position_row(
         result=result,
         split=split,
         n_pieces=piece_count(values),
+        position_hash=position_hash,
     )

@@ -79,6 +79,46 @@ def encode_position(tokens: Sequence[int] | np.ndarray) -> bytes:
     return bytes(packed)
 
 
+def encode_positions_batch(
+    segments: Sequence[np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorised equivalent of :func:`encode_position` for a batch.
+
+    Returns ``(packed, piece_counts)`` where ``packed`` is ``(n, 34)`` uint8
+    and ``piece_counts`` is ``(n,)`` uint8. Used by the bulk ingest writer.
+    """
+    values = np.stack([np.asarray(segment, dtype=np.int16) for segment in segments])
+    if values.ndim != 2 or values.shape[1] != SEGMENT_LEN:
+        raise ValueError(
+            f"segments must have shape (n, {SEGMENT_LEN}), got {values.shape}"
+        )
+    squares = values[:, :N_SLOTS]
+    codes = np.zeros((len(values), N_SLOTS), dtype=np.uint8)
+    pieces = (squares >= PIECE_BASE) & (squares < PIECE_BASE + 12)
+    codes[pieces] = (squares[pieces] - PIECE_BASE + 1).astype(np.uint8)
+
+    packed = np.zeros((len(values), POSITION_BYTES), dtype=np.uint8)
+    packed[:, : N_SLOTS // 2] = (codes[:, 0::2] << 4) | codes[:, 1::2]
+
+    flags = (values[:, N_SLOTS] == TURN_WHITE).astype(np.uint8)
+    castle = (values[:, N_SLOTS + 1] - CASTLE_BASE).astype(np.uint8)
+    if np.any(castle > 15):
+        raise ValueError("Expected a CASTLE token")
+    flags |= castle << 1
+    ep = values[:, N_SLOTS + 2].astype(np.int32) - EP_BASE
+    valid_ep = ep > 0
+    ep_square = np.where(
+        ep <= 8,
+        chess.A3 + ep - 1,
+        chess.A6 + ep - 9,
+    ).astype(np.uint8)
+    flags[valid_ep] |= _FLAGS_EP
+    packed[:, POSITION_BYTES - 2] = flags
+    packed[valid_ep, POSITION_BYTES - 1] = ep_square[valid_ep]
+    counts = pieces.sum(axis=1).astype(np.uint8)
+    return packed, counts
+
+
 def decode_position(packed: bytes | bytearray | memoryview) -> np.ndarray:
     """Unpack 34 bytes into a 67-token position segment."""
     payload = bytes(packed)

@@ -155,6 +155,22 @@ class PositionStore(Protocol):
         refine_factor: int | None = None,
         exact: bool = False,
         partitions: Sequence[str] | None = None,
+        candidate_limit: int = 500,
+    ) -> list[PositionHit]: ...
+
+    def find_by_position_hash(
+        self, position_hash: int, *, limit: int = 1000
+    ) -> list[PositionHit]: ...
+
+    def search_codes(
+        self,
+        codes: np.ndarray,
+        *,
+        limit: int,
+        candidate_limit: int = 4000,
+        nprobes: int = 20,
+        filter: PositionFilter | None = None,
+        where: str | None = None,
     ) -> list[PositionHit]: ...
 
     def create_index(

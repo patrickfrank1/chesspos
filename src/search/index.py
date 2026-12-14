@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 from src.dataset.puzzle_variants import split_stream
 from src.dataset.token_stream import PIECE_BASE, TURN_WHITE
 from src.search.codec import encode_position
+from src.search.position_hash import hash_packed
 from src.search.schema import (
     RESULT_TO_CODE,
     UNKNOWN_DATE,
@@ -114,7 +115,8 @@ def index_game_row(row: GameRow, embedder: PositionEmbedder) -> list[PositionRow
             "embedder returned shape "
             f"{vectors.shape}, expected {(len(segments), embedder.dim)}"
         )
-    vectors = _normalize(vectors)
+    if not getattr(embedder, "quantized", False):
+        vectors = _normalize(vectors)
 
     date = row.utc_date or UNKNOWN_DATE
     if date != UNKNOWN_DATE:
@@ -131,10 +133,12 @@ def index_game_row(row: GameRow, embedder: PositionEmbedder) -> list[PositionRow
     positions = []
     for ply, (segment, vector) in enumerate(zip(segments, vectors), start=1):
         tokens = np.asarray(segment, dtype=np.int16)
+        packed_position = encode_position(tokens)
         positions.append(
             PositionRow(
                 vector=vector,
-                packed_position=encode_position(tokens),
+                packed_position=packed_position,
+                position_hash=hash_packed(packed_position),
                 game_id=game_id,
                 ply=_clamp(ply, 16),
                 white_elo=white_elo,
