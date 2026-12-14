@@ -6,19 +6,46 @@ import argparse
 from pathlib import Path
 from typing import Sequence
 
+DEFAULT_DB_ROOT = Path("..") / "chessdata" / "position-db-otb"
+DEFAULT_CHECKPOINT = Path("models") / "best_step16000.pt"
+
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Serve a local web UI for searching a position index"
     )
-    parser.add_argument("--index", required=True, help="Position index directory")
-    parser.add_argument("--checkpoint", required=True, help="Frozen encoder checkpoint")
+    parser.add_argument(
+        "--db-root",
+        default=str(DEFAULT_DB_ROOT),
+        help=(
+            "Production database root containing db/, book_db/, openings_db/ "
+            "and models/ (default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
+        "--index",
+        default=None,
+        help="Position index directory (default: <db-root>/db)",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        default=None,
+        help=f"Frozen encoder checkpoint (default: <db-root>/{DEFAULT_CHECKPOINT})",
+    )
     parser.add_argument("--dtype", choices=("float16", "int8"), default="float16")
     parser.add_argument("--codec-json", default=None)
     parser.add_argument("--nprobes", type=int, default=20)
     parser.add_argument("--candidate-limit", type=int, default=4000)
-    parser.add_argument("--opening-book-db", default=None)
-    parser.add_argument("--openings-db", default=None)
+    parser.add_argument(
+        "--opening-book-db",
+        default=None,
+        help="Opening book/statistics directory (default: <db-root>/book_db)",
+    )
+    parser.add_argument(
+        "--openings-db",
+        default=None,
+        help="ECO/opening dimension directory (default: <db-root>/openings_db)",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--table", default="positions")
@@ -29,7 +56,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Processes used for candidate motif extraction (default: auto)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    root = Path(args.db_root)
+    if args.index is None:
+        args.index = str(root / "db")
+    if args.checkpoint is None:
+        args.checkpoint = str(root / DEFAULT_CHECKPOINT)
+    if args.opening_book_db is None:
+        args.opening_book_db = str(root / "book_db")
+    if args.openings_db is None:
+        args.openings_db = str(root / "openings_db")
+    return args
 
 
 def build_app(args: argparse.Namespace):

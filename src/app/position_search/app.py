@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+import time
 from typing import Sequence
 
 import chess
@@ -97,8 +98,10 @@ def _board_svg(board: chess.Board, size: int) -> str:
     return chess.svg.board(board, size=size)
 
 
-def _game_payload(game: GameHit) -> dict:
+def _game_payload(game: GameHit, *, white: str = "", black: str = "") -> dict:
     payload = game.to_dict()
+    payload["white"] = white
+    payload["black"] = black
     payload["svg"] = _board_svg(decode_board(game.best_position), RESULT_BOARD_SIZE)
     return payload
 
@@ -170,6 +173,7 @@ def create_app(
 
     @app.post("/api/search")
     def search(request: SearchRequest) -> dict:
+        started = time.perf_counter()
         board = _parse_board(request.fen)
         segment = encoder.encode(board)
         reranking = request.motif_strength > 0.0 or request.piece_strength > 0.0
@@ -218,12 +222,29 @@ def create_app(
             )
         else:
             games = group_position_hits(hits, n_games=request.n_games)
+        rows = (
+            fetch_games(games_store, [game.game_id for game in games])
+            if games_store is not None and games
+            else {}
+        )
+        payload_games = []
+        for game in games:
+            row = rows.get(game.game_id)
+            payload_games.append(
+                _game_payload(
+                    game,
+                    white=row.white if row is not None else "",
+                    black=row.black if row is not None else "",
+                )
+            )
+        search_ms = round((time.perf_counter() - started) * 1000.0, 1)
         return {
             "query": {
                 "fen": board.fen(),
                 "svg": _board_svg(board, QUERY_BOARD_SIZE),
             },
-            "games": [_game_payload(game) for game in games],
+            "search_ms": search_ms,
+            "games": payload_games,
         }
 
     @app.get("/api/games/by-position")

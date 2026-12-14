@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from pathlib import Path
 
 import chess
 from fastapi.testclient import TestClient
@@ -129,6 +130,99 @@ def test_search_endpoint_returns_grouped_games_with_boards():
     return
 
 
+def test_search_endpoint_includes_player_names(tmp_path):
+    with given("a games table with the matching game's players"):
+        from src.search.games_store import GamesStore
+        from src.search.moves import pack_moves
+        from src.search.schema import OP_ECO_SOURCE_HEADER, GameRow
+
+        games = GamesStore(tmp_path / "db", create=True, overwrite=True)
+        games.add(
+            [
+                GameRow(
+                    game_id=1,
+                    header_id=1,
+                    content_hash=b"\x01" * 16,
+                    n_plies=2,
+                    dedup_group_size=1,
+                    white="Alice",
+                    black="Bob",
+                    white_elo=2500,
+                    black_elo=2400,
+                    result="1-0",
+                    utc_date=dt.date(2026, 12, 9),
+                    year=2026,
+                    event="Test",
+                    site="Test",
+                    round="1",
+                    eco="C20",
+                    eco_id=1,
+                    eco_source=OP_ECO_SOURCE_HEADER,
+                    book_end_ply=0,
+                    start_fen=None,
+                    moves=tuple(pack_moves(["e2e4", "e7e5"])),
+                    split="train",
+                )
+            ]
+        )
+        store = MemoryPositionStore(dim=8)
+        store.add([make_position_row(game_id=1, ply=1)])
+        client = TestClient(
+            create_app(
+                store=store,
+                embedder=FakeEmbedder(dim=8),
+                games_store=games,
+            )
+        )
+
+    with when("the position is searched"):
+        response = client.post(
+            "/api/search",
+            json={"fen": chess.STARTING_FEN, "n_games": 1, "k": 2},
+        )
+
+    with then("the returned game carries the player names"):
+        assert response.status_code == 200
+        game = response.json()["games"][0]
+        assert game["white"] == "Alice"
+        assert game["black"] == "Bob"
+    return
+
+
+def test_search_endpoint_reports_search_time():
+    with given("the web app"):
+        client, _ = _client()
+
+    with when("the position is searched"):
+        response = client.post(
+            "/api/search",
+            json={"fen": chess.STARTING_FEN, "n_games": 2, "k": 10},
+        )
+
+    with then("the response includes a non-negative search duration"):
+        assert response.status_code == 200
+        search_ms = response.json()["search_ms"]
+        assert isinstance(search_ms, (int, float))
+        assert search_ms >= 0.0
+    return
+
+
+def test_index_page_renders_player_names_and_search_time():
+    with given("the web app"):
+        client, _ = _client()
+
+    with when("the index page is requested"):
+        response = client.get("/")
+
+    with then("the page renders player names and the search duration"):
+        assert response.status_code == 200
+        html = response.text
+        assert 'metaRow("players"' in html
+        assert "search_ms" in html
+        assert "games matched in" in html
+    return
+
+
 def test_search_endpoint_honours_the_game_budget():
     with given("a store with three games"):
         client, _ = _client()
@@ -198,6 +292,60 @@ def test_serve_cli_defaults_to_localhost():
         assert args.host == "127.0.0.1"
         assert args.port == 8000
         assert args.table == "positions"
+    return
+
+
+def test_serve_cli_defaults_to_the_production_database():
+    with given("no explicit serve database arguments"):
+        db_root = Path("..") / "chessdata" / "position-db-otb"
+
+    with when("the arguments are parsed"):
+        args = parse_serve_args([])
+
+    with then("the production database layout is selected"):
+        assert Path(args.index) == db_root / "db"
+        assert Path(args.checkpoint) == db_root / "models" / "best_step16000.pt"
+        assert Path(args.opening_book_db) == db_root / "book_db"
+        assert Path(args.openings_db) == db_root / "openings_db"
+    return
+
+
+def test_serve_cli_derives_the_layout_from_a_database_root():
+    with given("an explicit database root"):
+        db_root = Path("/tmp/position-db")
+
+    with when("the arguments are parsed"):
+        args = parse_serve_args(["--db-root", str(db_root)])
+
+    with then("all stores resolve under that root"):
+        assert Path(args.index) == db_root / "db"
+        assert Path(args.checkpoint) == db_root / "models" / "best_step16000.pt"
+        assert Path(args.opening_book_db) == db_root / "book_db"
+        assert Path(args.openings_db) == db_root / "openings_db"
+    return
+
+
+def test_serve_cli_explicit_paths_override_the_production_defaults():
+    with given("explicit paths for every store"):
+        argv = [
+            "--index",
+            "data/vector/ae-20k",
+            "--checkpoint",
+            "run/last.pt",
+            "--opening-book-db",
+            "custom-book",
+            "--openings-db",
+            "custom-openings",
+        ]
+
+    with when("the arguments are parsed"):
+        args = parse_serve_args(argv)
+
+    with then("the explicit paths win over the production defaults"):
+        assert args.index == "data/vector/ae-20k"
+        assert args.checkpoint == "run/last.pt"
+        assert args.opening_book_db == "custom-book"
+        assert args.openings_db == "custom-openings"
     return
 
 
