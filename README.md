@@ -227,11 +227,14 @@ Notes:
   See [`docs/chess_eval_widget.md`](docs/chess_eval_widget.md) and
   [`docs/attribution.md`](docs/attribution.md).
 
-- Position similarity search over the vector index, with a FEN box, example
-  middlegames, and rendered boards:
+- Position similarity search over the production position database, with a FEN
+  box, example middlegames, and rendered boards:
 
-    uv run python -m src.run.serve_position_search \
-      --index data/vector/ae-20k \
-      --checkpoint data/models/run_ae_20m_100k/last.pt
+    uv run python -m src.run.serve_position_search
+
+  This defaults to `../chessdata/position-db-otb` (`db/`, `book_db/`,
+  `openings_db/`, `models/best_step16000.pt`). Pass `--db-root` to use another
+  database root, or override individual paths with `--index`, `--checkpoint`,
+  `--opening-book-db`, and `--openings-db`.
 
   See [`docs/position_vector_index.md`](docs/position_vector_index.md#web-ui).

@@ -125,11 +125,14 @@ partitioned index to specific tables. `--nprobes`, `--refine-factor` and
 ## Web UI
 
 ```bash
-uv run python -m src.run.serve_position_search \
-  --index data/vector/ae-20k \
-  --checkpoint data/models/run_ae_20m_100k/last.pt
+# Defaults to ../chessdata/position-db-otb:
+#   db/, book_db/, openings_db/, models/best_step16000.pt
+uv run python -m src.run.serve_position_search
 # open http://127.0.0.1:8000
 ```
+
+Pass `--db-root <dir>` to point at another database root, or override individual
+stores with `--index`, `--checkpoint`, `--opening-book-db`, and `--openings-db`.
 
 The page accepts any FEN or one of the built-in examples, searches the index,
 and shows the query board plus one board per matching game. `GET

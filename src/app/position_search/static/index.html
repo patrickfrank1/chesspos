@@ -452,6 +452,9 @@
         body.appendChild(head);
 
         const matches = game.match_count === 1 ? "1 match" : game.match_count + " matches";
+        const white = game.white || "?";
+        const black = game.black || "?";
+        body.appendChild(metaRow("players", white + " vs " + black));
         body.appendChild(metaRow("ply", game.ply + " · " + matches));
         body.appendChild(metaRow("elo", game.white_elo + " / " + game.black_elo));
         body.appendChild(metaRow("game", game.result + " · " + game.year));
@@ -531,6 +534,7 @@
         const k = Number(candidatesSelect.value) || 500;
         const motifLevel = Number(motifStrength.value) || 0;
         const pieceLevel = Number(pieceStrength.value) || 0;
+        const started = performance.now();
         try {
           const response = await fetch("/api/search", {
             method: "POST",
@@ -552,7 +556,14 @@
             return;
           }
           renderResults(payload);
-          setStatus(payload.games.length + " games matched", "ok");
+          const elapsed =
+            typeof payload.search_ms === "number"
+              ? payload.search_ms
+              : performance.now() - started;
+          setStatus(
+            payload.games.length + " games matched in " + elapsed.toFixed(0) + " ms",
+            "ok"
+          );
         } catch (error) {
           setStatus("Network error: " + error.message, "error");
         } finally {
