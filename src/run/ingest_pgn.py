@@ -59,6 +59,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--checkpoint-step", type=int, default=16000)
     parser.add_argument("--openings-revision", default="unknown")
     parser.add_argument("--book-revision", default="unknown")
+    parser.add_argument(
+        "--min-player-elo",
+        type=int,
+        default=None,
+        help="inclusive floor for both players (enables the rating filter)",
+    )
+    parser.add_argument(
+        "--min-top-elo",
+        type=int,
+        default=None,
+        help="inclusive floor for at least one player",
+    )
+    parser.add_argument(
+        "--no-opening-writes",
+        action="store_true",
+        help="use the book for the prefix cut but skip opening table writes",
+    )
     parser.add_argument("--json", action="store_true")
     return parser.parse_args(argv)
 
@@ -88,7 +105,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     from src.search.manifest import BuildManifest
     from src.search.opening_book_store import OpeningBookStore
     from src.search.openings_store import OpeningsStore
+    from src.search.rating_filter import (
+        DEFAULT_MIN_PLAYER_ELO,
+        DEFAULT_MIN_TOP_ELO,
+        RatingFilter,
+    )
     from src.search.vector_codec import load_affine_codec
+
+    rating_filter = None
+    if args.min_player_elo is not None or args.min_top_elo is not None:
+        rating_filter = RatingFilter(
+            min_player_elo=(
+                args.min_player_elo
+                if args.min_player_elo is not None
+                else DEFAULT_MIN_PLAYER_ELO
+            ),
+            min_top_elo=(
+                args.min_top_elo
+                if args.min_top_elo is not None
+                else DEFAULT_MIN_TOP_ELO
+            ),
+        )
 
     code_ids: dict[str, int] = {}
     name_ids: dict[tuple[str, str], int] = {}
@@ -126,6 +163,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             code_ids=code_ids,
             name_ids=name_ids,
             scan_workers=args.scan_workers,
+            rating_filter=rating_filter,
         )
         stats = pass1.stats
         if args.checkpoint:
@@ -168,7 +206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     book_hashes=books,
                     codec=codec,
                     window_codec=codec,
-                    opening_store=book_store,
+                    opening_store=(None if args.no_opening_writes else book_store),
                     workers=args.workers,
                     embed_batch=args.embed_batch,
                     write_chunk=args.write_chunk,
@@ -272,7 +310,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         print(
-            "games_seen={games_seen} empty={empty_games} "
+            "games_seen={games_seen} filtered={rating_filtered} empty={empty_games} "
             "accepted={games_accepted} exact={duplicates_exact} "
             "near={duplicates_near} ambiguous={duplicates_ambiguous} "
             "positions={positions} windows={game_windows}".format(**stats.to_dict())

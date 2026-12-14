@@ -167,6 +167,19 @@ class OpeningBookStore:
     def _table(self, name: str):
         return self._tables[name]
 
+    def reset_tables(self, names: Sequence[str]) -> None:
+        """Replace the named tables with empty tables of the same schema."""
+        schemas = dict(_TABLES)
+        for name in names:
+            schema = schemas[name]()
+            self._tables[name] = self._db.create_table(
+                name,
+                data=schema.empty_table(),
+                schema=schema,
+                mode="overwrite",
+            )
+        return
+
     def add_positions(self, rows: Sequence[OpeningPositionRow]) -> int:
         if not rows:
             return 0
@@ -177,6 +190,22 @@ class OpeningBookStore:
         if not rows:
             return 0
         self._table(OCCURRENCES).add(_occurrences_table(rows))
+        return len(rows)
+
+    def add_occurrences_raw(self, rows: Sequence[tuple[int, int, int]]) -> int:
+        """Append ``(position_hash, game_id, ply)`` tuples without row objects."""
+        if not rows:
+            return 0
+        position_hashes, game_ids, plies = zip(*rows)
+        table = pa.table(
+            {
+                "position_hash": pa.array(position_hashes, pa.uint64()),
+                "game_id": pa.array(game_ids, pa.uint64()),
+                "ply": pa.array(plies, pa.uint16()),
+            },
+            schema=opening_occurrence_schema(),
+        )
+        self._table(OCCURRENCES).add(table)
         return len(rows)
 
     def add_codes(self, rows: Sequence[OpeningPositionCodeRow]) -> int:

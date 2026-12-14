@@ -13,6 +13,7 @@ import chess.pgn
 from src.search.dedup import GameMetadata, parse_pgn_date
 from src.search.game_identity import GameIdentity, compute_identity
 from src.search.openings import EcoHeader, parse_eco_header
+from src.search.rating_filter import RatingFilter
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ class PgnScan:
     games_seen: int = 0
     empty_games: int = 0
     parse_failures: int = 0
+    rating_filtered: int = 0
 
 
 def _int_header(headers: chess.pgn.Headers, key: str) -> int:
@@ -91,11 +93,16 @@ def _record(source: str, offset: int, game: chess.pgn.Game) -> GameRecord:
     )
 
 
-def scan_pgn(path: str | Path, *, limit: int | None = None) -> PgnScan:
+def scan_pgn(
+    path: str | Path,
+    *,
+    limit: int | None = None,
+    rating_filter: RatingFilter | None = None,
+) -> PgnScan:
     """Scan one PGN, skipping header-only blocks and recording byte offsets."""
     source = str(path)
     records: list[GameRecord] = []
-    games_seen = empty_games = parse_failures = 0
+    games_seen = empty_games = parse_failures = rating_filtered = 0
     with Path(path).open("r", encoding="utf-8", errors="ignore") as handle:
         while limit is None or games_seen < limit:
             offset = handle.tell()
@@ -107,6 +114,12 @@ def scan_pgn(path: str | Path, *, limit: int | None = None) -> PgnScan:
             if game is None:
                 break
             games_seen += 1
+            if rating_filter is not None and not rating_filter.accepts(
+                _int_header(game.headers, "WhiteElo"),
+                _int_header(game.headers, "BlackElo"),
+            ):
+                rating_filtered += 1
+                continue
             if not any(game.mainline_moves()):
                 empty_games += 1
                 continue
@@ -116,12 +129,15 @@ def scan_pgn(path: str | Path, *, limit: int | None = None) -> PgnScan:
         games_seen=games_seen,
         empty_games=empty_games,
         parse_failures=parse_failures,
+        rating_filtered=rating_filtered,
     )
 
 
-def _scan_one(item: tuple[str, int | None]) -> PgnScan:
-    path, limit = item
-    return scan_pgn(path, limit=limit)
+def _scan_one(
+    item: tuple[str, int | None, RatingFilter | None],
+) -> PgnScan:
+    path, limit, rating_filter = item
+    return scan_pgn(path, limit=limit, rating_filter=rating_filter)
 
 
 def scan_pgn_files(
@@ -129,6 +145,7 @@ def scan_pgn_files(
     *,
     limit_per_file: int | None = None,
     workers: int = 0,
+    rating_filter: RatingFilter | None = None,
 ) -> PgnScan:
     """Scan several PGNs, optionally in parallel worker processes."""
     string_paths = [str(path) for path in paths]
@@ -141,21 +158,26 @@ def scan_pgn_files(
             scans = list(
                 pool.map(
                     _scan_one,
-                    [(path, limit_per_file) for path in string_paths],
+                    [(path, limit_per_file, rating_filter) for path in string_paths],
                 )
             )
     else:
-        scans = [scan_pgn(path, limit=limit_per_file) for path in string_paths]
+        scans = [
+            scan_pgn(path, limit=limit_per_file, rating_filter=rating_filter)
+            for path in string_paths
+        ]
     records: list[GameRecord] = []
-    games_seen = empty_games = parse_failures = 0
+    games_seen = empty_games = parse_failures = rating_filtered = 0
     for scan in scans:
         records.extend(scan.records)
         games_seen += scan.games_seen
         empty_games += scan.empty_games
         parse_failures += scan.parse_failures
+        rating_filtered += scan.rating_filtered
     return PgnScan(
         records=tuple(records),
         games_seen=games_seen,
         empty_games=empty_games,
         parse_failures=parse_failures,
+        rating_filtered=rating_filtered,
     )

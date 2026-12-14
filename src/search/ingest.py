@@ -33,6 +33,7 @@ from src.search.opening_ingest import opening_observations, write_opening_batch
 from src.search.openings import map_eco_to_id
 from src.search.pgn import GameRecord, scan_pgn_files
 from src.search.position_hash import position_hash
+from src.search.rating_filter import RatingFilter
 from src.search.schema import (
     OP_ECO_SOURCE_HEADER,
     OP_ECO_SOURCE_UNKNOWN,
@@ -59,6 +60,7 @@ class IngestStats:
     duplicates_exact: int
     duplicates_near: int
     duplicates_ambiguous: int
+    rating_filtered: int = 0
     positions: int = 0
     game_windows: int = 0
     opening_occurrences: int = 0
@@ -69,6 +71,7 @@ class IngestStats:
             "empty_games": self.empty_games,
             "parse_failures": self.parse_failures,
             "games_accepted": self.games_accepted,
+            "rating_filtered": self.rating_filtered,
             "same_content_candidates": self.same_content_candidates,
             "duplicates_exact": self.duplicates_exact,
             "duplicates_near": self.duplicates_near,
@@ -197,6 +200,7 @@ def ingest_pgns(
     code_ids: Mapping[str, int] | None = None,
     name_ids: Mapping[tuple[str, str], int] | None = None,
     scan_workers: int = 0,
+    rating_filter: RatingFilter | None = None,
 ) -> IngestStats:
     """Run pass 1 and return only the counters."""
     return ingest_pass1(
@@ -208,6 +212,7 @@ def ingest_pgns(
         code_ids=code_ids,
         name_ids=name_ids,
         scan_workers=scan_workers,
+        rating_filter=rating_filter,
     ).stats
 
 
@@ -230,9 +235,15 @@ def ingest_pass1(
     code_ids: Mapping[str, int] | None = None,
     name_ids: Mapping[tuple[str, str], int] | None = None,
     scan_workers: int = 0,
+    rating_filter: RatingFilter | None = None,
 ) -> IngestPass1Result:
     """Run pass 1: scan, dedup, write games and the dedup projection."""
-    scan = scan_pgn_files(paths, limit_per_file=limit_per_file, workers=scan_workers)
+    scan = scan_pgn_files(
+        paths,
+        limit_per_file=limit_per_file,
+        workers=scan_workers,
+        rating_filter=rating_filter,
+    )
     existing = existing_candidates(scan.records, dedup_store, games_store)
     plan = build_plan(scan.records, existing=existing)
     day = today or dt.date.today()
@@ -283,6 +294,7 @@ def ingest_pass1(
         empty_games=scan.empty_games,
         parse_failures=scan.parse_failures,
         games_accepted=len(plan.accepted),
+        rating_filtered=scan.rating_filtered,
         same_content_candidates=plan.same_content_candidates,
         duplicates_exact=plan.duplicates_exact,
         duplicates_near=plan.duplicates_near,

@@ -997,3 +997,134 @@ def test_pgn_scan_sanitizes_out_of_range_elo(tmp_path):
         assert row.white_elo == 0
         assert row.black_elo == 0
     return
+
+
+def test_pgn_scan_rating_filter_skips_low_rated_games(tmp_path):
+    with given("games around the inclusive 1800/2000 rating thresholds"):
+        path = _write(
+            tmp_path / "ratings.pgn",
+            [
+                _pgn("1. e4", WhiteElo="2000", BlackElo="1800"),
+                _pgn("1. d4", WhiteElo="1999", BlackElo="1999"),
+                _pgn("1. c4", WhiteElo="2500", BlackElo="1799"),
+            ],
+        )
+
+    with when("the file is scanned with the rating filter"):
+        from src.search.rating_filter import RatingFilter
+
+        scan = scan_pgn(path, rating_filter=RatingFilter())
+
+    with then("only the eligible game is returned and the others are counted"):
+        assert scan.games_seen == 3
+        assert scan.rating_filtered == 2
+        assert len(scan.records) == 1
+        assert scan.records[0].metadata.white_elo == 2000
+    return
+
+
+def test_pass1_ingest_applies_the_rating_filter(tmp_path):
+    with given("two low-rated games and one eligible game in a PGN"):
+        path = _write(
+            tmp_path / "ratings.pgn",
+            [
+                _pgn("1. e4 e5", WhiteElo="2000", BlackElo="1800"),
+                _pgn("1. d4 d5", WhiteElo="1999", BlackElo="1999"),
+                _pgn("1. c4 e5", WhiteElo="2500", BlackElo="1799"),
+            ],
+        )
+        games = GamesStore(tmp_path / "db", create=True, overwrite=True)
+        dedup = DedupStore(tmp_path / "db", create=True, overwrite=True)
+
+    with when("pass 1 runs with the default rating filter"):
+        from src.search.rating_filter import RatingFilter
+
+        result = ingest_pass1(
+            [path],
+            games_store=games,
+            dedup_store=dedup,
+            rating_filter=RatingFilter(),
+        )
+
+    with then("only the eligible game is stored"):
+        assert result.stats.games_seen == 3
+        assert result.stats.rating_filtered == 2
+        assert result.stats.games_accepted == 1
+        assert games.count() == 1
+        assert len(result.accepted) == 1
+    return
+
+
+def test_ingest_cli_accepts_rating_and_opening_write_flags():
+    with given("the ingest CLI arguments"):
+        from src.run.ingest_pgn import parse_args
+
+        args = parse_args(
+            [
+                "--pgn",
+                "a.pgn",
+                "--db",
+                "db",
+                "--min-player-elo",
+                "1800",
+                "--min-top-elo",
+                "2000",
+                "--no-opening-writes",
+            ]
+        )
+
+    with then("the flags are exposed"):
+        assert args.min_player_elo == 1800
+        assert args.min_top_elo == 2000
+        assert args.no_opening_writes is True
+    return
+
+
+def test_ingest_cli_rating_filter_reports_skipped_games(tmp_path, capsys):
+    with given("a PGN with one eligible and one ineligible game"):
+        path = _write(
+            tmp_path / "cli_ratings.pgn",
+            [
+                _pgn(
+                    "1. e4 e5",
+                    White="Alice",
+                    Black="Bob",
+                    WhiteElo="2001",
+                    BlackElo="1800",
+                ),
+                _pgn(
+                    "1. d4 d5",
+                    White="Carol",
+                    Black="Dave",
+                    WhiteElo="1999",
+                    BlackElo="1999",
+                ),
+            ],
+        )
+        db = tmp_path / "db"
+
+    with when("the ingest CLI runs with the rating filter"):
+        from src.run.ingest_pgn import main as ingest_main
+
+        code = ingest_main(
+            [
+                "--pgn",
+                str(path),
+                "--db",
+                str(db),
+                "--create",
+                "--min-player-elo",
+                "1800",
+                "--min-top-elo",
+                "2000",
+                "--json",
+            ]
+        )
+
+    with then("the skipped count is reported"):
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 0
+        assert payload["stats"]["games_seen"] == 2
+        assert payload["stats"]["rating_filtered"] == 1
+        assert payload["stats"]["games_accepted"] == 1
+    return

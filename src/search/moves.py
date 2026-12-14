@@ -61,6 +61,21 @@ def unpack_move(code: int) -> str:
     return move.uci()
 
 
+def unpack_move_object(code: int) -> chess.Move:
+    """Unpack one ``uint16`` code directly into a ``chess.Move``."""
+    value = int(code)
+    if value < 0 or value >= 2**16:
+        raise ValueError("move code must fit in uint16")
+    promotion_code = (value >> 12) & _PROMOTION_MASK
+    if promotion_code not in _CODE_TO_PROMOTION:
+        raise ValueError(f"Unknown promotion code {promotion_code}")
+    return chess.Move(
+        value & _FROM_MASK,
+        (value >> 6) & _TO_MASK,
+        promotion=_CODE_TO_PROMOTION[promotion_code],
+    )
+
+
 def pack_moves(moves: Iterable[str]) -> list[int]:
     """Pack a move sequence into ``uint16`` codes."""
     return [pack_move(move) for move in moves]
