@@ -76,6 +76,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="use the book for the prefix cut but skip opening table writes",
     )
+    parser.add_argument(
+        "--compile-model",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override the inference compiler (default: compile on CUDA)",
+    )
     parser.add_argument("--json", action="store_true")
     return parser.parse_args(argv)
 
@@ -171,6 +177,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.checkpoint,
                 device=args.device,
                 batch_size=args.embed_batch,
+                compile_model=args.compile_model,
             )
             codec = None
             if args.codec_json:

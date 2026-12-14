@@ -444,16 +444,25 @@ def ingest_pass2(
         if not pending_window_segments:
             return
         if window_embedder is None:
-            model = getattr(embedder, "model", None)
-            if model is None:
-                raise ValueError("embedder has no model; pass window_embedder")
-            vectors = embed_windows(
-                model,
-                pending_window_segments,
-                getattr(embedder, "device", "cpu"),
-                batch_size=window_embed_batch,
-                bf16=getattr(embedder, "bf16", None),
-            ).numpy()
+            if hasattr(embedder, "embed_windows"):
+                vectors = np.asarray(
+                    embedder.embed_windows(
+                        pending_window_segments,
+                        batch_size=window_embed_batch,
+                    ),
+                    dtype=np.float32,
+                )
+            else:
+                model = getattr(embedder, "model", None)
+                if model is None:
+                    raise ValueError("embedder has no model; pass window_embedder")
+                vectors = embed_windows(
+                    model,
+                    pending_window_segments,
+                    getattr(embedder, "device", "cpu"),
+                    batch_size=window_embed_batch,
+                    bf16=getattr(embedder, "bf16", None),
+                ).numpy()
         else:
             vectors = np.asarray(
                 window_embedder(pending_window_segments), dtype=np.float32

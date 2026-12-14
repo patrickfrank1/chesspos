@@ -12,6 +12,8 @@ import torch
 from src.evaluation.core.embeddings import embed_tokens
 from src.modeling.frozen import embedding_dim
 from src.run.train_puzzle_classifier import load_frozen_encoder
+from src.search.embed_batch import embed_windows as _embed_windows
+from src.search.inference import build_inference_encode_fn
 from src.search.vector_codec import AffineCodec
 
 FEATURE = "native_positions"
@@ -44,6 +46,7 @@ class CheckpointEmbedder:
         device: str | None = None,
         batch_size: int = 256,
         bf16: bool | None = None,
+        compile_model: bool | None = None,
     ) -> None:
         self.checkpoint = str(checkpoint)
         self.device = torch.device(
@@ -51,7 +54,13 @@ class CheckpointEmbedder:
         )
         self.batch_size = batch_size
         self.bf16 = bf16
+        if compile_model is None:
+            compile_model = self.device.type == "cuda"
+        self.compile_model = bool(compile_model)
         self.model = load_frozen_encoder(self.checkpoint, self.device)
+        self.encode_fn = build_inference_encode_fn(
+            self.model, compile_model=self.compile_model
+        )
         self.dim = embedding_dim(self.model, FEATURE)
         self.vocab_size = int(getattr(self.model.config, "vocab_size", 0)) or None
         return
@@ -66,6 +75,26 @@ class CheckpointEmbedder:
             self.device,
             batch_size=self.batch_size,
             bf16=self.bf16,
+            encode_fn=self.encode_fn,
+        )
+        return vectors.numpy().astype(np.float32)
+
+    def embed_windows(
+        self,
+        windows: Sequence[Sequence[np.ndarray]],
+        *,
+        batch_size: int = 256,
+    ) -> np.ndarray:
+        windows = list(windows)
+        if not windows:
+            return np.zeros((0, self.dim), dtype=np.float32)
+        vectors = _embed_windows(
+            self.model,
+            windows,
+            self.device,
+            batch_size=batch_size,
+            bf16=self.bf16,
+            encode_fn=self.encode_fn,
         )
         return vectors.numpy().astype(np.float32)
 
@@ -89,7 +118,27 @@ class QuantizingEmbedder:
         self.device = getattr(base, "device", "cpu")
         self.batch_size = getattr(base, "batch_size", 256)
         self.bf16 = getattr(base, "bf16", None)
+        self.encode_fn = getattr(base, "encode_fn", None)
         return
+
+    def embed_windows(
+        self,
+        windows: Sequence[Sequence[np.ndarray]],
+        *,
+        batch_size: int = 256,
+    ) -> np.ndarray:
+        windows = list(windows)
+        if not windows:
+            return np.zeros((0, self.dim), dtype=np.float32)
+        vectors = _embed_windows(
+            self.model,
+            windows,
+            self.device,
+            batch_size=batch_size,
+            bf16=self.bf16,
+            encode_fn=self.encode_fn,
+        )
+        return vectors.numpy().astype(np.float32)
 
     def embed(self, segments: Sequence[np.ndarray]) -> np.ndarray:
         vectors = self.base.embed(segments)

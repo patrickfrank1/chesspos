@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Sequence, cast
+from typing import Callable, Sequence, cast
 
 import numpy as np
 import torch
@@ -8,6 +8,11 @@ import torch
 from src.modeling.interfaces import EmbeddingEncoder
 
 from src.training.window_dataset import CLS, PAD, SEP
+
+EncodeFn = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, torch.Tensor],
+]
 
 
 def collate_segments(segments: Sequence[np.ndarray]) -> dict[str, torch.Tensor]:
@@ -28,7 +33,7 @@ def collate_segments(segments: Sequence[np.ndarray]) -> dict[str, torch.Tensor]:
     }
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def embed_tokens(
     model: torch.nn.Module,
     segments: Sequence[np.ndarray],
@@ -36,10 +41,12 @@ def embed_tokens(
     *,
     batch_size: int = 256,
     bf16: bool | None = None,
+    encode_fn: EncodeFn | None = None,
 ) -> torch.Tensor:
     """Embed segments into L2-normalized CPU float32 vectors."""
     device = torch.device(device) if isinstance(device, str) else device
     encoder = cast(EmbeddingEncoder, model)
+    embed_call = encode_fn if encode_fn is not None else encoder.embed
     segments = list(segments)
     if not segments:
         return torch.zeros((0, 0), dtype=torch.float32)
@@ -58,10 +65,10 @@ def embed_tokens(
             with torch.autocast(
                 device_type=device.type, dtype=torch.bfloat16, enabled=enabled
             ):
-                pooled, _ = encoder.embed(
+                pooled, _ = embed_call(
                     batch["tokens"],
                     batch["segment_ids"],
-                    padding_mask=batch["padding_mask"],
+                    batch["padding_mask"],
                 )
             vectors.append(pooled[:, 0, :].float().cpu())
     finally:

@@ -53,6 +53,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--exact", action="store_true")
     parser.add_argument("--partitions", nargs="*", default=None)
     parser.add_argument("--device", default=None)
+    parser.add_argument(
+        "--compile-model",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override the inference compiler (default: compile on CUDA)",
+    )
     parser.add_argument("--table", default="positions")
     parser.add_argument("--json", action="store_true")
     return parser.parse_args(argv)
@@ -208,7 +214,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     from src.search.factory import open_position_store
     from src.search.vector_codec import load_affine_codec
 
-    embedder = CheckpointEmbedder(args.checkpoint, device=args.device)
+    embedder = CheckpointEmbedder(
+        args.checkpoint,
+        device=args.device,
+        compile_model=args.compile_model,
+    )
     codec = None
     if args.dtype == "int8":
         if not args.codec_json:

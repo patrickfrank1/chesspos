@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Sequence, cast
+from typing import Callable, Sequence, cast
 
 import numpy as np
 import torch
 
 from src.modeling.interfaces import EmbeddingEncoder
 from src.training.window_dataset import CLS, PAD, SEP
+
+EncodeFn = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, torch.Tensor],
+]
 
 
 def collate_windows(
@@ -42,7 +47,7 @@ def collate_windows(
     }
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def embed_windows(
     model: torch.nn.Module,
     windows: Sequence[Sequence[np.ndarray]],
@@ -50,10 +55,12 @@ def embed_windows(
     *,
     batch_size: int = 256,
     bf16: bool | None = None,
+    encode_fn: EncodeFn | None = None,
 ) -> torch.Tensor:
     """Embed each game window into one L2-normalized float32 vector."""
     device = torch.device(device) if isinstance(device, str) else device
     encoder = cast(EmbeddingEncoder, model)
+    embed_call = encode_fn if encode_fn is not None else encoder.embed
     windows = list(windows)
     if not windows:
         return torch.zeros((0, 0), dtype=torch.float32)
@@ -72,10 +79,10 @@ def embed_windows(
             with torch.autocast(
                 device_type=device.type, dtype=torch.bfloat16, enabled=enabled
             ):
-                pooled, _ = encoder.embed(
+                pooled, _ = embed_call(
                     batch["tokens"],
                     batch["segment_ids"],
-                    padding_mask=batch["padding_mask"],
+                    batch["padding_mask"],
                 )
             vectors.append(pooled[:, 0, :].float().cpu())
     finally:

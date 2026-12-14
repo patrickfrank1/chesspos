@@ -51,6 +51,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--table", default="positions")
     parser.add_argument("--device", default=None)
     parser.add_argument(
+        "--compile-model",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override the inference compiler (default: compile on CUDA)",
+    )
+    parser.add_argument(
         "--motif-workers",
         type=int,
         default=None,
@@ -75,7 +81,11 @@ def build_app(args: argparse.Namespace):
     from src.search.vector_codec import load_affine_codec
     from src.app.position_search.app import create_app
 
-    embedder = CheckpointEmbedder(args.checkpoint, device=args.device)
+    embedder = CheckpointEmbedder(
+        args.checkpoint,
+        device=args.device,
+        compile_model=args.compile_model,
+    )
     codec = None
     if args.dtype == "int8":
         if not args.codec_json:
