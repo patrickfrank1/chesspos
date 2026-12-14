@@ -95,6 +95,7 @@ def record_to_game_row(
     dedup_group_size: int = 1,
     code_ids: Mapping[str, int] | None = None,
     name_ids: Mapping[tuple[str, str], int] | None = None,
+    book_end_ply: int = 0,
 ) -> GameRow:
     """Convert a pass-1 record into the ``games`` row shape."""
     date = record.metadata.date or UNKNOWN_DATE
@@ -127,7 +128,7 @@ def record_to_game_row(
         eco=eco,
         eco_id=eco_id,
         eco_source=OP_ECO_SOURCE_HEADER if eco else OP_ECO_SOURCE_UNKNOWN,
-        book_end_ply=0,
+        book_end_ply=int(book_end_ply),
         start_fen=record.start_fen,
         moves=tuple(pack_moves(record.moves)),
         split=split_for_game(record.game_id),
@@ -225,19 +226,31 @@ class IngestPass1Result:
     plan: DedupPlan
 
 
-def ingest_pass1(
+def book_end_ply_for_record(record: GameRecord, book_hashes: set[int]) -> int:
+    """Replay only the leading book prefix of a record and return its length."""
+    if not book_hashes:
+        return 0
+    board = chess.Board(record.start_fen) if record.start_fen else chess.Board()
+    count = 0
+    for uci in record.moves:
+        board.push_uci(uci)
+        if position_hash(board) in book_hashes:
+            count += 1
+        else:
+            break
+    return count
+
+
+def prepare_pass1(
     paths: Sequence[str | Path],
     *,
     games_store: GamesStore,
     dedup_store: DedupStore,
     limit_per_file: int | None = None,
-    today: dt.date | None = None,
-    code_ids: Mapping[str, int] | None = None,
-    name_ids: Mapping[tuple[str, str], int] | None = None,
     scan_workers: int = 0,
     rating_filter: RatingFilter | None = None,
 ) -> IngestPass1Result:
-    """Run pass 1: scan, dedup, write games and the dedup projection."""
+    """Scan and plan pass 1 without writing any database rows."""
     scan = scan_pgn_files(
         paths,
         limit_per_file=limit_per_file,
@@ -246,19 +259,52 @@ def ingest_pass1(
     )
     existing = existing_candidates(scan.records, dedup_store, games_store)
     plan = build_plan(scan.records, existing=existing)
-    day = today or dt.date.today()
-
     records_by_id = {record.game_id: record for record in scan.records}
+    stats = IngestStats(
+        games_seen=scan.games_seen,
+        empty_games=scan.empty_games,
+        parse_failures=scan.parse_failures,
+        games_accepted=len(plan.accepted),
+        rating_filtered=scan.rating_filtered,
+        same_content_candidates=plan.same_content_candidates,
+        duplicates_exact=plan.duplicates_exact,
+        duplicates_near=plan.duplicates_near,
+        duplicates_ambiguous=plan.duplicates_ambiguous,
+    )
+    accepted = tuple(records_by_id[candidate.game_id] for candidate in plan.accepted)
+    return IngestPass1Result(stats=stats, accepted=accepted, plan=plan)
+
+
+def write_pass1(
+    result: IngestPass1Result,
+    *,
+    games_store: GamesStore,
+    dedup_store: DedupStore,
+    today: dt.date | None = None,
+    code_ids: Mapping[str, int] | None = None,
+    name_ids: Mapping[tuple[str, str], int] | None = None,
+    book_hashes: set[int] | None = None,
+) -> IngestStats:
+    """Write a previously prepared pass-1 plan to the dedup/games tables."""
+    day = today or dt.date.today()
+    plan = result.plan
+    records_by_id = {record.game_id: record for record in result.accepted}
     alias_counts = Counter(alias.canonical_game_id for alias in plan.aliases)
-    rows = [
-        record_to_game_row(
-            records_by_id[candidate.game_id],
-            dedup_group_size=1 + alias_counts.get(candidate.game_id, 0),
-            code_ids=code_ids,
-            name_ids=name_ids,
+    rows = []
+    for candidate in plan.accepted:
+        record = records_by_id[candidate.game_id]
+        book_end_ply = (
+            book_end_ply_for_record(record, book_hashes) if book_hashes else 0
         )
-        for candidate in plan.accepted
-    ]
+        rows.append(
+            record_to_game_row(
+                record,
+                dedup_group_size=1 + alias_counts.get(candidate.game_id, 0),
+                code_ids=code_ids,
+                name_ids=name_ids,
+                book_end_ply=book_end_ply,
+            )
+        )
     games_store.add(rows)
 
     content_rows = []
@@ -288,20 +334,41 @@ def ingest_pass1(
         for alias in plan.aliases
     ]
     dedup_store.add_alias(alias_rows)
+    return result.stats
 
-    stats = IngestStats(
-        games_seen=scan.games_seen,
-        empty_games=scan.empty_games,
-        parse_failures=scan.parse_failures,
-        games_accepted=len(plan.accepted),
-        rating_filtered=scan.rating_filtered,
-        same_content_candidates=plan.same_content_candidates,
-        duplicates_exact=plan.duplicates_exact,
-        duplicates_near=plan.duplicates_near,
-        duplicates_ambiguous=plan.duplicates_ambiguous,
+
+def ingest_pass1(
+    paths: Sequence[str | Path],
+    *,
+    games_store: GamesStore,
+    dedup_store: DedupStore,
+    limit_per_file: int | None = None,
+    today: dt.date | None = None,
+    code_ids: Mapping[str, int] | None = None,
+    name_ids: Mapping[tuple[str, str], int] | None = None,
+    scan_workers: int = 0,
+    rating_filter: RatingFilter | None = None,
+    book_hashes: set[int] | None = None,
+) -> IngestPass1Result:
+    """Run pass 1: scan, dedup, write games and the dedup projection."""
+    result = prepare_pass1(
+        paths,
+        games_store=games_store,
+        dedup_store=dedup_store,
+        limit_per_file=limit_per_file,
+        scan_workers=scan_workers,
+        rating_filter=rating_filter,
     )
-    accepted = tuple(records_by_id[candidate.game_id] for candidate in plan.accepted)
-    return IngestPass1Result(stats=stats, accepted=accepted, plan=plan)
+    write_pass1(
+        result,
+        games_store=games_store,
+        dedup_store=dedup_store,
+        today=today,
+        code_ids=code_ids,
+        name_ids=name_ids,
+        book_hashes=book_hashes,
+    )
+    return result
 
 
 def record_segments(record: GameRecord) -> tuple[list[np.ndarray], list[int]]:

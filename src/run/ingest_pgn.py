@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import pickle
 from pathlib import Path
 from typing import Sequence
 
@@ -14,8 +15,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Import PGN games into the position-search database"
     )
-    parser.add_argument("--pgn", action="append", required=True)
+    parser.add_argument("--pgn", action="append", default=[])
     parser.add_argument("--db", required=True)
+    parser.add_argument(
+        "--prepare-pass1",
+        action="store_true",
+        help="scan and plan pass 1 into --pass1-results-out without writing DB rows",
+    )
+    parser.add_argument("--pass1-results-out", default=None)
+    parser.add_argument(
+        "--prepared-pass1",
+        default=None,
+        help="load a prepared pass-1 pickle and commit it before pass 2",
+    )
+    parser.add_argument(
+        "--pass1-marker",
+        default=None,
+        help="write this marker after prepared pass-1 rows are committed",
+    )
     parser.add_argument("--create", action="store_true")
     parser.add_argument("--limit-per-file", type=int, default=None)
     parser.add_argument("--checkpoint", default=None)
@@ -83,7 +100,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="override the inference compiler (default: compile on CUDA)",
     )
     parser.add_argument("--json", action="store_true")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.prepare_pass1:
+        if not args.pass1_results_out:
+            parser.error("--prepare-pass1 requires --pass1-results-out")
+        if not args.pgn:
+            parser.error("--prepare-pass1 requires --pgn")
+        if args.prepared_pass1:
+            parser.error("--prepare-pass1 and --prepared-pass1 are exclusive")
+    elif args.pass1_results_out:
+        parser.error("--pass1-results-out requires --prepare-pass1")
+    elif args.prepared_pass1:
+        pass
+    elif not args.pgn:
+        parser.error("--pgn is required unless --prepared-pass1 is given")
+    return args
 
 
 def _combined_stats(pass1, pass2):
@@ -106,7 +137,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     from src.search.embedder import CheckpointEmbedder, QuantizingEmbedder, file_sha256
     from src.search.game_windows_store import GameWindowsStore
     from src.search.games_store import GamesStore
-    from src.search.ingest import ingest_pass1, ingest_pass2
+    from src.search.ingest import (
+        ingest_pass2,
+        prepare_pass1,
+        write_pass1,
+    )
     from src.search.lancedb_store import LancePositionStore
     from src.search.manifest import BuildManifest
     from src.search.opening_book_store import OpeningBookStore
@@ -159,18 +194,69 @@ def main(argv: Sequence[str] | None = None) -> int:
     positions = None
     windows = None
     committed = None
+    book_store = None
     try:
+        books: set[int] = set()
+        if args.book_db:
+            book_store = OpeningBookStore(args.book_db, create=False)
+            books = book_store.position_hashes()
+        if args.prepare_pass1:
+            prepared = prepare_pass1(
+                [Path(path) for path in args.pgn],
+                games_store=games,
+                dedup_store=dedup,
+                limit_per_file=args.limit_per_file,
+                scan_workers=args.scan_workers,
+                rating_filter=rating_filter,
+            )
+            output = Path(args.pass1_results_out)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            temporary = output.with_suffix(output.suffix + ".tmp")
+            with temporary.open("wb") as handle:
+                pickle.dump(prepared, handle, protocol=pickle.HIGHEST_PROTOCOL)
+            temporary.replace(output)
+            payload = {"stats": prepared.stats.to_dict()}
+            if args.json:
+                print(json.dumps(payload, indent=2, sort_keys=True))
+            else:
+                print(f"prepared games_accepted={len(prepared.accepted)}")
+            return 0
         game_offset = games.count()
-        pass1 = ingest_pass1(
-            [Path(path) for path in args.pgn],
-            games_store=games,
-            dedup_store=dedup,
-            limit_per_file=args.limit_per_file,
-            code_ids=code_ids,
-            name_ids=name_ids,
-            scan_workers=args.scan_workers,
-            rating_filter=rating_filter,
-        )
+        if args.prepared_pass1:
+            with Path(args.prepared_pass1).open("rb") as handle:
+                pass1 = pickle.load(handle)
+            write_pass1(
+                pass1,
+                games_store=games,
+                dedup_store=dedup,
+                code_ids=code_ids,
+                name_ids=name_ids,
+                book_hashes=books,
+            )
+            if args.pass1_marker:
+                marker = Path(args.pass1_marker)
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                temporary = marker.with_suffix(marker.suffix + ".tmp")
+                temporary.write_text("ready\n", encoding="utf-8")
+                temporary.replace(marker)
+        else:
+            pass1 = prepare_pass1(
+                [Path(path) for path in args.pgn],
+                games_store=games,
+                dedup_store=dedup,
+                limit_per_file=args.limit_per_file,
+                scan_workers=args.scan_workers,
+                rating_filter=rating_filter,
+            )
+            write_pass1(
+                pass1,
+                games_store=games,
+                dedup_store=dedup,
+                code_ids=code_ids,
+                name_ids=name_ids,
+                book_hashes=books,
+            )
+        prepared_mode = bool(args.prepared_pass1)
         stats = pass1.stats
         if args.checkpoint:
             embedder = CheckpointEmbedder(
@@ -198,34 +284,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                     codec=codec,
                     create=args.create and "game_windows" not in existing,
                 )
-            books = set()
-            book_store = None
-            if args.book_db:
-                book_store = OpeningBookStore(args.book_db, create=False)
-                books = book_store.position_hashes()
-            try:
-                pass2 = ingest_pass2(
-                    pass1.accepted,
-                    embedder=embedder,
-                    positions_store=positions,
-                    game_windows_store=windows,
-                    games_store=games,
-                    book_hashes=books,
-                    codec=codec,
-                    window_codec=codec,
-                    opening_store=(None if args.no_opening_writes else book_store),
-                    workers=args.workers,
-                    embed_batch=args.embed_batch,
-                    write_chunk=args.write_chunk,
-                    window_write_chunk=args.window_write_chunk,
-                    window_embed_batch=args.window_embed_batch,
-                    game_offset=game_offset,
-                )
-                if book_store is not None and not args.no_optimize:
-                    book_store.optimize()
-            finally:
-                if book_store is not None:
-                    book_store.close()
+            pass2 = ingest_pass2(
+                pass1.accepted,
+                embedder=embedder,
+                positions_store=positions,
+                game_windows_store=windows,
+                games_store=None if prepared_mode else games,
+                book_hashes=books,
+                codec=codec,
+                window_codec=codec,
+                opening_store=(None if args.no_opening_writes else book_store),
+                workers=args.workers,
+                embed_batch=args.embed_batch,
+                write_chunk=args.write_chunk,
+                window_write_chunk=args.window_write_chunk,
+                window_embed_batch=args.window_embed_batch,
+                game_offset=None if prepared_mode else game_offset,
+            )
+            if book_store is not None and not args.no_optimize:
+                book_store.optimize()
             stats = _combined_stats(pass1.stats, pass2)
             if not args.no_index:
                 if dtype == "int8":
@@ -303,6 +380,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             committed = commit_batch(db_path, manifest, table_names)
     finally:
+        if book_store is not None:
+            book_store.close()
         games.close()
         dedup.close()
         if positions is not None:
