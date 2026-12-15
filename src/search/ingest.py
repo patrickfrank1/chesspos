@@ -61,6 +61,7 @@ class IngestStats:
     duplicates_near: int
     duplicates_ambiguous: int
     rating_filtered: int = 0
+    invalid_games: int = 0
     positions: int = 0
     game_windows: int = 0
     opening_occurrences: int = 0
@@ -72,6 +73,7 @@ class IngestStats:
             "parse_failures": self.parse_failures,
             "games_accepted": self.games_accepted,
             "rating_filtered": self.rating_filtered,
+            "invalid_games": self.invalid_games,
             "same_content_candidates": self.same_content_candidates,
             "duplicates_exact": self.duplicates_exact,
             "duplicates_near": self.duplicates_near,
@@ -266,6 +268,7 @@ def prepare_pass1(
         parse_failures=scan.parse_failures,
         games_accepted=len(plan.accepted),
         rating_filtered=scan.rating_filtered,
+        invalid_games=scan.invalid_games,
         same_content_candidates=plan.same_content_candidates,
         duplicates_exact=plan.duplicates_exact,
         duplicates_near=plan.duplicates_near,

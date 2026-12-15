@@ -1128,3 +1128,38 @@ def test_ingest_cli_rating_filter_reports_skipped_games(tmp_path, capsys):
         assert payload["stats"]["rating_filtered"] == 1
         assert payload["stats"]["games_accepted"] == 1
     return
+
+
+def test_pgn_scan_skips_unsupported_variants(tmp_path):
+    with given("a standard game and a Chess960 game"):
+        path = _write(
+            tmp_path / "variants.pgn",
+            [
+                _pgn("1. e4 e5 2. Nf3 Nc6"),
+                _pgn("1. d4 d5 2. c4 e6", Variant="Chess960"),
+            ],
+        )
+
+    with when("the file is scanned"):
+        scan = scan_pgn(path)
+
+    with then("only the standard game is returned and the variant is counted"):
+        assert scan.games_seen == 2
+        assert scan.invalid_games == 1
+        assert len(scan.records) == 1
+        assert scan.records[0].headers.get("Variant") is None
+    return
+
+
+def test_moves_replayable_rejects_illegal_uci_sequences():
+    with given("valid and illegal UCI move sequences"):
+        from src.search.pgn import moves_replayable
+
+    with when("replayability is checked on a standard board"):
+        valid = moves_replayable(None, ("e2e4", "e7e5"))
+        illegal = moves_replayable(None, ("e2e5",))
+
+    with then("only the legal sequence is accepted"):
+        assert valid is True
+        assert illegal is False
+    return

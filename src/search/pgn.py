@@ -51,6 +51,7 @@ class PgnScan:
     empty_games: int = 0
     parse_failures: int = 0
     rating_filtered: int = 0
+    invalid_games: int = 0
 
 
 def _int_header(headers: chess.pgn.Headers, key: str) -> int:
@@ -62,6 +63,22 @@ def _int_header(headers: chess.pgn.Headers, key: str) -> int:
     if 0 <= value < 2**16:
         return value
     return 0
+
+
+def _supported_variant(headers: chess.pgn.Headers) -> bool:
+    variant = (headers.get("Variant") or "").strip().casefold()
+    return variant in ("", "standard", "from position", "chess")
+
+
+def moves_replayable(start_fen: str | None, moves: Sequence[str]) -> bool:
+    """Return whether UCI moves replay on a standard python-chess board."""
+    try:
+        board = chess.Board(start_fen) if start_fen else chess.Board()
+        for uci in moves:
+            board.push_uci(uci)
+    except (chess.IllegalMoveError, ValueError, AssertionError):
+        return False
+    return True
 
 
 def _record(source: str, offset: int, game: chess.pgn.Game) -> GameRecord:
@@ -102,7 +119,7 @@ def scan_pgn(
     """Scan one PGN, skipping header-only blocks and recording byte offsets."""
     source = str(path)
     records: list[GameRecord] = []
-    games_seen = empty_games = parse_failures = rating_filtered = 0
+    games_seen = empty_games = parse_failures = rating_filtered = invalid_games = 0
     with Path(path).open("r", encoding="utf-8", errors="ignore") as handle:
         while limit is None or games_seen < limit:
             offset = handle.tell()
@@ -120,16 +137,28 @@ def scan_pgn(
             ):
                 rating_filtered += 1
                 continue
+            if not _supported_variant(game.headers):
+                invalid_games += 1
+                continue
             if not any(game.mainline_moves()):
                 empty_games += 1
                 continue
-            records.append(_record(source, offset, game))
+            try:
+                record = _record(source, offset, game)
+            except (ValueError, IndexError, AssertionError):
+                parse_failures += 1
+                continue
+            if not moves_replayable(record.start_fen, record.moves):
+                invalid_games += 1
+                continue
+            records.append(record)
     return PgnScan(
         records=tuple(records),
         games_seen=games_seen,
         empty_games=empty_games,
         parse_failures=parse_failures,
         rating_filtered=rating_filtered,
+        invalid_games=invalid_games,
     )
 
 
@@ -167,17 +196,19 @@ def scan_pgn_files(
             for path in string_paths
         ]
     records: list[GameRecord] = []
-    games_seen = empty_games = parse_failures = rating_filtered = 0
+    games_seen = empty_games = parse_failures = rating_filtered = invalid_games = 0
     for scan in scans:
         records.extend(scan.records)
         games_seen += scan.games_seen
         empty_games += scan.empty_games
         parse_failures += scan.parse_failures
         rating_filtered += scan.rating_filtered
+        invalid_games += scan.invalid_games
     return PgnScan(
         records=tuple(records),
         games_seen=games_seen,
         empty_games=empty_games,
         parse_failures=parse_failures,
         rating_filtered=rating_filtered,
+        invalid_games=invalid_games,
     )
