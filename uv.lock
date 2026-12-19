@@ -549,6 +549,7 @@ dependencies = [
     { name = "numba" },
     { name = "numpy" },
     { name = "ray", extra = ["data", "default"] },
+    { name = "scikit-learn" },
     { name = "uvicorn" },
     { name = "zstandard" },
 ]
@@ -588,6 +589,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.24,<2.4" },
     { name = "ray", extras = ["data"], specifier = ">=2.40.0" },
     { name = "ray", extras = ["default"], specifier = ">=2.40.0" },
+    { name = "scikit-learn", specifier = ">=1.5" },
     { name = "torch", marker = "extra == 'cpu'", specifier = ">=2.14.1", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "chesspos", extra = "cpu" } },
     { name = "torch", marker = "extra == 'gpu'", specifier = ">=2.14.1", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "chesspos", extra = "gpu" } },
     { name = "uvicorn", specifier = ">=0.51.0" },
