@@ -48,6 +48,8 @@ nearest-neighbour queries; decoded interpolation boards stay unsteered.
 
 See [`docs/experiments/steering_vectors_2026-12-19.md`](docs/experiments/steering_vectors_2026-12-19.md)
 for metrics, sampling details, follow-up evaluations and search integration.
+The standalone API service architecture and implementation plan is in
+[`docs/plan_position_search_api.md`](docs/plan_position_search_api.md).
 
 ## Generate HuggingFace Dataset
 
