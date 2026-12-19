@@ -24,6 +24,8 @@ from src.dataset.token_stream import TokenStreamEncoder
 from src.search.codec import decode_board, encode_board
 from src.search.games_store import GamesStore
 from src.search.schema import game_id_to_hex
+from src.search.steering import SteeringCatalog, SteeringChoice
+from src.search.steering_vectors import SteeringVectorRow
 from src.search.store import PositionHit, PositionStore
 
 PAGE_PATH = Path(__file__).with_name("static") / "index.html"
@@ -35,11 +37,19 @@ INITIAL_NEIGHBOR_FETCH = 16
 MAX_NEIGHBOR_FETCH = 512
 
 
+class SteeringInput(BaseModel):
+    """One steering vector term applied to nearest-neighbour queries."""
+
+    key: str = Field(min_length=1, max_length=128)
+    strength: float = Field(default=1.0, ge=-8.0, le=8.0)
+
+
 class InterpolateRequest(BaseModel):
     """JSON body accepted by ``POST /api/interpolate``."""
 
     fen_a: str = Field(min_length=1, description="First position")
     fen_b: str = Field(min_length=1, description="Second position")
+    steering: list[SteeringInput] = Field(default_factory=list, max_length=16)
 
 
 def _parse_board(fen: str) -> chess.Board:
@@ -113,10 +123,12 @@ def create_app(
     examples: Sequence[Example] = EXAMPLES,
     nprobes: int = 20,
     candidate_limit: int = 500,
+    steering_rows: Sequence[SteeringVectorRow] = (),
 ) -> FastAPI:
     """Build the interpolation app around a backend and optional position store."""
     examples = tuple(examples)
     encoder = TokenStreamEncoder()
+    steering_catalog = SteeringCatalog(steering_rows)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -131,6 +143,7 @@ def create_app(
     app.state.store = store
     app.state.games_store = games_store
     app.state.examples = examples
+    app.state.steering_catalog = steering_catalog
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
@@ -155,7 +168,13 @@ def create_app(
             "rows": int(store.count()) if store is not None else 0,
             "dim": int(backend.dim),
             "nn_enabled": store is not None,
+            "steering_vectors": len(steering_catalog),
         }
+
+    @app.get("/api/steering")
+    def steering(response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        return {"vectors": steering_catalog.payload()}
 
     @app.get("/api/random")
     def random_position(response: Response) -> dict:
@@ -193,6 +212,20 @@ def create_app(
         started = time.perf_counter()
         board_a = _parse_board(request.fen_a)
         board_b = _parse_board(request.fen_b)
+        choices = [
+            SteeringChoice(key=item.key, strength=item.strength)
+            for item in request.steering
+        ]
+        if choices and store is None:
+            raise HTTPException(
+                status_code=400,
+                detail="steering requires a configured position database",
+            )
+        for choice in choices:
+            try:
+                steering_catalog.get(choice.key)
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
         segment_a = encoder.encode(board_a)
         segment_b = encoder.encode(board_b)
         raw = np.asarray(backend.encode_raw([segment_a, segment_b]), dtype=np.float32)
@@ -225,15 +258,24 @@ def create_app(
         alphas = np.linspace(0.0, 1.0, INTERPOLATION_NODES)
         input_packed = {encode_board(board_a), encode_board(board_b)}
         nodes = []
+        applied_steering: list[dict] = []
         for index, board in enumerate(decoded_boards):
             excluded = set(input_packed)
             excluded.add(encode_board(board))
+            search_vector = unit_nodes[index]
+            if choices:
+                try:
+                    search_vector, applied_steering = steering_catalog.apply(
+                        unit_nodes[index], choices
+                    )
+                except ValueError as error:
+                    raise HTTPException(status_code=400, detail=str(error)) from error
             neighbor = None
             skipped = 0
             if store is not None:
                 hit, skipped = _nearest_non_identical(
                     store,
-                    unit_nodes[index],
+                    search_vector,
                     excluded=excluded,
                     nprobes=nprobes,
                     candidate_limit=candidate_limit,
@@ -247,6 +289,7 @@ def create_app(
                     "latent_norm": float(np.linalg.norm(latents[index])),
                     "cosine_to_a": float(np.dot(unit_nodes[index], endpoints[0])),
                     "cosine_to_b": float(np.dot(unit_nodes[index], endpoints[1])),
+                    "steered": bool(choices),
                     "decoded": {
                         "fen": board.fen(),
                         "svg": _board_svg(board, NODE_BOARD_SIZE),
@@ -260,6 +303,7 @@ def create_app(
         return {
             "nn_enabled": store is not None,
             "elapsed_ms": elapsed_ms,
+            "steering": applied_steering,
             "positions": {
                 "a": {
                     "fen": board_a.fen(),

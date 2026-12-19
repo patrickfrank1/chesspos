@@ -126,6 +126,23 @@
       .neighbor .meta .fact span:last-child { font-size: 11.5px; }
       .empty-note { color: var(--muted); font-size: 12px; font-style: italic; }
       .footer { margin-top: 28px; color: var(--muted); font-size: 12px; }
+      .steering-panel { margin-bottom: 18px; }
+      .steering-help { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
+      .steering-controls { display: grid; gap: 8px; }
+      .steering-add-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+      .steering-add-row select { flex: 1 1 360px; min-width: 0; }
+      .steering-add-row input[type="range"] { flex: 0 1 180px; padding: 0; height: 22px; accent-color: var(--accent); background: transparent; border: 0; }
+      .steering-add-row label { margin: 0; white-space: nowrap; }
+      .steering-list { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+      .steering-item { flex: 1 1 300px; max-width: 420px; border: 1px solid var(--border); border-radius: 9px; padding: 9px; background: var(--panel-2); }
+      .steering-item-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+      .steering-item-name { font-size: 12.5px; font-weight: 650; }
+      .steering-item-code { color: var(--muted); font-size: 10px; margin-left: 5px; }
+      .steering-item-desc { color: var(--muted); font-size: 11px; margin: 4px 0 6px; }
+      .steering-item-row { display: flex; align-items: center; gap: 8px; }
+      .steering-item-row input[type="range"] { flex: 1; padding: 0; height: 20px; accent-color: var(--accent); background: transparent; border: 0; }
+      .steering-item-remove { background: transparent; color: var(--muted); border: 1px solid var(--border); font-size: 11px; padding: 3px 7px; }
+      .steering-empty { color: var(--muted); font-size: 12px; font-style: italic; }
     </style>
   </head>
   <body>
@@ -140,7 +157,8 @@
         end, and the 5 interpolated decoded boards sit between them. The app
         linearly interpolates the raw 64-d bottleneck latents at 7 equidistant
         nodes and queries the database with each L2-normalized node vector for
-        the top non-identical nearest neighbour.
+        the top non-identical nearest neighbour. Optional steering vectors
+        modify only the nearest-neighbour queries, not the decoded boards.
       </p>
 
       <form id="interpolate-form" autocomplete="off">
@@ -182,6 +200,29 @@
           <button id="interpolate" type="submit">Interpolate</button>
         </div>
       </form>
+
+      <section class="panel steering-panel" id="steering-panel">
+        <h2>Nearest-neighbour steering</h2>
+        <p class="steering-help">
+          Add a stored board-motif or theme vector to every node's nearest-neighbour
+          query. Positive strength boosts the concept; negative strength suppresses it.
+          The decoded interpolation line stays unsteered.
+        </p>
+        <div class="steering-controls">
+          <div class="steering-add-row">
+            <select id="steering-select">
+              <option value="">Select a steering vector…</option>
+            </select>
+            <label for="steering-add-strength">Strength <span id="steering-add-strength-value" class="alpha">1.0</span></label>
+            <input id="steering-add-strength" type="range" min="-2" max="2" step="0.25" value="1" />
+            <button id="add-steering" class="secondary" type="button">Add</button>
+            <button id="clear-steering" class="secondary" type="button">Clear</button>
+          </div>
+        </div>
+        <div id="steering-list" class="steering-list">
+          <div class="steering-empty">No steering vectors active.</div>
+        </div>
+      </section>
 
       <div class="status" id="status" role="status" aria-live="polite"></div>
 
@@ -230,6 +271,15 @@
       const lineNodesEl = document.getElementById("line-nodes");
       const endpointA = document.getElementById("endpoint-a");
       const endpointB = document.getElementById("endpoint-b");
+      const steeringSelect = document.getElementById("steering-select");
+      const steeringAddStrength = document.getElementById("steering-add-strength");
+      const steeringAddStrengthValue = document.getElementById("steering-add-strength-value");
+      const addSteeringButton = document.getElementById("add-steering");
+      const clearSteeringButton = document.getElementById("clear-steering");
+      const steeringListEl = document.getElementById("steering-list");
+
+      let steeringCatalog = [];
+      let steeringRows = [];
 
       function setStatus(message, kind = "") {
         statusEl.textContent = message;
@@ -296,6 +346,9 @@
         addFact(facts, "latent norm", Number(node.latent_norm).toFixed(3));
         addFact(facts, "cos to A", Number(node.cosine_to_a).toFixed(4));
         addFact(facts, "cos to B", Number(node.cosine_to_b).toFixed(4));
+        if (node.steered) {
+          addFact(facts, "search steered", "yes");
+        }
       }
 
       function renderEndpoint(section, payload, key, node, nnEnabled) {
@@ -357,6 +410,88 @@
         lineNodesEl.replaceChildren();
         for (const node of nodes.slice(1, -1)) {
           lineNodesEl.append(renderInteriorNode(node, nodes.length, nnEnabled));
+        }
+      }
+
+      function steeringLabel(vector) {
+        const kind = vector.kind === "board_motif" ? "board" : "theme";
+        return vector.name + " · " + vector.code + " [" + kind + "/" + vector.representation + "]";
+      }
+
+      function renderSteeringList() {
+        steeringListEl.replaceChildren();
+        if (!steeringRows.length) {
+          const empty = document.createElement("div");
+          empty.className = "steering-empty";
+          empty.textContent = "No steering vectors active.";
+          steeringListEl.appendChild(empty);
+          return;
+        }
+        steeringRows.forEach((item, index) => {
+          const card = document.createElement("div");
+          card.className = "steering-item";
+          const head = document.createElement("div");
+          head.className = "steering-item-head";
+          const title = document.createElement("div");
+          const name = document.createElement("span");
+          name.className = "steering-item-name";
+          name.textContent = item.name;
+          const code = document.createElement("span");
+          code.className = "steering-item-code";
+          code.textContent = item.code + " · " + item.representation;
+          title.append(name, code);
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "steering-item-remove";
+          remove.textContent = "Remove";
+          remove.addEventListener("click", () => {
+            steeringRows.splice(index, 1);
+            renderSteeringList();
+          });
+          head.append(title, remove);
+          card.appendChild(head);
+          const description = document.createElement("div");
+          description.className = "steering-item-desc";
+          description.textContent = item.description;
+          card.appendChild(description);
+          const row = document.createElement("div");
+          row.className = "steering-item-row";
+          const slider = document.createElement("input");
+          slider.type = "range";
+          slider.min = "-2";
+          slider.max = "2";
+          slider.step = "0.25";
+          slider.value = String(item.strength);
+          const value = document.createElement("span");
+          value.className = "alpha";
+          value.textContent = Number(item.strength).toFixed(2);
+          slider.addEventListener("input", () => {
+            item.strength = Number(slider.value);
+            value.textContent = Number(item.strength).toFixed(2);
+          });
+          row.append(slider, value);
+          card.appendChild(row);
+          steeringListEl.appendChild(card);
+        });
+      }
+
+      async function loadSteeringCatalog() {
+        try {
+          const response = await fetch("/api/steering");
+          if (!response.ok) {
+            return;
+          }
+          const payload = await response.json();
+          steeringCatalog = payload.vectors || [];
+          for (const vector of steeringCatalog) {
+            const option = document.createElement("option");
+            option.value = vector.vector_id;
+            option.textContent = steeringLabel(vector);
+            option.title = vector.description;
+            steeringSelect.appendChild(option);
+          }
+        } catch (error) {
+          setStatus("Could not load steering vectors: " + error.message, "error");
         }
       }
 
@@ -449,6 +584,34 @@
       randomB.addEventListener("click", () => {
         loadRandomPosition(fenB, randomMetaB, "B");
       });
+      steeringAddStrength.addEventListener("input", () => {
+        steeringAddStrengthValue.textContent = Number(
+          steeringAddStrength.value
+        ).toFixed(1);
+      });
+      addSteeringButton.addEventListener("click", () => {
+        const vector = steeringCatalog.find(
+          (item) => item.vector_id === steeringSelect.value
+        );
+        if (!vector) {
+          setStatus("Select a steering vector first.", "error");
+          return;
+        }
+        const strength = Number(steeringAddStrength.value);
+        const existing = steeringRows.find(
+          (item) => item.key === vector.vector_id
+        );
+        if (existing) {
+          existing.strength = strength;
+        } else {
+          steeringRows.push({ ...vector, key: vector.vector_id, strength });
+        }
+        renderSteeringList();
+      });
+      clearSteeringButton.addEventListener("click", () => {
+        steeringRows = [];
+        renderSteeringList();
+      });
 
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
@@ -464,16 +627,30 @@
           const response = await fetch("/api/interpolate", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ fen_a: a, fen_b: b }),
+            body: JSON.stringify({
+              fen_a: a,
+              fen_b: b,
+              steering: steeringRows.map((item) => ({
+                key: item.key,
+                strength: Number(item.strength),
+              })),
+            }),
           });
           const payload = await response.json();
           if (!response.ok) {
             throw new Error(payload.detail || `HTTP ${response.status}`);
           }
           renderLine(payload);
+          const steeringNote = (payload.steering || []).length
+            ? " · steering " +
+              payload.steering
+                .map((item) => item.name + " " + Number(item.strength).toFixed(2))
+                .join(", ")
+            : "";
           setStatus(
             `Decoded ${payload.nodes.length} nodes in ${payload.elapsed_ms} ms` +
-              (payload.nn_enabled ? " with nearest-neighbour search." : " (no database)."),
+              (payload.nn_enabled ? " with nearest-neighbour search." : " (no database).") +
+              steeringNote,
             "ok"
           );
         } catch (error) {
@@ -485,6 +662,7 @@
 
       loadInfo();
       loadExamples();
+      loadSteeringCatalog();
     </script>
   </body>
 </html>

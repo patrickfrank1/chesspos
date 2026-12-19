@@ -49,6 +49,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--table", default="positions")
+    parser.add_argument(
+        "--steering-db",
+        default=None,
+        help=(
+            "LanceDB root containing steering_vectors "
+            "(default: --index, then data/vector/steering-vectors)"
+        ),
+    )
     parser.add_argument("--device", default=None)
     parser.add_argument(
         "--compile-model",
@@ -115,6 +123,14 @@ def build_app(args: argparse.Namespace):
         from src.search.openings_store import OpeningsStore
 
         openings_store = OpeningsStore(args.openings_db)
+    from src.search.steering import load_optional_catalog
+
+    steering_roots = (
+        [args.steering_db]
+        if args.steering_db is not None
+        else [args.index, "data/vector/steering-vectors"]
+    )
+    steering_catalog = load_optional_catalog(steering_roots)
     return create_app(
         store=store,
         embedder=embedder,
@@ -125,6 +141,7 @@ def build_app(args: argparse.Namespace):
         games_store=games_store,
         opening_book=opening_book,
         openings_store=openings_store,
+        steering_rows=steering_catalog.rows,
     )
 
 

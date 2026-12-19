@@ -1,12 +1,13 @@
 # Steering vectors for board motifs and Lichess themes
 
-- **Status:** first build complete — **evaluation review pending**
+- **Status:** baseline accepted — follow-up evaluations and search integration complete
 - **Date:** 2026-12-19
 - **Checkpoint:** `data/models/foundation_64d_allmotifs/best_step16000.pt`
   (`sha256`: `ffd7f5eeab5065d92266be6ebcc0a475c09efe6a05e516391547b8e8d878f7af`)
 - **Scripts:**
   - [`scripts/analysis/build_steering_vectors.py`](../../scripts/analysis/build_steering_vectors.py)
   - [`scripts/analysis/prepare_theme_steering_pool.py`](../../scripts/analysis/prepare_theme_steering_pool.py)
+  - [`scripts/analysis/evaluate_steering_vectors.py`](../../scripts/analysis/evaluate_steering_vectors.py)
 - **Artifacts:**
   - standalone store: `data/vector/steering-vectors/`
     (`steering_vectors.lance/`, `steering_vectors.parquet`,
@@ -14,6 +15,8 @@
   - imported table: `../chessdata/position-db-2025-100k/db`
     (`steering_vectors`; existing `positions` and `games` untouched)
   - evaluation table: `data/eval/steering_vectors/evaluation.csv`
+  - follow-up evaluation report: `data/eval/steering_vectors/proposed_eval.json`
+  - specificity matrices: `board_search_matrix.npz`, `theme_search_matrix.npz`
   - cached pools and row pickles: `data/eval/steering_vectors/`
 
 ## 1. What was built
@@ -170,38 +173,142 @@ several tactical themes remain hard. Rare mate subtypes generally rank well
 (AUROC 0.79–0.95) but have lower absolute AP because their sampled positive
 class is small.
 
-## 4. Caveats for evaluation review
+## 4. Follow-up evaluations (baseline accepted)
 
-1. **Theme sample budget is below the full 2,500/class target for most
-   themes.** The 15,000-puzzle pool gives 167–2,500 positives per theme
-   (median 351; 10 themes hit 2,500; 57 themes have fewer than 1,000). The
-   shared negative pool is 3,000 puzzles, and each theme uses 2,500 negatives.
-   Reaching 2,500 positives for every theme needs roughly 79k unique positive
-   puzzles across the 73-theme union (plus negatives), which is a much longer
-   CPU embedding run (~45–60 min+ for whole sequences at the observed rate).
-   Current metrics are valid for the sampled pool but rare-theme estimates are
-   noisier and may improve with a larger pool.
-2. **Board deduplication / held-out leakage hardening remains a follow-up.**
-   Sampling is deterministic and stratified, and each vector has a train/val
-   split, but the current caches do not store board-segment hashes, so
-   cross-source duplicate boards could theoretically appear in both splits.
-   A strict board-hash dedup pass and deterministic hash split should be added
-   before treating the board metrics as final benchmark numbers.
-3. **No textbook or hard-negative ablation yet.** Textbook samples are included
-   for the 8 supported motifs, but `real_only` vs `real+textbook` vs
-   `real+textbook+contrastive` ablations are not yet run. Hard-negative mining
-   is also not implemented in the first build.
-4. **Search evaluation is target-pool diagonal enrichment only.** The stored
-   `search_delta` measures top-20 target enrichment on each vector's own
-   held-out sample pool. It does not yet include a full motif × motif or
-   theme × theme off-diagonal specificity matrix, and `decode_delta` is null
-   for all rows.
-5. **No mean-difference fallback rows were needed** for the built vectors:
-   every built row had at least 41 positives and 42 negatives, so all rows use
-   `method=logistic`. Rare motifs below the minimum class threshold were
-   excluded rather than fitted with a fallback.
+These runs were added after the baseline recipe was accepted and do **not**
+modify the stored 315 vectors. They cover the four review items: board-hash
+deduplication and deterministic splits, textbook/hard-negative ablation,
+full diagonal/off-diagonal search specificity, and decoder steering.
 
-## 5. Reproduce
+### 4.1 Hardened board evaluation
+
+The puzzle and database pools were merged by canonical 34-byte packed-position
+hash (`sha1` 80/20 split): 44,992 unique boards from 14,999 puzzle rows and
+30,000 database rows. Seven duplicate database boards were removed; there were
+no cross-source overlaps. Evaluation fold vectors were fit on the 36,059-board
+train split and scored on the 8,933-board validation split.
+
+| metric | baseline random split | hardened hash split |
+|---|---:|---:|
+| mean / median AUROC | 0.842 / 0.860 | 0.865 / 0.888 |
+| mean / median AP | 0.807 / 0.854 | 0.717 / 0.866 |
+| diagonal top-20 base → +1 | — | 0.290 → 0.677 |
+| diagonal delta (+1) | +0.418 | +0.387 |
+| diagonal delta (−1) | — | −0.176 |
+| off-diagonal delta (+1) | — | +0.039 |
+| specificity delta (+1) | — | **+0.348** |
+| motifs with positive diagonal delta | — | **168 / 169** |
+
+The hardened AP is computed on the natural validation prevalence instead of a
+balanced split, so it is lower than the baseline AP and not directly
+comparable. AUROC is slightly higher and search specificity confirms that the
+diagonal gain is much larger than off-diagonal leakage.
+
+### 4.2 Textbook and hard-negative ablation
+
+Evaluated on the same hardened board split for all 8 textbook-supported motifs:
+
+| recipe | mean AUROC | mean AP | mean search delta |
+|---|---:|---:|---:|
+| `real_only` | **0.843** | **0.667** | 0.425 |
+| `real+textbook` (250/class) | 0.837 | 0.661 | **0.432** |
+| `real+textbook+hard_negative` (250 hard negatives) | 0.827 | 0.646 | 0.420 |
+
+Textbook samples slightly improve mean search steering (+0.008) but lower
+mean classification AUROC/AP slightly (−0.006/−0.005), with mixed per-motif
+results: they help `MAT-06`, `KIN-18` and `TAC-14` search, while `PAW-02`,
+`PAW-04`, `ACT-14`, `LIN-18` and `KIN-15` are slightly better with real data
+only. Hard-negative replacement degrades all three metrics and is **not
+validated**; the stored baseline already excludes hard negatives and is kept
+unchanged. If the board vectors are rebuilt later, the per-motif ablation
+supports keeping textbook slices where they help and dropping them from the
+motifs where real-only wins.
+
+### 4.3 Full search specificity matrices
+
+The 73 × 73 theme matrix and 169 × 169 board matrix are saved as `.npz` files
+alongside `proposed_eval.json`.
+
+| group | diagonal base → +1 | diagonal delta (+1) | off-diagonal delta (+1) | specificity delta | wins / total |
+|---|---:|---:|---:|---:|---:|
+| Board motifs (169) | 0.290 → 0.677 | +0.387 | +0.039 | **+0.348** | 168 / 169 |
+| Themes — whole sequence (73) | 0.060 → 0.245 | +0.185 | −0.002 | **+0.187** | **73 / 73** |
+| Themes — single position (73) | 0.057 → 0.234 | +0.177 | −0.002 | +0.179 | 72 / 73 |
+
+Hardened theme AUROC is 0.816 (whole) vs 0.798 (single). Whole sequence wins
+55/73 themes on AUROC, 50/73 on AP, and 37/73 on diagonal search delta, with
+average paired gains of +0.018 AUROC and +0.019 AP. Theme AP values in this
+run use the natural validation prevalence of the saved puzzle split and are
+therefore lower than the balanced-pool AP in section 3.1.
+
+### 4.4 Decoder steering
+
+Using the 10 representative motifs from the prior motif-vector experiment and
+12 held-out negative bases per motif, steering the decoder latent at `+1.0`
+raises mean target-presence delta by **+0.200** but lowers valid-board rate
+from **0.717 → 0.408**. At `+0.5` the target delta is nearly the same
+(+0.183) with better validity (0.483); at `−1.0` target delta is −0.108 with
+validity 0.342. Only structural motifs steer cleanly (`MAT-06` +0.583,
+`KIN-15` +1.000, `END-05` +0.333); tactical motifs are weak or negative
+(`TAC-14` −0.167, `KIN-01` −0.250). Nearest-neighbour search steering remains
+the reliable mode; decoder steering is evaluated and reported but not used in
+the web demos. The optional `decode_delta` field remains null in the stored
+table because this was a separate evaluation run.
+
+## 5. Search integration
+
+The steering catalogue is now wired into the CLI and both web demos through
+[`src/search/steering.py`](../../src/search/steering.py):
+
+- `SteeringCatalog`/`SteeringChoice` parse `key=lambda` specs, resolve exact
+  `vector_id`s or canonical `code`s (bare theme codes default to
+  `single_position`), compose multiple vectors on the unit sphere, support
+  negative erasure, reject unknown keys and cancellations, and return applied
+  metadata.
+- **CLI** (`src/run/search_positions.py`): repeatable
+  `--steer KEY=LAMBDA`, `--steering-db`, `--steering-table`; applies steering
+  to both game and position search, prints steering metadata, and reports it
+  in JSON payloads.
+- **Position search web UI** (`src/app/position_search/`): `/api/steering`
+  catalogue plus add/remove/strength controls for multiple vectors in
+  `POST /api/search`; candidate search uses `normalize(q + Σ λ_i v_i)` and
+  shows the applied vectors in the status line.
+- **Embedding interpolation demo** (`src/app/embedding_interpolation/`):
+  `/api/steering` and steering controls; steering affects only each node's
+  nearest-neighbour query, while the decoded interpolation line remains
+  unsteered. `/api/info` reports the steering catalogue count.
+- Both serve CLIs accept `--steering-db` and fall back from the position DB
+  root to `data/vector/steering-vectors/`.
+
+Example:
+
+```bash
+uv run python -m src.run.search_positions \
+  --index ../chessdata/position-db-2025-100k/db \
+  --checkpoint data/models/foundation_64d_allmotifs/best_step16000.pt \
+  --fen "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3" \
+  --steer board:TAC-14=1.0 \
+  --steer theme:fork=-0.5
+```
+
+## 6. Remaining limitations
+
+1. **Theme sample budget remains the accepted baseline:** the 15,000-puzzle
+   pool gives 167–2,500 positives per theme (median 351; 10 themes hit 2,500;
+   57 have fewer than 1,000). The hardened theme evaluation confirms the
+   baseline behavior on the saved puzzle-id split; a full 79k-positive union
+   remains an optional future expansion.
+2. **Board hash deduplication is now verified** for the follow-up evaluation
+   (7 duplicate DB boards removed, no cross-source duplicates), but the stored
+   baseline vectors were not refit; the hardened evaluation shows the recipe
+   holds on a strict split.
+3. **Hard-negative slices and decoder steering are not included in stored
+   vectors**, and `decode_delta` remains null in the table. The textbook slice
+   remains in the accepted baseline despite the mixed ablation result.
+4. **No mean-difference fallback rows were needed**: every built board vector
+   has at least 41 positives and 42 negatives and uses `method=logistic`.
+
+## 7. Reproduce
 
 Board vectors and theme vectors can be rebuilt from cached embeddings with:
 
@@ -223,6 +330,16 @@ PYTHONPATH=.:scripts/analysis uv run python \
   --max-puzzles 12000 --cap 2500 --negative-pool 3000 \
   --output data/eval/steering_vectors/theme_pool.npz \
   --reuse-cache data/eval/theme_sequence_ablation/embeddings.npz
+```
+
+Run the follow-up evaluation suite from the cached pools:
+
+```bash
+PYTHONPATH=. uv run python \
+  scripts/analysis/evaluate_steering_vectors.py \
+  --stages board themes decode \
+  --output-dir data/eval/steering_vectors \
+  --reuse-board-pool
 ```
 
 The build is deterministic (`--seed 17`). The manifest records the checkpoint

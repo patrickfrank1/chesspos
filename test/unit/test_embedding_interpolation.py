@@ -42,6 +42,7 @@ from src.search.memory_store import MemoryPositionStore
 from src.search.moves import pack_moves
 from src.search.partitioned_store import PartitionedPositionStore
 from src.search.schema import OP_ECO_SOURCE_HEADER, GameRow
+from src.search.steering_vectors import SteeringVectorRow
 
 
 def _segment_key(segment: np.ndarray) -> tuple[int, ...]:
@@ -93,6 +94,34 @@ def _pair() -> tuple[chess.Board, chess.Board]:
     board_b.push_uci("e2e4")
     board_b.push_uci("e7e5")
     return board_a, board_b
+
+
+def _steering_row(dim: int = 2) -> SteeringVectorRow:
+    vector = np.zeros(dim, dtype=np.float32)
+    vector[1] = 1.0
+    return SteeringVectorRow(
+        vector_id="board:TAC-14",
+        code="board:TAC-14",
+        kind="board_motif",
+        name="forks",
+        description="Yes/no: the side attacks two pieces at once.",
+        family="TAC",
+        representation="position",
+        method="logistic",
+        vector=vector,
+        intercept=0.0,
+        n_pos=10,
+        n_neg=10,
+        source="test",
+        sample_cap=2500,
+        val_auroc=0.9,
+        val_ap=0.8,
+        search_delta=0.3,
+        decode_delta=None,
+        checkpoint="test.pt",
+        dim=dim,
+        created_at="2026-12-19T00:00:00+00:00",
+    )
 
 
 def _backend_for(
@@ -501,6 +530,123 @@ def test_index_page_serves_the_two_position_form():
         assert 'id="random-meta-b"' in html
         assert "/api/random" in html
         assert "/api/interpolate" in html
+        assert 'id="steering-select"' in html
+        assert "/api/steering" in html
+        return
+
+
+def test_steering_endpoint_lists_available_vectors():
+    with given("an interpolation app with one steering vector"):
+        board_a, board_b = _pair()
+        backend = _backend_for(
+            board_a,
+            board_b,
+            np.array([1.0, 0.0], dtype=np.float32),
+            np.array([0.0, 1.0], dtype=np.float32),
+            lambda latent: board_a,
+        )
+        client = TestClient(
+            create_app(
+                backend=backend,
+                store=None,
+                steering_rows=[_steering_row()],
+            )
+        )
+
+    with when("the steering catalogue and info endpoints are requested"):
+        steering = client.get("/api/steering")
+        info = client.get("/api/info")
+
+    with then("the vector metadata and count are exposed"):
+        assert steering.status_code == 200
+        vectors = steering.json()["vectors"]
+        assert vectors[0]["vector_id"] == "board:TAC-14"
+        assert vectors[0]["description"].startswith("Yes/no: ")
+        assert info.json()["steering_vectors"] == 1
+        return
+
+
+def test_interpolate_endpoint_steers_only_neighbor_search_queries():
+    with given("a recording store, raw latents and one board steering vector"):
+        board_a, board_b = _pair()
+        backend = _backend_for(
+            board_a,
+            board_b,
+            np.array([3.0, 0.0], dtype=np.float32),
+            np.array([0.0, 4.0], dtype=np.float32),
+            lambda latent: board_a,
+        )
+        store = RecordingStore(dim=2)
+        row = _steering_row()
+        client = TestClient(
+            create_app(
+                backend=backend,
+                store=store,
+                steering_rows=[row],
+            )
+        )
+
+    with when("the two positions are interpolated with steering"):
+        response = client.post(
+            "/api/interpolate",
+            json={
+                "fen_a": board_a.fen(),
+                "fen_b": board_b.fen(),
+                "steering": [{"key": "board:TAC-14", "strength": 1.0}],
+            },
+        )
+
+    with then("decoded latents stay raw while search queries are steered"):
+        assert response.status_code == 200
+        assert len(backend.decoded_latents) == 7
+        assert np.allclose(backend.decoded_latents[0], [3.0, 0.0])
+        assert np.allclose(backend.decoded_latents[-1], [0.0, 4.0])
+        assert len(store.queries) == 7
+        for index, query in enumerate(store.queries):
+            raw = (1.0 - index / 6.0) * np.array([3.0, 0.0], dtype=np.float32) + (
+                index / 6.0
+            ) * np.array([0.0, 4.0], dtype=np.float32)
+            unit = raw / np.linalg.norm(raw)
+            expected = unit + row.vector
+            expected /= np.linalg.norm(expected)
+            assert np.allclose(query, expected, atol=1e-6)
+        payload = response.json()
+        assert payload["steering"][0]["vector_id"] == "board:TAC-14"
+        assert all(node["steered"] for node in payload["nodes"])
+        return
+
+
+def test_interpolate_endpoint_rejects_unknown_steering_keys():
+    with given("an interpolation app with a store and one steering vector"):
+        board_a, board_b = _pair()
+        backend = _backend_for(
+            board_a,
+            board_b,
+            np.array([1.0, 0.0], dtype=np.float32),
+            np.array([0.0, 1.0], dtype=np.float32),
+            lambda latent: board_a,
+        )
+        client = TestClient(
+            create_app(
+                backend=backend,
+                store=RecordingStore(dim=2),
+                steering_rows=[_steering_row()],
+            )
+        )
+
+    with when("an unknown steering key is submitted"):
+        response = client.post(
+            "/api/interpolate",
+            json={
+                "fen_a": board_a.fen(),
+                "fen_b": board_b.fen(),
+                "steering": [{"key": "board:UNKNOWN", "strength": 1.0}],
+            },
+        )
+
+    with then("the API returns a readable 400"):
+        assert response.status_code == 400
+        assert "unknown steering key" in response.json()["detail"]
         return
 
 
@@ -804,6 +950,8 @@ def test_serve_cli_accepts_explicit_overrides():
             "/tmp/custom.pt",
             "--port",
             "8010",
+            "--steering-db",
+            "/tmp/steering-db",
         ]
 
     with when("the arguments are parsed"):
@@ -814,6 +962,7 @@ def test_serve_cli_accepts_explicit_overrides():
         assert Path(args.index) == Path("/tmp/custom-index")
         assert Path(args.checkpoint) == Path("/tmp/custom.pt")
         assert args.port == 8010
+        assert args.steering_db == "/tmp/steering-db"
         return
 
 

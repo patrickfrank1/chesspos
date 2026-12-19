@@ -27,6 +27,8 @@ from src.search.query import (
     opening_stats,
 )
 from src.search.schema import game_id_to_int
+from src.search.steering import SteeringCatalog, SteeringChoice
+from src.search.steering_vectors import SteeringVectorRow
 from src.search.rerank import (
     RerankConfig,
     active_motifs,
@@ -45,6 +47,13 @@ QUERY_BOARD_SIZE = 320
 RESULT_BOARD_SIZE = 200
 
 
+class SteeringInput(BaseModel):
+    """One steering vector term applied to the query embedding."""
+
+    key: str = Field(min_length=1, max_length=128)
+    strength: float = Field(default=1.0, ge=-8.0, le=8.0)
+
+
 class SearchRequest(BaseModel):
     """JSON body accepted by ``POST /api/search``."""
 
@@ -56,6 +65,7 @@ class SearchRequest(BaseModel):
     motif_weights: dict[str, float] = Field(default_factory=dict)
     square_weights: list[float] = Field(default_factory=list)
     piece_type_weights: dict[str, float] = Field(default_factory=dict)
+    steering: list[SteeringInput] = Field(default_factory=list, max_length=16)
 
 
 class MotifRequest(BaseModel):
@@ -118,12 +128,14 @@ def create_app(
     games_store=None,
     opening_book=None,
     openings_store=None,
+    steering_rows: Sequence[SteeringVectorRow] = (),
 ) -> FastAPI:
     """Build the app around an open position store and a checkpoint embedder."""
     examples = tuple(examples)
     encoder = TokenStreamEncoder()
     workers = motif_workers_default() if motif_workers is None else motif_workers
     schema = MotifSchema.default()
+    steering_catalog = SteeringCatalog(steering_rows)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -136,6 +148,7 @@ def create_app(
     app.state.examples = examples
     app.state.motif_workers = workers
     app.state.motif_schema = schema
+    app.state.steering_catalog = steering_catalog
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
@@ -156,7 +169,16 @@ def create_app(
     @app.get("/api/info")
     def info(response: Response) -> dict:
         response.headers["Cache-Control"] = "no-store"
-        return {"rows": int(store.count()), "dim": int(embedder.dim)}
+        return {
+            "rows": int(store.count()),
+            "dim": int(embedder.dim),
+            "steering_vectors": len(steering_catalog),
+        }
+
+    @app.get("/api/steering")
+    def steering(response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        return {"vectors": steering_catalog.payload()}
 
     @app.post("/api/motifs")
     def motifs(request: MotifRequest, response: Response) -> dict:
@@ -189,6 +211,17 @@ def create_app(
                     f"expected {(1, embedder.dim)}"
                 ),
             )
+        applied_steering: list[dict] = []
+        if request.steering:
+            choices = [
+                SteeringChoice(key=item.key, strength=item.strength)
+                for item in request.steering
+            ]
+            try:
+                steered, applied_steering = steering_catalog.apply(vectors[0], choices)
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
+            vectors = steered.reshape(1, -1)
         if codec is not None:
             hits = store.search_codes(
                 codec.quantize(vectors)[0],
@@ -244,6 +277,7 @@ def create_app(
                 "svg": _board_svg(board, QUERY_BOARD_SIZE),
             },
             "search_ms": search_ms,
+            "steering": applied_steering,
             "games": payload_games,
         }
 

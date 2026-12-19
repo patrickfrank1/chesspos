@@ -6,14 +6,56 @@ import datetime as dt
 from pathlib import Path
 
 import chess
+import numpy as np
 from fastapi.testclient import TestClient
 
 from bdd import given, then, when
 from position_support import FakeEmbedder, make_position_row
+from src.dataset.token_stream import TokenStreamEncoder
 from src.search.memory_store import MemoryPositionStore
+from src.search.steering_vectors import SteeringVectorRow
 from src.run.serve_position_search import parse_args as parse_serve_args
 from src.app.position_search.app import create_app
 from src.app.position_search.examples import EXAMPLES
+
+
+class RecordingStore(MemoryPositionStore):
+    def __init__(self, dim: int) -> None:
+        super().__init__(dim)
+        self.queries: list[np.ndarray] = []
+        return
+
+    def search(self, vector: np.ndarray, **kwargs):
+        self.queries.append(np.asarray(vector, dtype=np.float32).copy())
+        return super().search(vector, **kwargs)
+
+
+def _steering_row(dim: int = 8) -> SteeringVectorRow:
+    vector = np.zeros(dim, dtype=np.float32)
+    vector[1] = 1.0
+    return SteeringVectorRow(
+        vector_id="board:TAC-14",
+        code="board:TAC-14",
+        kind="board_motif",
+        name="forks",
+        description="Yes/no: the side attacks two pieces at once.",
+        family="TAC",
+        representation="position",
+        method="logistic",
+        vector=vector,
+        intercept=0.0,
+        n_pos=10,
+        n_neg=10,
+        source="test",
+        sample_cap=2500,
+        val_auroc=0.9,
+        val_ap=0.8,
+        search_delta=0.3,
+        decode_delta=None,
+        checkpoint="test.pt",
+        dim=dim,
+        created_at="2026-12-19T00:00:00+00:00",
+    )
 
 
 def _client() -> tuple[TestClient, MemoryPositionStore]:
@@ -76,7 +118,118 @@ def test_index_page_serves_the_search_form():
         assert 'id="fen"' in html
         assert 'id="examples"' in html
         assert "/api/search" in html
+        assert 'id="steering-select"' in html
+        assert "/api/steering" in html
     return
+
+
+def test_steering_endpoint_lists_available_vectors():
+    with given("an app with one steering vector"):
+        store = MemoryPositionStore(dim=8)
+        store.add([make_position_row()])
+        client = TestClient(
+            create_app(
+                store=store,
+                embedder=FakeEmbedder(dim=8),
+                steering_rows=[_steering_row()],
+            )
+        )
+
+    with when("the steering catalogue endpoint is requested"):
+        response = client.get("/api/steering")
+
+    with then("the vector metadata and description are returned"):
+        assert response.status_code == 200
+        vectors = response.json()["vectors"]
+        assert vectors[0]["vector_id"] == "board:TAC-14"
+        assert vectors[0]["description"].startswith("Yes/no: ")
+        assert vectors[0]["representation"] == "position"
+        return
+
+
+def test_search_endpoint_applies_steering_to_the_query_vector():
+    with given("a recording store, fake embedder and board steering vector"):
+        store = RecordingStore(dim=8)
+        store.add([make_position_row()])
+        row = _steering_row()
+        client = TestClient(
+            create_app(
+                store=store,
+                embedder=FakeEmbedder(dim=8),
+                steering_rows=[row],
+            )
+        )
+
+    with when("a search with steering is posted"):
+        response = client.post(
+            "/api/search",
+            json={
+                "fen": chess.STARTING_FEN,
+                "n_games": 1,
+                "k": 2,
+                "steering": [{"key": "board:TAC-14", "strength": 1.0}],
+            },
+        )
+
+    with then("the store sees normalize(q + lambda * v) and the response explains it"):
+        assert response.status_code == 200
+        base = FakeEmbedder(dim=8).embed([TokenStreamEncoder().encode(chess.Board())])[
+            0
+        ]
+        expected = np.asarray(base, dtype=np.float32) + row.vector
+        expected /= np.linalg.norm(expected)
+        assert len(store.queries) == 1
+        assert np.allclose(store.queries[0], expected, atol=1e-6)
+        payload = response.json()
+        assert payload["steering"][0]["vector_id"] == "board:TAC-14"
+        assert payload["steering"][0]["strength"] == 1.0
+        return
+
+
+def test_search_endpoint_rejects_unknown_steering_keys():
+    with given("an app with one steering vector"):
+        store = MemoryPositionStore(dim=8)
+        store.add([make_position_row()])
+        client = TestClient(
+            create_app(
+                store=store,
+                embedder=FakeEmbedder(dim=8),
+                steering_rows=[_steering_row()],
+            )
+        )
+
+    with when("a search references an unknown vector"):
+        response = client.post(
+            "/api/search",
+            json={
+                "fen": chess.STARTING_FEN,
+                "steering": [{"key": "board:UNKNOWN", "strength": 1.0}],
+            },
+        )
+
+    with then("the API answers with a readable 400"):
+        assert response.status_code == 400
+        assert "unknown steering key" in response.json()["detail"]
+        return
+
+
+def test_serve_cli_accepts_a_steering_database_path():
+    with given("explicit steering database path"):
+        argv = [
+            "--index",
+            "data/vector/ae-20k",
+            "--checkpoint",
+            "run/last.pt",
+            "--steering-db",
+            "data/vector/steering-vectors",
+        ]
+
+    with when("the arguments are parsed"):
+        args = parse_serve_args(argv)
+
+    with then("the steering database path is carried on the namespace"):
+        assert args.steering_db == "data/vector/steering-vectors"
+        return
 
 
 def test_examples_endpoint_returns_selectable_positions():

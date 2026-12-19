@@ -10,11 +10,13 @@ from typing import Sequence
 
 import chess
 import chess.pgn
+import numpy as np
 
 from src.dataset.token_stream import TokenStreamEncoder
 from src.search.codec import decode_board
-from src.search.query import search_games
+from src.search.query import search_games_from_vector
 from src.search.schema import game_id_to_hex, game_id_to_int
+from src.search.steering import SteeringCatalog, parse_steering_specs
 from src.search.store import PositionFilter, PositionHit
 
 
@@ -60,6 +62,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="override the inference compiler (default: compile on CUDA)",
     )
     parser.add_argument("--table", default="positions")
+    parser.add_argument(
+        "--steer",
+        action="append",
+        default=[],
+        metavar="KEY=LAMBDA",
+        help=(
+            "Steer the query embedding with a stored vector, e.g. "
+            "--steer board:TAC-14=1.0 or --steer theme:fork=-0.5 "
+            "(repeatable; bare theme codes default to single_position)"
+        ),
+    )
+    parser.add_argument(
+        "--steering-db",
+        default=None,
+        help=(
+            "LanceDB root containing the steering_vectors table "
+            "(default: --index, then data/vector/steering-vectors)"
+        ),
+    )
+    parser.add_argument("--steering-table", default="steering_vectors")
     parser.add_argument("--json", action="store_true")
     return parser.parse_args(argv)
 
@@ -133,6 +155,7 @@ def run_search(
     store,
     embedder,
     codec=None,
+    steering_rows=(),
 ) -> dict:
     board = _query_board(args)
     segment = TokenStreamEncoder().encode(board)
@@ -140,11 +163,27 @@ def run_search(
     payload = {
         "query": {"fen": board.fen(), "moves": list(args.moves)},
     }
+    vectors = np.asarray(embedder.embed([segment]), dtype=np.float32)
+    if vectors.shape != (1, embedder.dim):
+        raise ValueError(
+            f"embedder returned shape {vectors.shape}, expected {(1, embedder.dim)}"
+        )
+    query_vector = vectors[0]
+    choices = parse_steering_specs(getattr(args, "steer", []))
+    if choices:
+        if not steering_rows:
+            raise ValueError(
+                "--steer requires a steering vector table; set "
+                "--steering-db or import steering_vectors into the index"
+            )
+        query_vector, applied = SteeringCatalog(steering_rows).apply(
+            query_vector, choices
+        )
+        payload["query"]["steering"] = applied
     if args.by == "position":
-        vectors = embedder.embed([segment])
         if codec is not None:
             hits = store.search_codes(
-                codec.quantize(vectors)[0],
+                codec.quantize(query_vector.reshape(1, -1))[0],
                 limit=args.k,
                 candidate_limit=args.candidate_limit,
                 nprobes=args.nprobes,
@@ -152,7 +191,7 @@ def run_search(
             )
         else:
             hits = store.search(
-                vectors[0],
+                query_vector,
                 limit=args.k,
                 filter=position_filter,
                 nprobes=args.nprobes,
@@ -164,10 +203,9 @@ def run_search(
         payload["positions"] = [_position_payload(hit) for hit in hits]
         return payload
 
-    games = search_games(
+    games = search_games_from_vector(
         store=store,
-        embedder=embedder,
-        segment=segment,
+        vector=query_vector,
         n_games=args.n_games,
         candidate_limit=args.candidate_limit,
         filter=position_filter,
@@ -184,6 +222,12 @@ def run_search(
 def format_text(payload: dict) -> str:
     query = payload.get("query", {})
     lines = [f"query: {query.get('fen', '')}"]
+    steering = query.get("steering") or []
+    if steering:
+        terms = ", ".join(
+            f"{item['vector_id']}={float(item['strength']):+.2f}" for item in steering
+        )
+        lines.append(f"steering: {terms}")
     if "games" in payload:
         games = payload["games"]
         if not games:
@@ -224,6 +268,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.codec_json:
             raise SystemExit("--codec-json is required with --dtype int8")
         codec = load_affine_codec(args.codec_json)
+    from src.search.steering import load_optional_catalog
+
+    steering_rows = ()
+    if getattr(args, "steer", []):
+        if args.steering_db is not None:
+            roots = [args.steering_db]
+        else:
+            roots = [args.index, "data/vector/steering-vectors"]
+        catalog = load_optional_catalog(roots, table_name=args.steering_table)
+        if not len(catalog):
+            raise SystemExit(
+                "steering vectors not found; pass --steering-db or import "
+                "the steering_vectors table"
+            )
+        steering_rows = catalog.rows
     store = open_position_store(
         Path(args.index),
         dim=embedder.dim,
@@ -231,7 +290,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         codec=codec,
         table_name=args.table,
     )
-    payload = run_search(args, store=store, embedder=embedder, codec=codec)
+    payload = run_search(
+        args,
+        store=store,
+        embedder=embedder,
+        codec=codec,
+        steering_rows=steering_rows,
+    )
     store.close()
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))

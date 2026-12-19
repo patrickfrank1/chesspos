@@ -126,6 +126,18 @@
       .piece-type-row input[type="range"] { flex: 1; min-width: 0; height: 16px; }
       .reset-row { display: flex; gap: 8px; margin-top: 10px; }
       .reset-row button { font-size: 11px; padding: 5px 8px; }
+      .steering-add-row { display: flex; align-items: center; gap: 8px; }
+      .steering-add-row label { margin: 0; white-space: nowrap; }
+      .steering-add-row input[type="range"] { flex: 1; }
+      .steering-list { display: grid; gap: 8px; margin-top: 10px; }
+      .steering-item { border: 1px solid var(--border); border-radius: 8px; padding: 8px; background: var(--panel-2); }
+      .steering-item-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+      .steering-item-name { font-size: 12px; font-weight: 650; }
+      .steering-item-code { color: var(--muted); font-size: 10px; margin-left: 5px; }
+      .steering-item-desc { color: var(--muted); font-size: 11px; margin: 4px 0 6px; }
+      .steering-item-row { display: flex; align-items: center; gap: 6px; }
+      .steering-item-row input[type="range"] { flex: 1; }
+      .steering-item-remove { background: transparent; color: var(--muted); border: 1px solid var(--border); font-size: 11px; padding: 2px 6px; }
     </style>
   </head>
   <body>
@@ -198,6 +210,29 @@
             <h2>Query position</h2>
             <div id="query-board" class="board empty">No position selected</div>
           </section>
+          <section class="panel" id="steering-panel">
+            <h2>Steering vectors</h2>
+            <p class="modifier-help">
+              Add a stored board-motif or theme vector to the query embedding.
+              Positive strength boosts the concept; negative strength suppresses it.
+            </p>
+            <div class="steering-controls">
+              <select id="steering-select">
+                <option value="">Select a steering vector…</option>
+              </select>
+              <div class="steering-add-row">
+                <label for="steering-add-strength">Strength <span id="steering-add-strength-value" class="weight-value">1.0</span></label>
+                <input id="steering-add-strength" type="range" min="-2" max="2" step="0.25" value="1" />
+                <button id="add-steering" class="secondary" type="button">Add</button>
+              </div>
+            </div>
+            <div id="steering-list" class="steering-list">
+              <div class="motif-empty">No steering vectors active.</div>
+            </div>
+            <div class="reset-row">
+              <button id="clear-steering" class="secondary" type="button">Clear steering</button>
+            </div>
+          </section>
           <section class="panel" id="modifier-panel">
             <h2>Rerank modifiers</h2>
             <p class="modifier-help">
@@ -245,6 +280,12 @@
       const pieceGridEl = document.getElementById("piece-grid");
       const pieceTypesEl = document.getElementById("piece-types");
       const candidatesSelect = document.getElementById("candidates");
+      const steeringSelect = document.getElementById("steering-select");
+      const steeringAddStrength = document.getElementById("steering-add-strength");
+      const steeringAddStrengthValue = document.getElementById("steering-add-strength-value");
+      const addSteeringButton = document.getElementById("add-steering");
+      const clearSteeringButton = document.getElementById("clear-steering");
+      const steeringListEl = document.getElementById("steering-list");
 
       const PIECE_GLYPHS = {
         P: "♙", N: "♘", B: "♗", R: "♖", Q: "♕", K: "♔",
@@ -258,6 +299,8 @@
       let motifProfileFen = "";
       let motifProfileInput = "";
       let analysisToken = 0;
+      let steeringCatalog = [];
+      let steeringRows = [];
 
       function setStatus(message, kind) {
         statusEl.textContent = message || "";
@@ -278,6 +321,88 @@
 
       function weightLabel(value) {
         return Number(value).toFixed(2);
+      }
+
+      function steeringLabel(vector) {
+        const kind = vector.kind === "board_motif" ? "board" : "theme";
+        return vector.name + " · " + vector.code + " [" + kind + "/" + vector.representation + "]";
+      }
+
+      function renderSteeringList() {
+        steeringListEl.replaceChildren();
+        if (!steeringRows.length) {
+          const empty = document.createElement("div");
+          empty.className = "motif-empty";
+          empty.textContent = "No steering vectors active.";
+          steeringListEl.appendChild(empty);
+          return;
+        }
+        steeringRows.forEach((item, index) => {
+          const card = document.createElement("div");
+          card.className = "steering-item";
+          const head = document.createElement("div");
+          head.className = "steering-item-head";
+          const title = document.createElement("div");
+          const name = document.createElement("span");
+          name.className = "steering-item-name";
+          name.textContent = item.name;
+          const code = document.createElement("span");
+          code.className = "steering-item-code";
+          code.textContent = item.code + " · " + item.representation;
+          title.append(name, code);
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "steering-item-remove";
+          remove.textContent = "Remove";
+          remove.addEventListener("click", () => {
+            steeringRows.splice(index, 1);
+            renderSteeringList();
+          });
+          head.append(title, remove);
+          card.appendChild(head);
+          const description = document.createElement("div");
+          description.className = "steering-item-desc";
+          description.textContent = item.description;
+          card.appendChild(description);
+          const row = document.createElement("div");
+          row.className = "steering-item-row";
+          const slider = document.createElement("input");
+          slider.type = "range";
+          slider.min = "-2";
+          slider.max = "2";
+          slider.step = "0.25";
+          slider.value = String(item.strength);
+          const value = document.createElement("span");
+          value.className = "weight-value";
+          value.textContent = Number(item.strength).toFixed(2);
+          slider.addEventListener("input", () => {
+            item.strength = Number(slider.value);
+            value.textContent = Number(item.strength).toFixed(2);
+          });
+          row.append(slider, value);
+          card.appendChild(row);
+          steeringListEl.appendChild(card);
+        });
+      }
+
+      async function loadSteeringCatalog() {
+        try {
+          const response = await fetch("/api/steering");
+          if (!response.ok) {
+            return;
+          }
+          const payload = await response.json();
+          steeringCatalog = payload.vectors || [];
+          for (const vector of steeringCatalog) {
+            const option = document.createElement("option");
+            option.value = vector.vector_id;
+            option.textContent = steeringLabel(vector);
+            option.title = vector.description;
+            steeringSelect.appendChild(option);
+          }
+        } catch (error) {
+          setStatus("Could not load steering vectors: " + error.message, "error");
+        }
       }
 
       function renderMotifs(motifs) {
@@ -548,6 +673,10 @@
               motif_weights: motifWeights,
               square_weights: squareWeights,
               piece_type_weights: pieceTypeWeights,
+              steering: steeringRows.map((item) => ({
+                key: item.key,
+                strength: Number(item.strength),
+              })),
             }),
           });
           const payload = await response.json();
@@ -560,8 +689,18 @@
             typeof payload.search_ms === "number"
               ? payload.search_ms
               : performance.now() - started;
+          const steeringNote = (payload.steering || []).length
+            ? " · steering " +
+              payload.steering
+                .map((item) => item.name + " " + Number(item.strength).toFixed(2))
+                .join(", ")
+            : "";
           setStatus(
-            payload.games.length + " games matched in " + elapsed.toFixed(0) + " ms",
+            payload.games.length +
+              " games matched in " +
+              elapsed.toFixed(0) +
+              " ms" +
+              steeringNote,
             "ok"
           );
         } catch (error) {
@@ -613,6 +752,34 @@
       });
       document.getElementById("reset-motifs").addEventListener("click", resetMotifs);
       document.getElementById("reset-pieces").addEventListener("click", resetPieces);
+      steeringAddStrength.addEventListener("input", () => {
+        steeringAddStrengthValue.textContent = Number(
+          steeringAddStrength.value
+        ).toFixed(1);
+      });
+      addSteeringButton.addEventListener("click", () => {
+        const vector = steeringCatalog.find(
+          (item) => item.vector_id === steeringSelect.value
+        );
+        if (!vector) {
+          setStatus("Select a steering vector first.", "error");
+          return;
+        }
+        const strength = Number(steeringAddStrength.value);
+        const existing = steeringRows.find(
+          (item) => item.key === vector.vector_id
+        );
+        if (existing) {
+          existing.strength = strength;
+        } else {
+          steeringRows.push({ ...vector, key: vector.vector_id, strength });
+        }
+        renderSteeringList();
+      });
+      clearSteeringButton.addEventListener("click", () => {
+        steeringRows = [];
+        renderSteeringList();
+      });
 
       let analyzeTimer = null;
       fenInput.addEventListener("input", () => {
@@ -639,6 +806,7 @@
       });
 
       loadExamples();
+      loadSteeringCatalog();
       loadInfo();
       fenInput.focus();
     </script>

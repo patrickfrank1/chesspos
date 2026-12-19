@@ -102,6 +102,50 @@ def group_position_hits(
     return games[:n_games]
 
 
+def search_games_from_vector(
+    *,
+    store: PositionStore,
+    vector: np.ndarray,
+    n_games: int = 10,
+    candidate_limit: int = 500,
+    filter: PositionFilter | None = None,
+    nprobes: int | None = 20,
+    refine_factor: int | None = None,
+    exact: bool = False,
+    partitions: Sequence[str] | None = None,
+    codec: AffineCodec | None = None,
+) -> list[GameHit]:
+    """Search game hits from an already-computed query vector."""
+    values = np.asarray(vector, dtype=np.float32).ravel()
+    if values.size == 0:
+        raise ValueError("query vector cannot be empty")
+    if codec is not None:
+        codes = codec.quantize(values.reshape(1, -1))[0]
+        hits = store.search_codes(
+            codes,
+            limit=candidate_limit,
+            candidate_limit=candidate_limit,
+            nprobes=nprobes or 20,
+            filter=filter,
+        )
+    else:
+        hits = store.search(
+            values,
+            limit=candidate_limit,
+            filter=filter,
+            nprobes=nprobes,
+            refine_factor=refine_factor,
+            exact=exact,
+            partitions=partitions,
+            candidate_limit=candidate_limit,
+        )
+    return group_position_hits(
+        hits,
+        n_games=n_games,
+        exclude_game_id=None if filter is None else filter.exclude_game_id,
+    )
+
+
 def search_games(
     *,
     store: PositionStore,
@@ -122,30 +166,17 @@ def search_games(
         raise ValueError(
             f"embedder returned shape {vectors.shape}, expected {(1, embedder.dim)}"
         )
-    if codec is not None:
-        codes = codec.quantize(vectors)[0]
-        hits = store.search_codes(
-            codes,
-            limit=candidate_limit,
-            candidate_limit=candidate_limit,
-            nprobes=nprobes or 20,
-            filter=filter,
-        )
-    else:
-        hits = store.search(
-            vectors[0],
-            limit=candidate_limit,
-            filter=filter,
-            nprobes=nprobes,
-            refine_factor=refine_factor,
-            exact=exact,
-            partitions=partitions,
-            candidate_limit=candidate_limit,
-        )
-    return group_position_hits(
-        hits,
+    return search_games_from_vector(
+        store=store,
+        vector=vectors[0],
         n_games=n_games,
-        exclude_game_id=None if filter is None else filter.exclude_game_id,
+        candidate_limit=candidate_limit,
+        filter=filter,
+        nprobes=nprobes,
+        refine_factor=refine_factor,
+        exact=exact,
+        partitions=partitions,
+        codec=codec,
     )
 
 

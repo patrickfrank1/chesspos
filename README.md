@@ -30,8 +30,24 @@ PYTHONPATH=.:scripts/analysis uv run python \
   --import-root ../chessdata/position-db-2025-100k/db
 ```
 
+Steer a search query with one or more stored vectors (repeat `--steer`;
+positive boosts a concept, negative suppresses it):
+
+```bash
+uv run python -m src.run.search_positions \
+  --index ../chessdata/position-db-2025-100k/db \
+  --checkpoint data/models/foundation_64d_allmotifs/best_step16000.pt \
+  --fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" \
+  --steer board:TAC-14=1.0 \
+  --steer theme:fork=-0.5
+```
+
+The `position_search` and `embedding_interpolation` web demos expose the same
+steering controls. In the interpolation demo, steering changes only the
+nearest-neighbour queries; decoded interpolation boards stay unsteered.
+
 See [`docs/experiments/steering_vectors_2026-12-19.md`](docs/experiments/steering_vectors_2026-12-19.md)
-for metrics, sampling details and review notes.
+for metrics, sampling details, follow-up evaluations and search integration.
 
 ## Generate HuggingFace Dataset
 

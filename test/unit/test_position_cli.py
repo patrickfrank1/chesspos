@@ -11,7 +11,47 @@ from src.run.search_positions import (
     run_search,
 )
 from src.search.memory_store import MemoryPositionStore
+from src.search.steering_vectors import SteeringVectorRow
 from position_support import FakeEmbedder, make_position_row
+
+
+class RecordingStore(MemoryPositionStore):
+    def __init__(self, dim: int) -> None:
+        super().__init__(dim)
+        self.queries: list[np.ndarray] = []
+        return
+
+    def search(self, vector: np.ndarray, **kwargs):
+        self.queries.append(np.asarray(vector, dtype=np.float32).copy())
+        return super().search(vector, **kwargs)
+
+
+def _steering_row(dim: int = 8) -> SteeringVectorRow:
+    vector = np.zeros(dim, dtype=np.float32)
+    vector[1] = 1.0
+    return SteeringVectorRow(
+        vector_id="board:TAC-14",
+        code="board:TAC-14",
+        kind="board_motif",
+        name="forks",
+        description="Yes/no: the side attacks two pieces at once.",
+        family="TAC",
+        representation="position",
+        method="logistic",
+        vector=vector,
+        intercept=0.0,
+        n_pos=10,
+        n_neg=10,
+        source="test",
+        sample_cap=2500,
+        val_auroc=0.9,
+        val_ap=0.8,
+        search_delta=0.3,
+        decode_delta=None,
+        checkpoint="test.pt",
+        dim=dim,
+        created_at="2026-12-19T00:00:00+00:00",
+    )
 
 
 def test_build_index_parser_has_safe_defaults():
@@ -175,6 +215,107 @@ def test_run_search_returns_grouped_games():
             "fen",
         }
     return
+
+
+def test_search_parser_accepts_repeatable_steering_flags():
+    with given("a CLI query with two steering terms and a steering store"):
+        argv = [
+            "--index",
+            "unused",
+            "--checkpoint",
+            "unused",
+            "--fen",
+            chess.STARTING_FEN,
+            "--steer",
+            "board:TAC-14=1.0",
+            "--steer",
+            "theme:fork=-0.5",
+            "--steering-db",
+            "data/vector/steering-vectors",
+        ]
+
+    with when("the arguments are parsed"):
+        args = parse_search_args(argv)
+
+    with then("the steering specs and path are preserved"):
+        assert args.steer == ["board:TAC-14=1.0", "theme:fork=-0.5"]
+        assert args.steering_db == "data/vector/steering-vectors"
+        assert args.steering_table == "steering_vectors"
+        return
+
+
+def test_run_search_applies_steering_to_the_query_vector_and_payload():
+    with given("a recording store, a fake embedder and one board vector"):
+        store = RecordingStore(dim=8)
+        store.add([make_position_row()])
+        args = parse_search_args(
+            [
+                "--index",
+                "unused",
+                "--checkpoint",
+                "unused",
+                "--fen",
+                chess.STARTING_FEN,
+                "--k",
+                "5",
+                "--by",
+                "position",
+                "--steer",
+                "board:TAC-14=1.0",
+            ]
+        )
+        embedder = FakeEmbedder(dim=8)
+        row = _steering_row(dim=8)
+
+    with when("the search is executed with the steering row"):
+        payload = run_search(
+            args,
+            store=store,
+            embedder=embedder,
+            steering_rows=[row],
+        )
+
+    with then("the stored query is normalize(q + lambda * v) and metadata is reported"):
+        from src.dataset.token_stream import TokenStreamEncoder
+
+        assert len(store.queries) == 1
+        base_query = embedder.embed([TokenStreamEncoder().encode(chess.Board())])[0]
+        expected = np.asarray(base_query, dtype=np.float32) + row.vector
+        expected /= np.linalg.norm(expected)
+        assert np.allclose(store.queries[0], expected, atol=1e-6)
+        assert payload["query"]["steering"][0]["vector_id"] == "board:TAC-14"
+        assert payload["query"]["steering"][0]["strength"] == 1.0
+        return
+
+
+def test_run_search_rejects_steering_without_a_catalogue():
+    with given("a CLI query with --steer but no steering rows"):
+        store = RecordingStore(dim=8)
+        store.add([make_position_row()])
+        args = parse_search_args(
+            [
+                "--index",
+                "unused",
+                "--checkpoint",
+                "unused",
+                "--fen",
+                chess.STARTING_FEN,
+                "--steer",
+                "board:TAC-14=1.0",
+            ]
+        )
+
+    with when("the search is executed"):
+        try:
+            run_search(args, store=store, embedder=FakeEmbedder(dim=8))
+        except ValueError as error:
+            message = str(error)
+        else:
+            message = ""
+
+    with then("a readable error asks for a steering table"):
+        assert "steering" in message.lower()
+        return
 
 
 def test_text_output_contains_the_game_and_position():
