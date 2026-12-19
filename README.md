@@ -13,6 +13,26 @@
 - Evaluate a trained network with the notebooks in `src/run/`
   (`evaluate_token_models.ipynb`)
 
+## Steering vectors
+
+Logistic steering vectors for board motifs and Lichess themes are stored in
+`data/vector/steering-vectors/` (standalone LanceDB table, Parquet snapshot and
+manifest) and can be copied into a position DB as the `steering_vectors` table.
+
+Rebuild from cached pools (board motifs, theme sequences and second positions):
+
+```bash
+PYTHONPATH=.:scripts/analysis uv run python \
+  scripts/analysis/build_steering_vectors.py \
+  --stage all --reuse-pools --reuse-board-rows --reuse-theme-rows \
+  --work-dir data/eval/steering_vectors \
+  --steering-dir data/vector/steering-vectors \
+  --import-root ../chessdata/position-db-2025-100k/db
+```
+
+See [`docs/experiments/steering_vectors_2026-12-19.md`](docs/experiments/steering_vectors_2026-12-19.md)
+for metrics, sampling details and review notes.
+
 ## Generate HuggingFace Dataset
 
 Generates chess position datasets from PGN files and pushes them to HuggingFace Hub.

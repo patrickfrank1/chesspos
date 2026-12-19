@@ -223,6 +223,7 @@ def main() -> int:
     stem = output.with_suffix("")
     whole_path = Path(str(stem) + "_whole_f32.npy")
     second_path = Path(str(stem) + "_second_f32.npy")
+    second_done_path = Path(str(stem) + "_second_done.npy")
     meta_path = Path(str(stem) + "_meta.npz")
     done_path = Path(str(stem) + "_done.npy")
 
@@ -245,6 +246,13 @@ def main() -> int:
         raw_whole = np.load(whole_path, mmap_mode="r+")
         raw_second = np.load(second_path, mmap_mode="r+")
         done = np.load(done_path)
+        if second_done_path.exists():
+            second_done = np.load(second_done_path)
+            if second_done.shape != (n_rows,):
+                second_done = np.zeros(n_rows, dtype=bool)
+        else:
+            norms = np.linalg.norm(np.asarray(raw_second), axis=1)
+            second_done = norms > 0.0
         print(f"resuming {output} ({int(done.sum())}/{n_rows} done)", flush=True)
     else:
         raw_whole = np.lib.format.open_memmap(
@@ -254,6 +262,7 @@ def main() -> int:
             second_path, mode="w+", dtype=np.float32, shape=(n_rows, 64)
         )
         done = np.zeros(n_rows, dtype=bool)
+        second_done = np.zeros(n_rows, dtype=bool)
         _write_meta(
             meta_path,
             labels=labels,
@@ -262,6 +271,7 @@ def main() -> int:
             themes=themes,
         )
         np.save(done_path, done)
+        np.save(second_done_path, second_done)
 
     todo_indices: list[int] = []
     for index, puzzle_id in enumerate(puzzle_ids):
@@ -272,9 +282,11 @@ def main() -> int:
             raw_whole[index] = cached[0]
             raw_second[index] = cached[1]
             done[index] = True
+            second_done[index] = True
         else:
             todo_indices.append(index)
     np.save(done_path, done)
+    np.save(second_done_path, second_done)
     whole_mem = raw_whole
     second_mem = raw_second
     print(
@@ -284,13 +296,16 @@ def main() -> int:
     )
     backend = CheckpointInterpolationBackend(args.checkpoint, device=args.device)
     backend.model.eval()
-    # Embed second positions.
-    for start in range(0, len(todo_indices), 256):
-        batch_indices = todo_indices[start : start + 256]
+    # Embed any missing second positions.
+    missing_second = [index for index in todo_indices if not second_done[index]]
+    for start in range(0, len(missing_second), 256):
+        batch_indices = missing_second[start : start + 256]
         segments = [sequences[index][1] for index in batch_indices]
         vectors = backend.encode_raw(segments)
         for offset, index in enumerate(batch_indices):
             second_mem[index] = vectors[offset]
+            second_done[index] = True
+        np.save(second_done_path, second_done)
     print(
         f"embedded second positions ({time.perf_counter() - started:.1f}s)",
         flush=True,

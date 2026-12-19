@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import pickle
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -43,6 +45,7 @@ from src.search.steering_vectors import (
     SteeringVectorRow,
     fit_logistic_steering_vector,
     import_steering_vectors,
+    read_steering_rows,
     steer_vectors,
     write_steering_store,
 )
@@ -81,12 +84,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--reuse-pools", action="store_true")
     parser.add_argument("--reuse-board-rows", action="store_true")
+    parser.add_argument("--reuse-theme-rows", action="store_true")
     parser.add_argument("--skip-import", action="store_true")
     return parser.parse_args()
 
 
 def _descriptions_by_code() -> dict[str, dict[str, str]]:
     return {row["code"]: row for row in all_descriptions()}
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _normalize_rows(vectors: np.ndarray) -> np.ndarray:
@@ -229,8 +241,8 @@ def _load_textbook_pool(
 def _evaluate_motif_vector(
     units: np.ndarray,
     labels: np.ndarray,
-    direction: np.ndarray,
-    intercept: float,
+    *,
+    c: float,
     rng: np.random.Generator,
 ) -> dict[str, float]:
     pos_indices = np.flatnonzero(labels == 1)
@@ -255,9 +267,7 @@ def _evaluate_motif_vector(
     if len(np.unique(train_y)) < 2 or len(np.unique(val_y)) < 2:
         return {"val_auroc": float("nan"), "val_ap": float("nan"), "search_delta": 0.0}
     # Fit a temporary train-only vector for held-out metrics.
-    fold_direction, fold_intercept = fit_logistic_steering_vector(
-        train_x, train_y, c=1.0
-    )
+    fold_direction, fold_intercept = fit_logistic_steering_vector(train_x, train_y, c=c)
     scores = val_x @ fold_direction + fold_intercept
     auroc = float(roc_auc_score(val_y, scores))
     ap = float(average_precision_score(val_y, scores))
@@ -382,9 +392,7 @@ def build_board_rows(args: argparse.Namespace) -> list[SteeringVectorRow]:
         perm = rng.permutation(units.shape[0])
         units = units[perm]
         labels = labels[perm]
-        metrics = _evaluate_motif_vector(
-            units, labels, np.zeros(units.shape[1]), 0.0, rng
-        )
+        metrics = _evaluate_motif_vector(units, labels, c=args.logistic_c, rng=rng)
         direction, intercept = fit_logistic_steering_vector(
             units, labels, c=args.logistic_c
         )
@@ -444,23 +452,9 @@ def build_board_rows(args: argparse.Namespace) -> list[SteeringVectorRow]:
     return rows
 
 
-def _theme_sample_indices(
-    labels: np.ndarray,
-    cap: int,
-    rng: np.random.Generator,
-) -> tuple[np.ndarray, np.ndarray]:
-    positions = np.flatnonzero(labels == 1)
-    negatives = np.flatnonzero(labels == 0)
-    if positions.size == 0 or negatives.size == 0:
-        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-    pos = sample_stratified(positions, [0] * positions.size, cap, rng)
-    neg = sample_stratified(negatives, [0] * negatives.size, cap, rng)
-    return pos, neg
-
-
 def build_theme_rows(args: argparse.Namespace) -> list[SteeringVectorRow]:
     cache_path = Path(args.work_dir) / "theme_rows.pkl"
-    if args.reuse_board_rows and cache_path.exists():
+    if args.reuse_theme_rows and cache_path.exists():
         with cache_path.open("rb") as handle:
             rows = pickle.load(handle)
         print(f"reused {len(rows)} theme rows from {cache_path}", flush=True)
@@ -507,9 +501,7 @@ def build_theme_rows(args: argparse.Namespace) -> list[SteeringVectorRow]:
             ("single_position", raw_second),
         ):
             units = source_units[indices]
-            metrics = _evaluate_motif_vector(
-                units, y, np.zeros(units.shape[1]), 0.0, rng
-            )
+            metrics = _evaluate_motif_vector(units, y, c=args.logistic_c, rng=rng)
             direction, intercept = fit_logistic_steering_vector(
                 units, y, c=args.logistic_c
             )
@@ -614,14 +606,43 @@ def main() -> int:
     if not rows:
         print("no rows built")
         return 1
+    steering_dir = Path(args.steering_dir)
+    if args.stage != "all" and (steering_dir / "steering_vectors.lance").exists():
+        existing = read_steering_rows(steering_dir)
+        replaced = {row.vector_id for row in rows}
+        rows = [row for row in existing if row.vector_id not in replaced] + rows
+        rows.sort(key=lambda row: row.vector_id)
+        print(
+            f"merged {len(rows)} rows with existing {steering_dir}",
+            flush=True,
+        )
+    theme_manifest_path = Path(args.theme_cache).with_suffix(".manifest.json")
+    theme_manifest = (
+        json.loads(theme_manifest_path.read_text(encoding="utf-8"))
+        if theme_manifest_path.exists()
+        else None
+    )
     manifest_extra = {
         "checkpoint": args.checkpoint,
+        "checkpoint_sha256": _file_sha256(Path(args.checkpoint)),
         "sample_cap": int(args.cap),
         "method": "logistic",
+        "logistic_c": float(args.logistic_c),
         "description_review": "approved 2026-12-19",
+        "build_command": " ".join([Path(sys.argv[0]).name, *sys.argv[1:]]),
+        "theme_pool_manifest": theme_manifest,
+        "inputs": {
+            "puzzle_cache": args.puzzle_cache,
+            "puzzle_features": args.puzzle_features,
+            "db_index": args.db_index,
+            "db_sample": int(args.db_sample),
+            "theme_cache": args.theme_cache,
+            "textbook_max": int(args.textbook_max),
+        },
+        "kind_counts": dict(sorted(Counter(row.kind for row in rows).items())),
     }
     write_steering_store(
-        Path(args.steering_dir),
+        steering_dir,
         rows,
         dim=64,
         manifest_extra=manifest_extra,
@@ -629,7 +650,7 @@ def main() -> int:
     _write_evaluation_csv(rows, work_dir / "evaluation.csv")
     imported = False
     if not args.skip_import:
-        import_steering_vectors(Path(args.steering_dir), Path(args.import_root))
+        import_steering_vectors(steering_dir, Path(args.import_root))
         imported = True
     suffix = f"; imported to {args.import_root}" if imported else "; import skipped"
     print(

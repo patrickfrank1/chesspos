@@ -1,6 +1,6 @@
 # Plan: steering vectors for board motifs and supervised themes
 
-- **Status:** design confirmed — implementation pending (2026-12-19)
+- **Status:** first build complete — evaluation review pending (2026-12-19)
 - **Date:** 2026-12-19
 - **Checkpoint:** `data/models/foundation_64d_allmotifs/best_step16000.pt`
   (64-d bottleneck, L2-normalized for probing and steering)
