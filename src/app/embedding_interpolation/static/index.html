@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>chesspos · embedding interpolation</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #101418;
+        --panel: #171d23;
+        --panel-2: #1e262e;
+        --border: #2b3641;
+        --text: #e6edf3;
+        --muted: #8b9bab;
+        --accent: #6ee7b7;
+        --accent-dim: #2f6f5b;
+        --danger: #f87171;
+        --warning: #fbbf24;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: radial-gradient(1200px 600px at 50% -200px, #1b2a33 0%, var(--bg) 60%);
+        color: var(--text);
+        font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      .wrap { max-width: 1600px; margin: 0 auto; padding: 32px 20px 64px; }
+      header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+      h1 { margin: 0; font-size: 22px; letter-spacing: 0.01em; }
+      h1 span { color: var(--accent); }
+      .badge { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+      .lede { color: var(--muted); margin: 8px 0 24px; max-width: 82ch; }
+      form {
+        display: grid;
+        gap: 12px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 16px;
+      }
+      .row { display: flex; gap: 12px; flex-wrap: wrap; }
+      .row > .grow { flex: 1 1 320px; min-width: 0; }
+      label { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px; }
+      input, select, button {
+        font: inherit;
+        color: var(--text);
+        background: var(--panel-2);
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        padding: 10px 12px;
+        width: 100%;
+      }
+      input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent-dim); outline-offset: 1px; }
+      input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+      select.example-select { margin-bottom: 6px; font-size: 13px; }
+      .input-with-button { display: flex; gap: 8px; align-items: stretch; }
+      .input-with-button input { flex: 1; min-width: 0; }
+      .random-meta { margin-top: 6px; min-height: 16px; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+      button {
+        cursor: pointer;
+        background: var(--accent);
+        color: #06251c;
+        border-color: transparent;
+        font-weight: 650;
+        width: auto;
+        padding: 10px 20px;
+        align-self: end;
+      }
+      button:disabled { opacity: 0.55; cursor: progress; }
+      button.secondary {
+        background: transparent;
+        color: var(--accent);
+        border: 1px solid var(--accent-dim);
+        font-weight: 550;
+        padding: 10px 14px;
+        font-size: 12.5px;
+        white-space: nowrap;
+      }
+      .status { min-height: 22px; margin: 14px 2px 18px; font-size: 13px; color: var(--muted); }
+      .status.error { color: var(--danger); }
+      .status.ok { color: var(--accent); }
+      .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
+      .panel h2 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+      .board svg { width: 100%; height: auto; border-radius: 8px; display: block; }
+      .fen { margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+      .line-wrap { overflow-x: auto; padding-bottom: 10px; }
+      .interpolation-line {
+        position: relative;
+        display: flex;
+        gap: 12px;
+        align-items: stretch;
+        min-width: 1300px;
+      }
+      .interpolation-line::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 24px;
+        height: 2px;
+        background: var(--accent-dim);
+        z-index: 0;
+      }
+      .interpolation-line > * { position: relative; z-index: 1; }
+      .line-endpoint { flex: 0 0 270px; }
+      .line-nodes {
+        flex: 1 1 auto;
+        display: grid;
+        grid-template-columns: repeat(5, minmax(165px, 1fr));
+        gap: 10px;
+      }
+      .node { display: flex; flex-direction: column; gap: 10px; }
+      .node-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+      .alpha { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 650; font-size: 13px; white-space: nowrap; }
+      .node-index { color: var(--muted); font-size: 11.5px; letter-spacing: 0.06em; text-transform: uppercase; }
+      .facts { display: grid; gap: 3px; font-size: 12px; }
+      .fact { display: flex; justify-content: space-between; gap: 10px; }
+      .fact span:first-child { color: var(--muted); }
+      .fact span:last-child { font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
+      .invalid { color: var(--warning); }
+      .section-label { margin-top: 2px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); border-top: 1px solid var(--border); padding-top: 8px; }
+      .neighbor { display: grid; gap: 6px; }
+      .neighbor .meta { display: grid; gap: 2px; font-size: 11.5px; }
+      .neighbor .meta .fact span:last-child { font-size: 11.5px; }
+      .empty-note { color: var(--muted); font-size: 12px; font-style: italic; }
+      .footer { margin-top: 28px; color: var(--muted); font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>chess<span>pos</span> · embedding interpolation</h1>
+        <div class="badge" id="index-info">loading model…</div>
+      </header>
+      <p class="lede">
+        Enter two legal positions, or load random positions from the database.
+        Position A sits at the left end of the line, Position B at the right
+        end, and the 5 interpolated decoded boards sit between them. The app
+        linearly interpolates the raw 64-d bottleneck latents at 7 equidistant
+        nodes and queries the database with each L2-normalized node vector for
+        the top non-identical nearest neighbour.
+      </p>
+
+      <form id="interpolate-form" autocomplete="off">
+        <div class="row">
+          <div class="grow">
+            <label for="fen-a">Position A (left end)</label>
+            <select id="example-a" class="example-select">
+              <option value="">Load an example for A…</option>
+            </select>
+            <div class="input-with-button">
+              <input
+                id="fen-a"
+                name="fen_a"
+                type="text"
+                spellcheck="false"
+                placeholder="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+              />
+              <button id="random-a" class="secondary" type="button">Random A</button>
+            </div>
+            <div id="random-meta-a" class="random-meta"></div>
+          </div>
+          <div class="grow">
+            <label for="fen-b">Position B (right end)</label>
+            <select id="example-b" class="example-select">
+              <option value="">Load an example for B…</option>
+            </select>
+            <div class="input-with-button">
+              <input
+                id="fen-b"
+                name="fen_b"
+                type="text"
+                spellcheck="false"
+                placeholder="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+              />
+              <button id="random-b" class="secondary" type="button">Random B</button>
+            </div>
+            <div id="random-meta-b" class="random-meta"></div>
+          </div>
+          <button id="interpolate" type="submit">Interpolate</button>
+        </div>
+      </form>
+
+      <div class="status" id="status" role="status" aria-live="polite"></div>
+
+      <div class="line-wrap">
+        <div id="interpolation-line" class="interpolation-line">
+          <section class="panel node line-endpoint" id="endpoint-a">
+            <div class="node-head">
+              <div class="node-index">Position A · left end</div>
+              <div class="alpha" id="alpha-a">α = 0.000</div>
+            </div>
+            <div id="board-a" class="board empty">Enter Position A</div>
+            <div id="fen-a-out" class="fen"></div>
+            <div id="facts-a" class="facts"></div>
+            <div id="neighbor-a"></div>
+          </section>
+
+          <div id="line-nodes" class="line-nodes"></div>
+
+          <section class="panel node line-endpoint" id="endpoint-b">
+            <div class="node-head">
+              <div class="node-index">Position B · right end</div>
+              <div class="alpha" id="alpha-b">α = 1.000</div>
+            </div>
+            <div id="board-b" class="board empty">Enter Position B</div>
+            <div id="fen-b-out" class="fen"></div>
+            <div id="facts-b" class="facts"></div>
+            <div id="neighbor-b"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const form = document.getElementById("interpolate-form");
+      const submitButton = document.getElementById("interpolate");
+      const fenA = document.getElementById("fen-a");
+      const fenB = document.getElementById("fen-b");
+      const exampleA = document.getElementById("example-a");
+      const exampleB = document.getElementById("example-b");
+      const randomA = document.getElementById("random-a");
+      const randomB = document.getElementById("random-b");
+      const randomMetaA = document.getElementById("random-meta-a");
+      const randomMetaB = document.getElementById("random-meta-b");
+      const statusEl = document.getElementById("status");
+      const infoEl = document.getElementById("index-info");
+      const lineNodesEl = document.getElementById("line-nodes");
+      const endpointA = document.getElementById("endpoint-a");
+      const endpointB = document.getElementById("endpoint-b");
+
+      function setStatus(message, kind = "") {
+        statusEl.textContent = message;
+        statusEl.className = "status" + (kind ? " " + kind : "");
+      }
+
+      function addFact(container, key, value, invalid = false) {
+        const row = document.createElement("div");
+        row.className = "fact" + (invalid ? " invalid" : "");
+        const k = document.createElement("span");
+        k.textContent = key;
+        const v = document.createElement("span");
+        v.textContent = value;
+        row.append(k, v);
+        container.append(row);
+      }
+
+      function renderNeighbor(node, nnEnabled) {
+        const container = document.createElement("div");
+        const label = document.createElement("div");
+        label.className = "section-label";
+        label.textContent = "Nearest non-identical position";
+        container.append(label);
+
+        if (!node.neighbor) {
+          const note = document.createElement("div");
+          note.className = "empty-note";
+          note.textContent = nnEnabled
+            ? "No non-identical neighbour found."
+            : "Position database not configured.";
+          container.append(note);
+          return container;
+        }
+
+        const neighbor = node.neighbor;
+        const wrapper = document.createElement("div");
+        wrapper.className = "neighbor";
+        const board = document.createElement("div");
+        board.className = "board";
+        board.innerHTML = neighbor.svg;
+        const fen = document.createElement("div");
+        fen.className = "fen";
+        fen.textContent = neighbor.fen;
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        addFact(meta, "score", Number(neighbor.score).toFixed(4));
+        addFact(meta, "game", neighbor.game_id);
+        addFact(meta, "ply", String(neighbor.ply));
+        addFact(meta, "elo", `${neighbor.white_elo} / ${neighbor.black_elo}`);
+        addFact(meta, "result", neighbor.result);
+        addFact(meta, "year", String(neighbor.year));
+        addFact(meta, "pieces", String(neighbor.n_pieces));
+        if (node.skipped_identical > 0) {
+          addFact(meta, "skipped identical", String(node.skipped_identical));
+        }
+        wrapper.append(board, fen, meta);
+        container.append(wrapper);
+        return container;
+      }
+
+      function renderFacts(facts, node) {
+        facts.replaceChildren();
+        addFact(facts, "decoded valid", node.decoded.valid ? "yes" : "no", !node.decoded.valid);
+        addFact(facts, "latent norm", Number(node.latent_norm).toFixed(3));
+        addFact(facts, "cos to A", Number(node.cosine_to_a).toFixed(4));
+        addFact(facts, "cos to B", Number(node.cosine_to_b).toFixed(4));
+      }
+
+      function renderEndpoint(section, payload, key, node, nnEnabled) {
+        const board = document.getElementById(`board-${key}`);
+        const fen = document.getElementById(`fen-${key}-out`);
+        const facts = document.getElementById(`facts-${key}`);
+        const neighbor = document.getElementById(`neighbor-${key}`);
+        const alpha = document.getElementById(`alpha-${key}`);
+        const input = payload.positions[key];
+        const label = key === "a" ? "Position A" : "Position B";
+        board.className = "board";
+        board.innerHTML = input.svg;
+        fen.textContent = input.fen;
+        alpha.textContent = `α = ${Number(node.alpha).toFixed(3)}`;
+        renderFacts(facts, node);
+        neighbor.replaceChildren(renderNeighbor(node, nnEnabled));
+        section.querySelector(".node-index").textContent =
+          `${label} · ${key === "a" ? "left" : "right"} end`;
+      }
+
+      function renderInteriorNode(node, totalNodes, nnEnabled) {
+        const card = document.createElement("section");
+        card.className = "panel node";
+
+        const head = document.createElement("div");
+        head.className = "node-head";
+        const idx = document.createElement("div");
+        idx.className = "node-index";
+        idx.textContent = `Interpolated ${node.index} / ${totalNodes - 2}`;
+        const alpha = document.createElement("div");
+        alpha.className = "alpha";
+        alpha.textContent = `α = ${Number(node.alpha).toFixed(3)}`;
+        head.append(idx, alpha);
+        card.append(head);
+
+        const board = document.createElement("div");
+        board.className = "board";
+        board.innerHTML = node.decoded.svg;
+        card.append(board);
+
+        const fen = document.createElement("div");
+        fen.className = "fen";
+        fen.textContent = node.decoded.fen;
+        card.append(fen);
+
+        const facts = document.createElement("div");
+        facts.className = "facts";
+        renderFacts(facts, node);
+        card.append(facts);
+        card.append(renderNeighbor(node, nnEnabled));
+        return card;
+      }
+
+      function renderLine(payload) {
+        const nodes = payload.nodes;
+        const nnEnabled = Boolean(payload.nn_enabled);
+        renderEndpoint(endpointA, payload, "a", nodes[0], nnEnabled);
+        renderEndpoint(endpointB, payload, "b", nodes[nodes.length - 1], nnEnabled);
+        lineNodesEl.replaceChildren();
+        for (const node of nodes.slice(1, -1)) {
+          lineNodesEl.append(renderInteriorNode(node, nodes.length, nnEnabled));
+        }
+      }
+
+      function populateExamples(examples) {
+        for (const select of [exampleA, exampleB]) {
+          for (const example of examples) {
+            const option = document.createElement("option");
+            option.value = example.fen;
+            option.textContent = example.label;
+            select.append(option);
+          }
+        }
+      }
+
+      async function loadInfo() {
+        try {
+          const response = await fetch("/api/info");
+          const info = await response.json();
+          if (!response.ok) throw new Error(info.detail || "info failed");
+          const nn = info.nn_enabled
+            ? `${info.rows.toLocaleString()} positions`
+            : "decode-only";
+          infoEl.textContent = `${info.dim}-d · ${nn}`;
+        } catch (error) {
+          infoEl.textContent = "model info unavailable";
+        }
+      }
+
+      async function loadExamples() {
+        try {
+          const response = await fetch("/api/examples");
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.detail || "examples failed");
+          populateExamples(payload.examples);
+          if (payload.examples.length >= 2) {
+            fenA.value = payload.examples[0].fen;
+            fenB.value = payload.examples[1].fen;
+          } else if (payload.examples.length === 1) {
+            fenA.value = payload.examples[0].fen;
+          }
+        } catch (error) {
+          setStatus("Could not load examples: " + error.message, "error");
+        }
+      }
+
+      function formatRandomMetadata(payload) {
+        const players =
+          payload.white || payload.black
+            ? `${payload.white || "?"} (${payload.white_elo}) vs ${payload.black || "?"} (${payload.black_elo})`
+            : `Elo ${payload.white_elo} / ${payload.black_elo}`;
+        return [
+          `game ${payload.game_id}`,
+          `ply ${payload.ply}`,
+          players,
+          payload.result,
+          payload.utc_date,
+          `${payload.n_pieces} pieces`,
+        ].join(" · ");
+      }
+
+      async function loadRandomPosition(input, metaEl, label) {
+        setStatus(`Loading random position ${label}…`);
+        try {
+          const response = await fetch("/api/random");
+          const payload = await response.json();
+          if (!response.ok) {
+            throw new Error(payload.detail || `HTTP ${response.status}`);
+          }
+          input.value = payload.fen;
+          metaEl.textContent = formatRandomMetadata(payload);
+          setStatus(
+            `Loaded random position ${label} from database: ` +
+              formatRandomMetadata(payload),
+            "ok"
+          );
+        } catch (error) {
+          setStatus(error.message, "error");
+        }
+      }
+
+      exampleA.addEventListener("change", () => {
+        if (exampleA.value) fenA.value = exampleA.value;
+      });
+      exampleB.addEventListener("change", () => {
+        if (exampleB.value) fenB.value = exampleB.value;
+      });
+      randomA.addEventListener("click", () => {
+        loadRandomPosition(fenA, randomMetaA, "A");
+      });
+      randomB.addEventListener("click", () => {
+        loadRandomPosition(fenB, randomMetaB, "B");
+      });
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const a = fenA.value.trim();
+        const b = fenB.value.trim();
+        if (!a || !b) {
+          setStatus("Enter both FENs.", "error");
+          return;
+        }
+        submitButton.disabled = true;
+        setStatus("Embedding, interpolating and decoding…");
+        try {
+          const response = await fetch("/api/interpolate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fen_a: a, fen_b: b }),
+          });
+          const payload = await response.json();
+          if (!response.ok) {
+            throw new Error(payload.detail || `HTTP ${response.status}`);
+          }
+          renderLine(payload);
+          setStatus(
+            `Decoded ${payload.nodes.length} nodes in ${payload.elapsed_ms} ms` +
+              (payload.nn_enabled ? " with nearest-neighbour search." : " (no database)."),
+            "ok"
+          );
+        } catch (error) {
+          setStatus(error.message, "error");
+        } finally {
+          submitButton.disabled = false;
+        }
+      });
+
+      loadInfo();
+      loadExamples();
+    </script>
+  </body>
+</html>

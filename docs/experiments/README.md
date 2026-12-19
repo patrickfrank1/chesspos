@@ -31,6 +31,112 @@ autoencoder lifts score to R² **0.068 / AUC 0.666** (past the material
 baseline) and sacrifice to PR-AUC **0.341 / AUROC 0.775**. See
 [attention_autoencoder_6m_2026-11-22.md](attention_autoencoder_6m_2026-11-22.md).
 
+## Embedding geometry interpolation (2026-12-18)
+
+A new demo app interpolates linearly between the raw 64-d bottleneck latents of
+two positions at 7 equidistant nodes, decodes each node with the autoencoder's
+decoder, and queries the position database with the L2-normalized node vector
+for the top non-identical nearest position. Design decisions: raw latent for
+decoding, normalized vector for search, skip an identical top hit, default
+checkpoint `foundation_64d_allmotifs/best_step16000.pt` and database
+`../chessdata/position-db-2025-100k`. Implemented with 20 passing BDD tests,
+including `Random A` / `Random B` sampling from the database with displayed
+provenance metadata, and a horizontal line with A/B at the ends and the 5
+interpolated boards between them; initial 7-pair run recorded. Key result:
+endpoints decode at **0.948** mean
+token accuracy (13/14 valid), **30/35** intermediate boards are valid with a
+midpoint legality cliff on diverse same-phase pairs, midpoint norm drops to
+**0.709–0.958** of endpoint mean as predicted by cosine geometry, and
+nearest-neighbour score drops from **0.932** (endpoints) to **0.813**
+(midpoint). See
+[embedding_geometry_interpolation_2026-12-18.md](embedding_geometry_interpolation_2026-12-18.md).
+
+## Lichess theme sequence ablation (2026-12-19)
+
+Compared whole-sequence embeddings vs only the second packed position
+(`packed[1]`, after the solver's first move) vs the critical position
+(`packed[0]`) and setup board (`previous_position`) on 3,600 puzzles / 34
+usable Lichess themes. Ordering verified: fork-theme positive boards have a
+TAC-14 fork feature on only **14.2 %** of critical positions but **82.1 %** of
+second positions. Whole-sequence encoding is best overall: mean-difference
+AUROC 0.725/AP 0.295, whitened **0.767/0.366**, logistic **0.750/0.352**;
+second position improves slightly over critical (logistic 0.739 vs 0.726) but
+trails whole sequence; whitened whole-sequence wins **26/34** themes and
+search steering is best with whole mean-diff (+0.263) / logistic (+0.284).
+Gains concentrate on sequence themes (`mate`, `mateIn1`, `oneMove`,
+`long`, `veryLong`). See
+[theme_sequence_ablation_2026-12-19.md](theme_sequence_ablation_2026-12-19.md).
+
+## Motif concept vectors and steering (2026-12-19)
+
+Built motif vectors for all 149 datapoint-supported presence motifs and
+compared 7 methods + synthetic textbook/corrupted pilots. Held-out
+classification is best with logistic (mean AUROC **0.858**, AP **0.740**) and
+whitened mean-difference (0.856/0.737); positive mean fails (0.565). For
+**search steering**, mean-difference/logistic raise top-20 target purity from
+**0.349 → 0.748** (148–149/149 motifs improve) with only +0.02–0.04 off-diagonal
+leakage. For **decoder steering**, structural/state motifs steer well (bishop
+pair +1.00 target delta, castling +0.92 with paired +0.92), while tactical
+motifs barely move and validity drops 0.65 → 0.28–0.43. Textbook positions
+help structural motifs (isolated pawn decode +0.67 at 0.92 validity) but fail
+for tactical motifs; corrupted pairs are weaker than direct data vectors.
+Sample-size scaling: mean difference reaches 90 % of asymptotic AUROC with
+**20 positives + 20 negatives**, 95 % with ~100 per class; logistic beats it
+at ≥50–100, whitening needs ≥250 per class. Search steering reaches 95 % of
+its asymptote at ~250 per class. Decoder steering is not sample-limited.
+Follow-up checks: textbook-sample scaling peaks at AUROC ~0.60 averaged over
+5 motifs (structural `MAT-06` 0.72, `PAW-02` 0.62; tactical near chance);
+42 usable supervised Lichess themes follow the same scaling shape but at lower
+absolute quality (AUROC ~0.73, search delta ~0.21); reference supervised (140)
+vs held-out (9) motifs are nearly identical (logistic AUROC 0.858 vs 0.856).
+See [motif_vectors_2026-12-19.md](motif_vectors_2026-12-19.md).
+
+## Linear embedding properties (2026-12-18)
+
+A linear-probe scan of the same 15k critical-position embeddings found that
+the 64-d bottleneck is strongly linearly readable: side-to-move is **perfectly
+separable** (AUROC 1.000), total pieces R² **0.981**, material balance R²
+**0.736**, castling rights R² **0.630**, and per-square piece-class readout
+averages **87.8 %** (baseline 71.3 %, exact boards still 0 %). Median binary
+motif AUROC is **0.906**, median continuous motif R² **0.544**. PCA axes map
+to material/phase (PC1), balance/turn (PC2), king/castling (PC3),
+development/mobility (PC4) and pawn/bishop colour (PC5). Binary motif
+directions are highly non-orthogonal (mean |cos| **0.433**, effective rank
+**3.82 / 58**). Raw latent norm is nearly constant (8.705 ± 0.052). See
+[linear_embedding_properties_2026-12-18.md](linear_embedding_properties_2026-12-18.md).
+
+## Fork concept vector probe (2026-12-18)
+
+Tested whether a linear "fork" direction exists in the chosen 64-d embedding
+using 14,999 critical positions labelled by the board motif extractor.
+Averaging positive boards fails (fork AUROC **0.547**), while contrastive
+directions work: mean-difference **0.710**, paired-nearest-negative difference
+**0.687**, logistic probe **0.744** (AP 0.353 vs prevalence 0.179). The
+direction is not fork-specific: fork/pin mean-directions have cosine **0.917**
+and cross-classify similarly; orthogonalizing fork against pin leaves weaker
+but above-chance signal (AUROC 0.615). Adding the direction in normalized space
+raises top-20 fork neighbour purity from **0.150 to 0.483** at `+1.0`
+(opposite sign drops to 0.029), and doubles/quadruples decoded fork rate
+(3 % → 6–12 %) at lower decoder validity. See
+[concept_vector_fork_2026-12-18.md](concept_vector_fork_2026-12-18.md).
+
+## Embedding arithmetic demo (2026-12-18)
+
+A second demo app lets you set up two boards with drag-and-drop (including
+arbitrary non-legal setups), load random database positions with metadata, then
+compute `A + B` or `A − B` on the raw 64-d latents, decode the result with the
+autoencoder decoder, and find its nearest non-identical database neighbour.
+Initial run on 4 pairs × 2 operations: addition is a local blend of similar
+positions (adjacent `A + B` valid, neighbour score **0.936**), but distant
+addition collapses material or loses a king (1/4 additions valid overall);
+subtraction decodes more often (3/4 valid) yet sits off-manifold with lower
+neighbour scores (**0.578** mean vs **0.837** for addition) and distorted
+material. A follow-up 1–2-piece minimal-edit probe (10 random positions, 80
+operations) confirms the same scale issue: `A + B` doubles latent norm (≈17.1)
+and decodes valid only **7.5 %** of the time (≈11.4 pieces), while `A − B`
+yields a small residual (norm ≈3.0) with valid 37.5 % and weak NN **0.514**.
+See [embedding_arithmetic_2026-12-18.md](embedding_arithmetic_2026-12-18.md).
+
 ## Theme-classifier sweep and mate hierarchy (2026-12-05)
 
 The 8:4 autoencoder was fully fine-tuned for every one of the 73 Lichess puzzle
@@ -76,6 +182,12 @@ decoder depth is not the fix.
 
 | Date | Report | Topic | Outcome |
 |---|---|---|---|
+| 2026-12-19 | [Lichess theme sequence ablation](theme_sequence_ablation_2026-12-19.md) | Whole packed sequence vs second position (`packed[1]`) vs critical (`packed[0]`) vs setup for 34 Lichess themes | Ordering verified: fork board feature at critical **14.2 %** vs second **82.1 %**. Whole-sequence best: whitened AUROC **0.767** / AP **0.366**, logistic **0.750 / 0.352** vs second 0.733/0.333 and critical 0.721/0.330; whole wins 26/34 themes (whitened). Second beats critical modestly. Search delta best whole mean-diff +0.263 / logistic +0.284. |
+| 2026-12-19 | [Motif concept vectors: methods, search steering, decoding steering](motif_vectors_2026-12-19.md) | 149 motifs × 7 extraction methods + textbook/corrupted pilots; held-out classification, search steering, decoder steering, sample-size scaling | Best: logistic **AUROC 0.858 / AP 0.740**, whitened 0.856/0.737, mean-diff 0.814/0.689; positive mean fails 0.565. Search top-20 target purity **0.349 → 0.748** (+0.399), 148–149/149 motifs improve, low off-diagonal leakage. Decoder steering works for structural motifs (bishop pair +1.00, castling +0.92) but weak for tactics (forks +0.08) and validity drops 0.65 → ≤0.43. Textbook scaling peaks ~0.60 AUROC (structural MAT-06 0.72, PAW-02 0.62; tactics near chance). 42 supervised Lichess themes scale similarly but lower (AUROC ~0.73, search delta ~0.21). Supervised vs held-out reference motifs near-identical (0.858 vs 0.856). Scaling: mean-diff ~90 % AUROC at 20/class, logistic needs 50–100/class, whitening needs 250+/class; decoder not sample-limited. |
+| 2026-12-18 | [Linear properties of the 64-d position embedding](linear_embedding_properties_2026-12-18.md) | 15k-board linear scan: geometry, motif/board linear probes, PCA axes, per-square readout, motif-direction geometry | Turn perfectly linearly separable (**AUROC 1.000**); total pieces R² **0.981**, material balance **0.736**, castling **0.630**; per-square piece accuracy **87.8 %** (exact boards 0 %). Median binary motif AUROC **0.906**, continuous R² **0.544**; PC1 material/phase, PC2 balance/turn, PC3 king/castling, PC4 development. Motif directions mean |cos| **0.433**, effective rank **3.82/58**; norm is tight shell 8.705 ± 0.052. |
+| 2026-12-18 | [Concept vectors in the 64-d embedding: a "fork" vector](concept_vector_fork_2026-12-18.md) | 15k critical boards labelled by reference motif extractor; prototype vs mean-difference vs paired-nearest-negative vs logistic direction; specificity, decoder steering and NN enrichment | Positive mean fails (AUROC **0.547**); contrastive fork directions reach AUROC **0.710** (mean-diff) / **0.744** (logistic), AP **0.353** vs prevalence 0.179. Fork/pin directions cosine **0.917** (not isolated); orthogonal residual AUROC **0.615**. NN top-20 fork fraction **0.150 → 0.483** at +1.0, −1.0 → 0.029; decoder fork rate 3 % → 6–12 % with lower validity. |
+| 2026-12-18 | [Embedding arithmetic: adding and subtracting boards](embedding_arithmetic_2026-12-18.md) | Drag-and-drop two-board UI; random database loading; raw-latent `A + B` / `A − B`, decoder readout and nearest non-identical DB search | Implemented app + 11 BDD tests. 8-run probe: addition local blend for adjacent positions (valid, NN **0.936**), distant additions collapse/illegal (1/4 valid); subtraction **3/4** valid but off-manifold (mean NN **0.578** vs **0.837** for addition), distorted material. Minimal-edit probe (10 random bases, 80 ops, 1–2 pieces): `A + B` valid **7.5 %** / norm ≈17 vs `A − B` valid **37.5 %** / NN **0.514** — raw arithmetic is dominated by latent scale. |
+| 2026-12-18 | [Embedding geometry through latent interpolation](embedding_geometry_interpolation_2026-12-18.md) | 7-node linear interpolation between raw 64-d latents, decoder readout and nearest-neighbour trajectory against the position DB | Implemented demo + 20 BDD tests, including random database position loading with metadata and a horizontal line with A/B at the ends and the 5 interpolated boards between. 7-pair run: endpoint token acc **0.948** (13/14 valid), intermediate valid **30/35** (all 3 diverse same-phase midpoints illegal), midpoint norm **0.709–0.958** of endpoint mean, NN score **0.932 → 0.813** at midpoint, 4 identical hits skipped. |
 | 2026-12-05 | [Theme-classifier sweep and mate hierarchy](theme_classifier_sweep_2026-12-01.md) | Full fine-tune of the 8:4 autoencoder for all 73 puzzle themes, then a parent→child mate hierarchy | Flat **73/73**, mean PR-AUC 0.4643 / median AUROC 0.9700. Hierarchy improves all 24 mate children: mean full-val PR-AUC **0.5338** vs **0.3440** flat (+0.1898). Prior correction cuts median ECE 0.0978 → 0.0009 (70/73 themes improve). |
 | 2026-11-30 | [Sacrifice head on the decoder readout](sacrifice_decoder_head_2026-11-30.md) | Head on the 8:4 autoencoder's decoder output, so the label trains encoder + bottleneck + decoder; leak-free because the decoder never sees the token ids | **PR-AUC 0.5774 / AUROC 0.9018** vs 0.5694 / 0.8990 for the latent head — a gain inside seed noise, at ~35 % extra time. Whole stack trains stably; the readout is not the bottleneck. |
 | 2026-11-30 | [Sacrifice from the critical position alone](sacrifice_single_position_2026-11-30.md) | Single-position input ablation of the 8:4 autoencoder: `packed[0]` only, full 6.16M corpus, one epoch | **PR-AUC 0.569 / AUROC 0.899** at the critical position, vs 0.303 / 0.753 for the window-trained model on the same set (+0.267 PR-AUC). Ordering verified against the raw CSV. |

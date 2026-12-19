@@ -99,6 +99,50 @@ class LancePositionStore:
     def count(self) -> int:
         return int(self._table.count_rows())
 
+    def random_position(
+        self, *, rng: np.random.Generator | None = None
+    ) -> PositionHit | None:
+        """Return a uniformly sampled stored position, or ``None`` if empty."""
+        rows = self.count()
+        if rows <= 0:
+            return None
+        generator = rng if rng is not None else np.random.default_rng()
+        offset = int(generator.integers(0, rows))
+        metadata = (
+            self._table.take_offsets([offset])
+            .select(
+                [
+                    "packed_position",
+                    "game_id",
+                    "ply",
+                    "white_elo",
+                    "black_elo",
+                    "utc_date",
+                    "year",
+                    "result",
+                    "split",
+                    "n_pieces",
+                ]
+            )
+            .to_list()
+        )
+        if not metadata:
+            return None
+        row = metadata[0]
+        return PositionHit(
+            game_id=int(row["game_id"]),
+            ply=int(row["ply"]),
+            packed_position=bytes(row["packed_position"]),
+            distance=0.0,
+            white_elo=int(row["white_elo"]),
+            black_elo=int(row["black_elo"]),
+            utc_date=_as_date(row["utc_date"]),
+            year=int(row["year"]),
+            result=code_to_result(int(row["result"])),
+            split=code_to_split(int(row["split"])),
+            n_pieces=int(row["n_pieces"]),
+        )
+
     def search(
         self,
         vector: np.ndarray,

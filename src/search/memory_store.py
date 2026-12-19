@@ -53,6 +53,28 @@ class MemoryPositionStore:
     def count(self) -> int:
         return len(self.rows)
 
+    def random_position(
+        self, *, rng: np.random.Generator | None = None
+    ) -> PositionHit | None:
+        """Return a uniformly sampled stored position, or ``None`` if empty."""
+        if not self.rows:
+            return None
+        generator = rng if rng is not None else np.random.default_rng()
+        row = self.rows[int(generator.integers(0, len(self.rows)))]
+        return PositionHit(
+            game_id=row.game_id,
+            ply=row.ply,
+            packed_position=row.packed_position,
+            distance=0.0,
+            white_elo=row.white_elo,
+            black_elo=row.black_elo,
+            utc_date=row.utc_date,
+            year=row.year,
+            result=row.result,
+            split=row.split,
+            n_pieces=row.n_pieces,
+        )
+
     def search(
         self,
         vector: np.ndarray,

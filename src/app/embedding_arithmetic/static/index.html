@@ -1,0 +1,737 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>chesspos · embedding arithmetic</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #101418;
+        --panel: #171d23;
+        --panel-2: #1e262e;
+        --border: #2b3641;
+        --text: #e6edf3;
+        --muted: #8b9bab;
+        --accent: #6ee7b7;
+        --accent-dim: #2f6f5b;
+        --danger: #f87171;
+        --warning: #fbbf24;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: radial-gradient(1200px 600px at 50% -200px, #1b2a33 0%, var(--bg) 60%);
+        color: var(--text);
+        font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      .wrap { max-width: 1480px; margin: 0 auto; padding: 32px 20px 64px; }
+      header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+      h1 { margin: 0; font-size: 22px; letter-spacing: 0.01em; }
+      h1 span { color: var(--accent); }
+      .badge { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+      .lede { color: var(--muted); margin: 8px 0 24px; max-width: 82ch; }
+      label { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 6px; }
+      input, select, button {
+        font: inherit;
+        color: var(--text);
+        background: var(--panel-2);
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        padding: 10px 12px;
+        width: 100%;
+      }
+      input[type="checkbox"] { width: auto; accent-color: var(--accent); padding: 0; }
+      input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent-dim); outline-offset: 1px; }
+      input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+      button {
+        cursor: pointer;
+        background: var(--accent);
+        color: #06251c;
+        border-color: transparent;
+        font-weight: 650;
+        width: auto;
+        padding: 10px 20px;
+      }
+      button:disabled { opacity: 0.55; cursor: progress; }
+      button.secondary {
+        background: transparent;
+        color: var(--accent);
+        border: 1px solid var(--accent-dim);
+        font-weight: 550;
+        padding: 9px 12px;
+        font-size: 12.5px;
+        white-space: nowrap;
+      }
+      .status { min-height: 22px; margin: 14px 2px 18px; font-size: 13px; color: var(--muted); }
+      .status.error { color: var(--danger); }
+      .status.ok { color: var(--accent); }
+      .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
+      .panel h2 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+      .editors { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+      @media (max-width: 980px) { .editors { grid-template-columns: 1fr; } }
+      .editor-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+      .editor-head h2 { margin: 0; }
+      .editor-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 12px; color: var(--muted); }
+      .editor-controls label { display: inline-flex; align-items: center; gap: 4px; margin: 0; text-transform: none; letter-spacing: 0; font-size: 12px; }
+      .editor-controls select { width: auto; padding: 5px 8px; font-size: 12px; }
+      .palette { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; padding: 5px; border: 1px dashed var(--border); border-radius: 8px; }
+      .palette-piece {
+        width: 32px;
+        height: 32px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 24px;
+        line-height: 1;
+        border-radius: 6px;
+        cursor: grab;
+        user-select: none;
+      }
+      .palette-piece:hover { background: var(--panel-2); }
+      .board-row { display: flex; gap: 10px; align-items: flex-start; }
+      .board-editor {
+        width: min(100%, 440px);
+        aspect-ratio: 1;
+        display: grid;
+        grid-template-columns: repeat(8, 1fr);
+        grid-template-rows: repeat(8, 1fr);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        overflow: hidden;
+        flex: 1 1 auto;
+      }
+      .square {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        user-select: none;
+        font-size: clamp(20px, 4vw, 34px);
+        line-height: 1;
+      }
+      .square.light { background: #d9d4c7; }
+      .square.dark { background: #7c8a96; }
+      .square.drag-over { outline: 3px solid var(--accent); outline-offset: -3px; }
+      .piece {
+        cursor: grab;
+        user-select: none;
+        line-height: 1;
+        text-shadow: 0 0 2px rgba(0, 0, 0, 0.35);
+      }
+      .piece.white, .palette-piece.white { color: #f8fafc; text-shadow: 0 0 2px #111, 0 0 3px #111; }
+      .piece.black, .palette-piece.black { color: #111; text-shadow: 0 0 2px #f8fafc; }
+      .piece.dragging { opacity: 0.35; }
+      .trash {
+        flex: 0 0 70px;
+        min-height: 70px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        font-size: 11px;
+        color: var(--muted);
+        border: 1px dashed var(--border);
+        border-radius: 8px;
+        padding: 6px;
+      }
+      .trash.drag-over { border-color: var(--danger); color: var(--danger); background: rgba(248, 113, 113, 0.08); }
+      .fen-row { display: flex; gap: 8px; align-items: stretch; margin-top: 10px; }
+      .fen-row input { flex: 1; min-width: 0; }
+      .random-meta { margin-top: 6px; min-height: 16px; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+      .operation-form { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin-bottom: 18px; }
+      .operation-form .field { flex: 0 1 220px; }
+      .operation-form .help { flex: 1 1 300px; color: var(--muted); font-size: 12.5px; padding-bottom: 10px; }
+      .result-grid { display: grid; grid-template-columns: minmax(280px, 360px) 1fr; gap: 16px; align-items: start; }
+      @media (max-width: 980px) { .result-grid { grid-template-columns: 1fr; } }
+      .board svg { width: 100%; height: auto; border-radius: 8px; display: block; }
+      .board.empty { color: var(--muted); font-size: 13px; padding: 60px 10px; text-align: center; border: 1px dashed var(--border); border-radius: 8px; }
+      .fen { margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+      .facts { display: grid; gap: 3px; font-size: 12px; margin-top: 10px; }
+      .fact { display: flex; justify-content: space-between; gap: 10px; }
+      .fact span:first-child { color: var(--muted); }
+      .fact span:last-child { font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
+      .invalid { color: var(--warning); }
+      .result-panel { display: grid; gap: 12px; }
+      .result-expression { font-size: 16px; font-weight: 650; color: var(--accent); }
+      .neighbor-wrap { display: grid; grid-template-columns: minmax(180px, 240px) 1fr; gap: 12px; align-items: start; }
+      @media (max-width: 700px) { .neighbor-wrap { grid-template-columns: 1fr; } }
+      .section-label { margin-bottom: 6px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); border-top: 1px solid var(--border); padding-top: 8px; }
+      .neighbor-meta { display: grid; gap: 3px; font-size: 11.5px; }
+      .empty-note { color: var(--muted); font-size: 12px; font-style: italic; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>chess<span>pos</span> · embedding arithmetic</h1>
+        <div class="badge" id="index-info">loading model…</div>
+      </header>
+      <p class="lede">
+        Set up two boards by dragging pieces (from the palette onto the board,
+        between squares, or to the trash), or load random positions from the
+        database. Then add or subtract the raw 64-d bottleneck latents, decode
+        the result with the autoencoder's decoder, and find its nearest
+        non-identical database neighbour using the L2-normalized result vector.
+      </p>
+
+      <div class="editors">
+        <section class="panel" id="editor-a">
+          <div class="editor-head">
+            <h2>Board A</h2>
+          </div>
+          <div class="editor-controls">
+            <label>Turn
+              <select id="turn-a">
+                <option value="w">White</option>
+                <option value="b">Black</option>
+              </select>
+            </label>
+            <label><input type="checkbox" id="castle-K-a" />K</label>
+            <label><input type="checkbox" id="castle-Q-a" />Q</label>
+            <label><input type="checkbox" id="castle-k-a" />k</label>
+            <label><input type="checkbox" id="castle-q-a" />q</label>
+          </div>
+          <div id="palette-a" class="palette" aria-label="Piece palette A"></div>
+          <div class="board-row">
+            <div id="board-editor-a" class="board-editor"></div>
+            <div id="trash-a" class="trash">Drop here to remove</div>
+          </div>
+          <div class="fen-row">
+            <input id="fen-a" name="fen_a" type="text" spellcheck="false" aria-label="FEN A" />
+            <button id="random-a" class="secondary" type="button">Random A</button>
+            <button id="clear-a" class="secondary" type="button">Clear</button>
+          </div>
+          <div id="random-meta-a" class="random-meta"></div>
+        </section>
+
+        <section class="panel" id="editor-b">
+          <div class="editor-head">
+            <h2>Board B</h2>
+          </div>
+          <div class="editor-controls">
+            <label>Turn
+              <select id="turn-b">
+                <option value="w">White</option>
+                <option value="b">Black</option>
+              </select>
+            </label>
+            <label><input type="checkbox" id="castle-K-b" />K</label>
+            <label><input type="checkbox" id="castle-Q-b" />Q</label>
+            <label><input type="checkbox" id="castle-k-b" />k</label>
+            <label><input type="checkbox" id="castle-q-b" />q</label>
+          </div>
+          <div id="palette-b" class="palette" aria-label="Piece palette B"></div>
+          <div class="board-row">
+            <div id="board-editor-b" class="board-editor"></div>
+            <div id="trash-b" class="trash">Drop here to remove</div>
+          </div>
+          <div class="fen-row">
+            <input id="fen-b" name="fen_b" type="text" spellcheck="false" aria-label="FEN B" />
+            <button id="random-b" class="secondary" type="button">Random B</button>
+            <button id="clear-b" class="secondary" type="button">Clear</button>
+          </div>
+          <div id="random-meta-b" class="random-meta"></div>
+        </section>
+      </div>
+
+      <form id="arithmetic-form" class="panel operation-form" autocomplete="off">
+        <div class="field">
+          <label for="operation">Embedding operation</label>
+          <select id="operation" name="operation">
+            <option value="add">A + B</option>
+            <option value="subtract">A − B</option>
+          </select>
+        </div>
+        <button id="compute" type="submit">Compute &amp; decode</button>
+        <div class="help">
+          Both embeddings are the raw bottleneck latents. The decoder receives
+          the raw sum/difference; nearest-neighbour search uses its normalized
+          direction and skips identical result or input boards.
+        </div>
+      </form>
+
+      <div class="status" id="status" role="status" aria-live="polite"></div>
+
+      <section class="panel result-panel" id="result-panel">
+        <div class="result-expression" id="result-expression">Result</div>
+        <div class="result-grid">
+          <div>
+            <h2>Decoded result board</h2>
+            <div id="result-board" class="board empty">Run an operation to decode a board</div>
+            <div id="result-fen" class="fen"></div>
+            <div id="result-facts" class="facts"></div>
+          </div>
+          <div id="result-neighbor"></div>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+      const PALETTE = ["K", "Q", "R", "B", "N", "P", "k", "q", "r", "b", "n", "p"];
+      const GLYPHS = { K: "♚", Q: "♛", R: "♜", B: "♝", N: "♞", P: "♟" };
+      const CASTLE_ORDER = ["K", "Q", "k", "q"];
+
+      const statusEl = document.getElementById("status");
+      const infoEl = document.getElementById("index-info");
+      const operationSelect = document.getElementById("operation");
+      const form = document.getElementById("arithmetic-form");
+      const computeButton = document.getElementById("compute");
+      const resultExpression = document.getElementById("result-expression");
+      const resultBoard = document.getElementById("result-board");
+      const resultFen = document.getElementById("result-fen");
+      const resultFacts = document.getElementById("result-facts");
+      const resultNeighbor = document.getElementById("result-neighbor");
+
+      function setStatus(message, kind = "") {
+        statusEl.textContent = message;
+        statusEl.className = "status" + (kind ? " " + kind : "");
+      }
+
+      function pieceColor(piece) {
+        return piece === piece.toUpperCase() ? "white" : "black";
+      }
+
+      function pieceGlyph(piece) {
+        return GLYPHS[piece.toUpperCase()];
+      }
+
+      function parseFen(fen) {
+        const parts = String(fen).trim().split(/\s+/);
+        if (parts.length < 4) throw new Error("FEN needs at least 4 fields");
+        const rows = parts[0].split("/");
+        if (rows.length !== 8) throw new Error("FEN needs 8 ranks");
+        const squares = new Array(64).fill(null);
+        rows.forEach((row, rank) => {
+          let file = 0;
+          for (const ch of row) {
+            if (ch >= "1" && ch <= "8") {
+              file += Number(ch);
+            } else if ("pnbrqkPNBRQK".includes(ch)) {
+              if (file >= 8) throw new Error("rank has more than 8 squares");
+              squares[rank * 8 + file] = ch;
+              file += 1;
+            } else {
+              throw new Error(`invalid FEN character ${ch}`);
+            }
+          }
+          if (file !== 8) throw new Error("rank does not have 8 squares");
+        });
+        const castling = parts[2] === "-" ? "" : parts[2].split("").filter((c) => CASTLE_ORDER.includes(c)).join("");
+        return {
+          squares,
+          turn: parts[1] === "b" ? "b" : "w",
+          castling,
+          ep: parts[3] || "-",
+          halfmove: parts[4] || "0",
+          fullmove: parts[5] || "1",
+        };
+      }
+
+      function serializeFen(state) {
+        const ranks = [];
+        for (let rank = 0; rank < 8; rank += 1) {
+          let text = "";
+          let empty = 0;
+          for (let file = 0; file < 8; file += 1) {
+            const piece = state.squares[rank * 8 + file];
+            if (!piece) {
+              empty += 1;
+            } else {
+              if (empty) {
+                text += String(empty);
+                empty = 0;
+              }
+              text += piece;
+            }
+          }
+          if (empty) text += String(empty);
+          ranks.push(text);
+        }
+        const castling = CASTLE_ORDER.filter((c) => state.castling.includes(c)).join("") || "-";
+        return `${ranks.join("/")} ${state.turn} ${castling} ${state.ep || "-"} ${state.halfmove || "0"} ${state.fullmove || "1"}`;
+      }
+
+      function createEditor(key) {
+        const boardEl = document.getElementById(`board-editor-${key}`);
+        const paletteEl = document.getElementById(`palette-${key}`);
+        const trashEl = document.getElementById(`trash-${key}`);
+        const fenInput = document.getElementById(`fen-${key}`);
+        const turnSelect = document.getElementById(`turn-${key}`);
+        const randomButton = document.getElementById(`random-${key}`);
+        const clearButton = document.getElementById(`clear-${key}`);
+        const metaEl = document.getElementById(`random-meta-${key}`);
+        let state = parseFen(START_FEN);
+
+        function renderPieces() {
+          boardEl.replaceChildren();
+          for (let index = 0; index < 64; index += 1) {
+            const rank = Math.floor(index / 8);
+            const file = index % 8;
+            const square = document.createElement("div");
+            square.className = "square " + ((rank + file) % 2 === 0 ? "light" : "dark");
+            square.dataset.index = String(index);
+            const piece = state.squares[index];
+            if (piece) {
+              const el = document.createElement("span");
+              el.className = "piece " + pieceColor(piece);
+              el.textContent = pieceGlyph(piece);
+              el.draggable = true;
+              el.dataset.piece = piece;
+              el.title = piece;
+              square.append(el);
+            }
+            boardEl.append(square);
+          }
+        }
+
+        function renderPalette() {
+          paletteEl.replaceChildren();
+          for (const piece of PALETTE) {
+            const el = document.createElement("span");
+            el.className = "palette-piece " + pieceColor(piece);
+            el.textContent = pieceGlyph(piece);
+            el.draggable = true;
+            el.dataset.piece = piece;
+            el.title = piece;
+            paletteEl.append(el);
+          }
+        }
+
+        function updateControls() {
+          turnSelect.value = state.turn;
+          for (const letter of CASTLE_ORDER) {
+            const box = document.getElementById(`castle-${letter}-${key}`);
+            box.checked = state.castling.includes(letter);
+          }
+        }
+
+        function updateFen() {
+          fenInput.value = serializeFen(state);
+        }
+
+        function render() {
+          renderPieces();
+          updateControls();
+          updateFen();
+        }
+
+        function load(fen) {
+          state = parseFen(fen);
+          render();
+        }
+
+        paletteEl.addEventListener("dragstart", (event) => {
+          const el = event.target.closest("[data-piece]");
+          if (!el) return;
+          event.dataTransfer.setData(
+            "text/plain",
+            JSON.stringify({ source: "palette", piece: el.dataset.piece })
+          );
+          event.dataTransfer.effectAllowed = "copy";
+        });
+
+        boardEl.addEventListener("dragstart", (event) => {
+          const pieceEl = event.target.closest(".piece");
+          const squareEl = event.target.closest(".square");
+          if (!pieceEl || !squareEl) return;
+          const index = Number(squareEl.dataset.index);
+          event.dataTransfer.setData(
+            "text/plain",
+            JSON.stringify({ source: "board", index, piece: state.squares[index] })
+          );
+          event.dataTransfer.effectAllowed = "move";
+          pieceEl.classList.add("dragging");
+        });
+
+        boardEl.addEventListener("dragend", (event) => {
+          const pieceEl = event.target.closest(".piece");
+          if (pieceEl) pieceEl.classList.remove("dragging");
+          for (const square of boardEl.querySelectorAll(".drag-over")) {
+            square.classList.remove("drag-over");
+          }
+        });
+
+        boardEl.addEventListener("dragover", (event) => {
+          const square = event.target.closest(".square");
+          if (!square) return;
+          event.preventDefault();
+          square.classList.add("drag-over");
+        });
+
+        boardEl.addEventListener("dragleave", (event) => {
+          const square = event.target.closest(".square");
+          if (square) square.classList.remove("drag-over");
+        });
+
+        boardEl.addEventListener("drop", (event) => {
+          const square = event.target.closest(".square");
+          if (!square) return;
+          event.preventDefault();
+          square.classList.remove("drag-over");
+          let data;
+          try {
+            data = JSON.parse(event.dataTransfer.getData("text/plain") || "{}");
+          } catch {
+            return;
+          }
+          const target = Number(square.dataset.index);
+          if (!Number.isInteger(target)) return;
+          if (data.source === "palette" && data.piece) {
+            state.squares[target] = data.piece;
+            renderPieces();
+            updateFen();
+          } else if (data.source === "board" && Number.isInteger(data.index)) {
+            const source = data.index;
+            if (source === target) return;
+            state.squares[target] = state.squares[source];
+            state.squares[source] = null;
+            renderPieces();
+            updateFen();
+          }
+        });
+
+        boardEl.addEventListener("dblclick", (event) => {
+          const pieceEl = event.target.closest(".piece");
+          const squareEl = event.target.closest(".square");
+          if (!pieceEl || !squareEl) return;
+          state.squares[Number(squareEl.dataset.index)] = null;
+          renderPieces();
+          updateFen();
+        });
+
+        trashEl.addEventListener("dragover", (event) => {
+          event.preventDefault();
+          trashEl.classList.add("drag-over");
+        });
+        trashEl.addEventListener("dragleave", () => {
+          trashEl.classList.remove("drag-over");
+        });
+        trashEl.addEventListener("drop", (event) => {
+          event.preventDefault();
+          trashEl.classList.remove("drag-over");
+          let data;
+          try {
+            data = JSON.parse(event.dataTransfer.getData("text/plain") || "{}");
+          } catch {
+            return;
+          }
+          if (data.source === "board" && Number.isInteger(data.index)) {
+            state.squares[data.index] = null;
+            renderPieces();
+            updateFen();
+          }
+        });
+
+        turnSelect.addEventListener("change", () => {
+          state.turn = turnSelect.value;
+          updateFen();
+        });
+        for (const letter of CASTLE_ORDER) {
+          const box = document.getElementById(`castle-${letter}-${key}`);
+          box.addEventListener("change", () => {
+            const enabled = new Set(state.castling.split("").filter(Boolean));
+            if (box.checked) enabled.add(letter);
+            else enabled.delete(letter);
+            state.castling = [...enabled].join("");
+            updateFen();
+          });
+        }
+        clearButton.addEventListener("click", () => {
+          state.squares.fill(null);
+          renderPieces();
+          updateFen();
+          metaEl.textContent = "";
+        });
+        fenInput.addEventListener("change", () => {
+          try {
+            load(fenInput.value);
+            setStatus(`Loaded FEN into Board ${key.toUpperCase()}.`, "ok");
+          } catch (error) {
+            setStatus(error.message, "error");
+          }
+        });
+
+        renderPalette();
+        render();
+
+        return {
+          load,
+          getFen: () => fenInput.value.trim(),
+          setMeta: (text) => {
+            metaEl.textContent = text;
+          },
+          onChange: (handler) => {
+            randomButton.addEventListener("click", handler);
+          },
+        };
+      }
+
+      function formatRandomMetadata(payload) {
+        const players =
+          payload.white || payload.black
+            ? `${payload.white || "?"} (${payload.white_elo}) vs ${payload.black || "?"} (${payload.black_elo})`
+            : `Elo ${payload.white_elo} / ${payload.black_elo}`;
+        return [
+          `game ${payload.game_id}`,
+          `ply ${payload.ply}`,
+          players,
+          payload.result,
+          payload.utc_date,
+          `${payload.n_pieces} pieces`,
+        ].join(" · ");
+      }
+
+      async function loadRandomPosition(editor, key) {
+        setStatus(`Loading random position ${key.toUpperCase()}…`);
+        try {
+          const response = await fetch("/api/random");
+          const payload = await response.json();
+          if (!response.ok) {
+            throw new Error(payload.detail || `HTTP ${response.status}`);
+          }
+          editor.load(payload.fen);
+          const metadata = formatRandomMetadata(payload);
+          editor.setMeta(metadata);
+          setStatus(
+            `Loaded random board ${key.toUpperCase()} from database: ${metadata}`,
+            "ok"
+          );
+        } catch (error) {
+          setStatus(error.message, "error");
+        }
+      }
+
+      function addFact(container, key, value, invalid = false) {
+        const row = document.createElement("div");
+        row.className = "fact" + (invalid ? " invalid" : "");
+        const k = document.createElement("span");
+        k.textContent = key;
+        const v = document.createElement("span");
+        v.textContent = value;
+        row.append(k, v);
+        container.append(row);
+      }
+
+      function renderNeighbor(result, nnEnabled) {
+        resultNeighbor.replaceChildren();
+        const label = document.createElement("div");
+        label.className = "section-label";
+        label.textContent = "Nearest non-identical database position";
+        resultNeighbor.append(label);
+        if (!result.neighbor) {
+          const note = document.createElement("div");
+          note.className = "empty-note";
+          note.textContent = nnEnabled
+            ? "No non-identical neighbour found."
+            : "Position database not configured.";
+          resultNeighbor.append(note);
+          return;
+        }
+        const neighbor = result.neighbor;
+        const wrap = document.createElement("div");
+        wrap.className = "neighbor-wrap";
+        const board = document.createElement("div");
+        board.className = "board";
+        board.innerHTML = neighbor.svg;
+        const info = document.createElement("div");
+        const fen = document.createElement("div");
+        fen.className = "fen";
+        fen.textContent = neighbor.fen;
+        const meta = document.createElement("div");
+        meta.className = "neighbor-meta";
+        addFact(meta, "score", Number(neighbor.score).toFixed(4));
+        addFact(meta, "game", neighbor.game_id);
+        addFact(meta, "ply", String(neighbor.ply));
+        addFact(meta, "elo", `${neighbor.white_elo} / ${neighbor.black_elo}`);
+        addFact(meta, "result", neighbor.result);
+        addFact(meta, "date", neighbor.utc_date);
+        addFact(meta, "pieces", String(neighbor.n_pieces));
+        if (result.skipped_identical > 0) {
+          addFact(meta, "skipped identical", String(result.skipped_identical));
+        }
+        info.append(fen, meta);
+        wrap.append(board, info);
+        resultNeighbor.append(wrap);
+      }
+
+      function renderResult(payload) {
+        resultExpression.textContent = `${payload.expression} · decoded in ${payload.elapsed_ms} ms`;
+        resultBoard.className = "board";
+        resultBoard.innerHTML = payload.result.decoded.svg;
+        resultFen.textContent = payload.result.decoded.fen;
+        resultFacts.replaceChildren();
+        addFact(
+          resultFacts,
+          "decoded valid",
+          payload.result.decoded.valid ? "yes" : "no",
+          !payload.result.decoded.valid
+        );
+        addFact(resultFacts, "latent norm", Number(payload.result.latent_norm).toFixed(3));
+        addFact(resultFacts, "cos to A", Number(payload.result.cosine_to_a).toFixed(4));
+        addFact(resultFacts, "cos to B", Number(payload.result.cosine_to_b).toFixed(4));
+        renderNeighbor(payload.result, Boolean(payload.nn_enabled));
+      }
+
+      async function loadInfo() {
+        try {
+          const response = await fetch("/api/info");
+          const info = await response.json();
+          if (!response.ok) throw new Error(info.detail || "info failed");
+          const nn = info.nn_enabled
+            ? `${info.rows.toLocaleString()} positions`
+            : "decode-only";
+          infoEl.textContent = `${info.dim}-d · ${nn}`;
+        } catch {
+          infoEl.textContent = "model info unavailable";
+        }
+      }
+
+      const editorA = createEditor("a");
+      const editorB = createEditor("b");
+      editorA.onChange(() => loadRandomPosition(editorA, "a"));
+      editorB.onChange(() => loadRandomPosition(editorB, "b"));
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const a = editorA.getFen();
+        const b = editorB.getFen();
+        if (!a || !b) {
+          setStatus("Set up both boards first.", "error");
+          return;
+        }
+        computeButton.disabled = true;
+        setStatus("Encoding, combining and decoding…");
+        try {
+          const response = await fetch("/api/arithmetic", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fen_a: a,
+              fen_b: b,
+              operation: operationSelect.value,
+            }),
+          });
+          const payload = await response.json();
+          if (!response.ok) {
+            throw new Error(payload.detail || `HTTP ${response.status}`);
+          }
+          renderResult(payload);
+          setStatus(
+            `${payload.expression} decoded in ${payload.elapsed_ms} ms` +
+              (payload.nn_enabled ? " with nearest-neighbour search." : " (no database)."),
+            "ok"
+          );
+        } catch (error) {
+          setStatus(error.message, "error");
+        } finally {
+          computeButton.disabled = false;
+        }
+      });
+
+      loadInfo();
+    </script>
+  </body>
+</html>

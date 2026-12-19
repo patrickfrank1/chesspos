@@ -144,6 +144,10 @@ class PositionStore(Protocol):
 
     def count(self) -> int: ...
 
+    def random_position(
+        self, *, rng: np.random.Generator | None = None
+    ) -> PositionHit | None: ...
+
     def search(
         self,
         vector: np.ndarray,

@@ -135,6 +135,28 @@ class PartitionedPositionStore:
     def count(self) -> int:
         return sum(int(info.get("rows", 0)) for info in self._partitions.values())
 
+    def random_position(
+        self, *, rng: np.random.Generator | None = None
+    ) -> PositionHit | None:
+        """Return a row sampled uniformly across all non-empty partitions."""
+        names = [
+            name
+            for name in sorted(self._partitions)
+            if int(self._partitions[name].get("rows", 0)) > 0
+        ]
+        if not names:
+            return None
+        generator = rng if rng is not None else np.random.default_rng()
+        total = sum(int(self._partitions[name].get("rows", 0)) for name in names)
+        pick = int(generator.integers(0, total))
+        cumulative = 0
+        for name in names:
+            rows = int(self._partitions[name].get("rows", 0))
+            cumulative += rows
+            if pick < cumulative:
+                return self._store(name).random_position(rng=generator)
+        return None
+
     def games_count(self) -> int:
         return sum(int(info.get("games", 0)) for info in self._partitions.values())
 
