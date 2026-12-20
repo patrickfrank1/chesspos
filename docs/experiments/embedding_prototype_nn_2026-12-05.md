@@ -1,6 +1,6 @@
 # Prototype nearest-neighbour theme classifier from bottleneck embeddings
 
-- **Status:** implementation complete; full-corpus extraction running (2026-12-05)
+- **Status:** complete — results in §16 (2026-12-05)
 - **Date:** 2026-12-05
 - **Depends on:** the 73-theme sweep and the 8:4 checkpoint in
   [theme_classifier_sweep_2026-12-01.md](theme_classifier_sweep_2026-12-01.md)
@@ -464,10 +464,186 @@ themes and asserts that all expected files are written.
    shows clustering the full pool takes 53 s (`k=73`) / 86 s (`k=256`), well
    under the 10-minute budget. The 3.15 GB cache fits in the 6.6 GB free disk.
    Keep 1 M as a fallback if disk pressure appears.
-3. **Baselines — full set.** Mean prototype, `k=1` exemplar, medoid, k-NN vote,
-   frozen linear probe, prevalence floor, and the fine-tuned sweep baseline.
+3. **Baselines — planned full set; this pass ran the mean prototype and the
+   prevalence floor.** The `k=1` exemplar, medoid, k-NN vote and frozen linear
+   probe were not run in this pass. The fine-tuned sweep baseline was merged
+   from the completed theme sweep for the k=500 comparison.
 4. **UMAP — optional.** Install `umap-learn` on the box if convenient;
    otherwise use PCA on the full pool and t-SNE on 50 k. The 2D projection is
    always on a bounded sample and is separate from the clustering budget.
 5. **Secondary per-theme fine-tuned arm — deferred.** Revisit only if the
    shared-space result needs a fine-tuning comparison.
+
+## 16. Results (2026-12-05)
+
+The corpus was restored from
+`hf://buckets/patrickfrank1/chesspos-checkpoints/downstream/puzzles/`
+(62 shards, 6,157,341 critical positions). All embeddings come from the
+shared `best_step86000.pt` checkpoint. Prototypes are L2-normalised means of
+`k` train positives, evaluated on the held-out validation split with five
+independent seeds.
+
+### Classification
+
+| k | mean PR-AUC | median PR-AUC | mean AUROC | top-1 match | median rank |
+|---:|---:|---:|---:|---:|---:|
+| 5 | 0.1092 | 0.0377 | 0.6590 | 0.1364 | 25.8 |
+| 10 | 0.1160 | 0.0392 | 0.6761 | 0.1593 | 22.8 |
+| 50 | 0.1251 | 0.0385 | 0.7006 | 0.1769 | 19.4 |
+| 100 | 0.1261 | 0.0434 | 0.7041 | 0.1940 | 18.4 |
+| 500 | 0.1276 | 0.0382 | 0.7086 | 0.1895 | 17.2 |
+
+The mean prevalence is 6.2 % (median 1.19 %), so the mean prototype is above
+the random-ranking floor, but the median prototype is only 3.2× its median
+prevalence. `k=500` is only **+0.018 mean PR-AUC** over `k=5`; the median barely
+moves. 21 of 73 themes have PR-AUC < 0.01 at `k=500`; 40 of 73 are above
+2× prevalence.
+
+Performance is strongly stratified by prevalence:
+
+| prevalence group | n | mean PR-AUC | median PR-AUC | mean AUROC |
+|---|---:|---:|---:|---:|
+| ≥ 10 % | 12 | 0.3904 | 0.3069 | 0.6299 |
+| 1–10 % | 30 | 0.1362 | 0.0735 | 0.7141 |
+| 0.1–1 % | 21 | 0.0242 | 0.0072 | 0.7163 |
+| < 0.1 % | 10 | 0.0034 | 0.0020 | 0.7702 |
+
+Rare themes can still rank above chance (AUROC ≈ 0.71–0.77), but their
+absolute PR-AUC is too low for a usable top-of-ranking classifier.
+
+### Neighbourhood purity and stability
+
+For every prototype, its top-50 nearest critical positions were retrieved with
+the prototype's own samples excluded.
+
+| k | precision@50 | lift@50 | Jaccard@50 | purity@50 | stability@50 |
+|---:|---:|---:|---:|---:|---:|
+| 5 | 0.2297 | 27.2× | 0.292 | 0.875 | 0.0006 |
+| 10 | 0.2536 | 31.0× | 0.321 | 0.881 | 0.0035 |
+| 50 | 0.2607 | 28.5× | 0.309 | 0.904 | 0.0599 |
+| 100 | 0.2657 | 26.6× | 0.312 | 0.902 | 0.1329 |
+| 500 | 0.2649 | 26.5× | 0.310 | 0.903 | 0.3992 |
+
+The neighbourhoods are enriched: roughly 26 % of the top-50 carry the queried
+theme against a 1–6 % base rate, a 26× lift. But the **exact neighbour sets are
+not stable across seeds**: the mean pairwise Jaccard of the top-50 sets is only
+0.40 at `k=500`, 0.13 at `k=100`, and 0.06 at `k=50`. The "neighbourhood
+consistently shows the same motive" criterion is therefore not met for most
+themes; the prototype is a noisy summary of the sampled positives.
+
+Against the pre-registered success criteria, the prototype classifier fails:
+
+| criterion | result |
+|---|---|
+| ≥ 90 % of themes with lift > 2 | **40 / 73 (55 %)** |
+| median `precision@50` ≥ 0.5 and ≥ 5× prevalence | median precision **0.088**, median lift 6.9; only **11 / 73** themes meet both |
+| rare themes improve monotonically with `k` | 64 / 73 have `PR(500) ≥ PR(5)` |
+| top-50 sets stable across seeds (Jaccard ≥ 0.6) | **1 / 73** themes |
+| broad themes within 0.10 PR-AUC of flat | only `endgame` (0.958 vs 1.000); `middlegame`, `opening`, `mate` fail |
+
+### Comparison with fine-tuned theme classifiers
+
+The completed flat sweep trained a separate 26 M-parameter classifier per
+theme on the same corpus and split. At `k=500`:
+
+| metric | mean prototype | fine-tuned flat |
+|---|---:|---:|
+| mean PR-AUC | 0.1276 | **0.4643** |
+| median PR-AUC | 0.0382 | **0.4661** |
+| mean AUROC | 0.7086 | **0.9327** |
+| median AUROC | 0.6909 | **0.9700** |
+| themes where prototype wins | **0 / 73** | — |
+
+The two rankings correlate (Pearson 0.684): themes that are easy for the flat
+model are also relatively easy for the prototype. But the absolute gap is
+large, and the prototype never beats a fine-tuned head.
+
+### Strongest and weakest themes at k=500
+
+| theme | PR-AUC | AUROC | prevalence |
+|---|---:|---:|---:|
+| endgame | 0.9584 | 0.9550 | 50.28 % |
+| middlegame | 0.6866 | 0.7876 | 44.98 % |
+| opening | 0.6534 | 0.9701 | 4.74 % |
+| crushing | 0.5875 | 0.6594 | 38.31 % |
+| pawnEndgame | 0.5824 | 0.9727 | 3.72 % |
+| short | 0.5190 | 0.5183 | 50.28 % |
+| mate | 0.4219 | 0.6181 | 31.82 % |
+| rookEndgame | 0.3724 | 0.9280 | 5.36 % |
+
+| theme | PR-AUC | AUROC | prevalence |
+|---|---:|---:|---:|
+| enPassant | 0.0031 | 0.6396 | 0.139 % |
+| killBoxMate | 0.0031 | 0.7539 | 0.088 % |
+| equality | 0.0021 | 0.4904 | 0.217 % |
+| balestraMate | 0.0020 | 0.8135 | 0.020 % |
+| vukovicMate | 0.0019 | 0.8207 | 0.039 % |
+| dovetailMate | 0.0019 | 0.7085 | 0.066 % |
+| collinearMove | 0.0017 | 0.5785 | 0.128 % |
+| mateIn5 | 0.0012 | 0.5539 | 0.099 % |
+| superGM | 0.0009 | 0.6067 | 0.054 % |
+| underPromotion | 0.0005 | 0.7441 | 0.017 % |
+
+Broad phase/structural themes dominate. `short` is a useful warning: its
+PR-AUC is 0.52 only because prevalence is 50 %, while its AUROC is 0.518 —
+essentially chance. The fine tactical and mate subtypes are near zero.
+
+### Clustering and overlay
+
+`MiniBatchKMeans` on the full 6.15 M pool:
+
+| clusters | purity | mean NMI | mean ARI | dominant cluster themes |
+|---:|---:|---:|---:|---|
+| 73 | 0.7897 | 0.0084 | 0.0005 | middlegame 36, endgame 34 |
+| 256 | 0.8002 | 0.0074 | 0.0002 | middlegame 120, endgame 116, short 13 |
+
+The high "purity" is an artifact of broad labels: the clusters are essentially
+phase clusters (middlegame/endgame), and the per-theme NMI/ARI is near zero.
+The 2D projection shows the same pattern; prototypes for the broad themes sit
+inside their phase clouds, while the rare mate/tactical prototypes do not form
+distinct clusters.
+
+![Prototype PR-AUC vs k](figures/prototype_pr_auc_vs_k.png)
+
+![Prototype neighbourhood purity vs k](figures/prototype_purity_vs_k.png)
+
+![Prototype PR-AUC heatmap](figures/prototype_theme_heatmap.png)
+
+![Prototype PCA overlay](figures/prototype_projection_pca.png)
+
+### Interpretation
+
+1. **Mean bottleneck embeddings capture coarse phase, not fine motives.**
+   The model is useful for `endgame`/`middlegame`/`opening` and some broad
+   endgame subtypes, but not for tactical or named-mate themes.
+2. **More prototypes do not fix the fine themes.** Going from 5 to 500
+   positives adds only ~0.018 mean PR-AUC; the median is flat. The limiting
+   factor is the embedding/readout, not the number of examples.
+3. **Neighbourhoods are enriched but unstable.** A prototype's top-50
+   neighbours are 26× more likely to share its theme than chance, but the
+   neighbour set changes substantially with the sampled positives. The
+   stability criterion is the strongest negative result of this experiment.
+4. **Clustering is a phase detector.** k-means recovers middlegame/endgame
+   structure, not the 73 motives; NMI/ARI are essentially zero.
+5. **Not a replacement for a fine-tuned head.** The flat classifiers win on
+   every theme, by ~0.34 mean PR-AUC. The prototype approach could still be a
+   cheap coarse retriever or prior, but it needs a trained re-ranker for the
+   fine motives.
+6. **Caveats.** Only mean prototypes and the prevalence floor were run in this
+   pass; the k=1/medoid/k-NN/linear-probe baselines were deferred. The data is
+   multi-label, the encoder is shared/frozen, and the flat comparison comes
+   from the earlier sweep (same corpus and split, but a separately trained
+   model per theme).
+
+### Artifacts
+
+```text
+data/models/theme_prototypes/
+  embeddings/                 # 6.15M x 256 float16 cache
+  prototypes/                 # k x seed prototype matrices + sample indices
+  eval/                       # summary.csv, summary_by_k.csv, purity, stability, figures
+  clusters/                   # cluster assignments, metrics, projection
+```
+
+Bucket:
+`hf://buckets/patrickfrank1/chesspos-checkpoints/downstream/ae8x4_theme_prototypes/`
