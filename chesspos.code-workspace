@@ -1,0 +1,14 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"path": "../chesspos-backend"
+		},
+		{
+			"path": "../chesspos-ui"
+		}
+	],
+	"settings": {}
+}

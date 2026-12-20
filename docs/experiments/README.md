@@ -31,6 +31,21 @@ autoencoder lifts score to R² **0.068 / AUC 0.666** (past the material
 baseline) and sacrifice to PR-AUC **0.341 / AUROC 0.775**. See
 [attention_autoencoder_6m_2026-11-22.md](attention_autoencoder_6m_2026-11-22.md).
 
+## Metadata fine-tuning for ratings, length and result (2026-12-20)
+
+Fine-tuned the production step-16,000 foundation checkpoint on three separate
+game-level tasks (ratings, game length, game result) with frozen vs unfrozen
+encoders, plus a second set that concatenates the 64-d bottleneck latent with
+mean-pooled 426-d extracted motif vectors (490-d input). On the 1,300-game
+2020-09 pilot test shard: game result reaches **73.9 % accuracy** (majority
+47.2 %), game length reaches **14.28 plies MAE / R² 0.606**, and ratings remain
+modest at **White Elo 151.8 MAE / R² 0.192**. Patience-10 early stopping
+substantially improved length; motif input is roughly neutral for result and
+mixed for length/ratings. Full metric JSONs and checkpoints were not synced
+before the pod was destroyed after database teardown; captured metrics and
+limitations are documented in
+[metadata_finetuning_2026-12-20.md](metadata_finetuning_2026-12-20.md).
+
 ## Embedding geometry interpolation (2026-12-18)
 
 A new demo app interpolates linearly between the raw 64-d bottleneck latents of
@@ -182,6 +197,7 @@ decoder depth is not the fix.
 
 | Date | Report | Topic | Outcome |
 |---|---|---|---|
+| 2026-12-20 | [Metadata fine-tuning experiments: ratings, game length, game result](metadata_finetuning_2026-12-20.md) | Separate metadata models from foundation step 16,000; frozen vs unfrozen; bottleneck vs bottleneck+426-d motif vectors; pilot 1.3k test | Result **71.3–73.9 % acc** vs 47.2 % majority; length best **14.28 plies MAE / R² 0.606**; ratings best **White Elo MAE 151.8 / R² 0.192**; motif input mixed; checkpoints/logs lost after pod teardown. |
 | 2026-12-19 | [Steering vectors for board motifs and Lichess themes](steering_vectors_2026-12-19.md) | 169 board-motif + 73×2 theme logistic steering vectors; hardened dedup/hash evaluation; textbook/hard-negative ablation; full off-diagonal specificity; decoder steering; CLI + web demo integration | Baseline accepted: board AUROC **0.842/0.860** and search delta +0.418; themes whole AUROC **0.811** vs single 0.792. Hardened hash split board AUROC **0.865**, diag +0.387 / off-diag +0.039 / specificity +0.348 (168/169 positive); themes whole diag +0.185, off-diag −0.002 (73/73). Textbook slightly helps search (+0.008) but lowers AUROC/AP; hard negatives degrade; decoder +1 target +0.200 but validity 0.717→0.408. Search integration adds CLI `--steer code=λ` and steering controls to both demos. |
 | 2026-12-19 | [Lichess theme sequence ablation](theme_sequence_ablation_2026-12-19.md) | Whole packed sequence vs second position (`packed[1]`) vs critical (`packed[0]`) vs setup for 34 Lichess themes | Ordering verified: fork board feature at critical **14.2 %** vs second **82.1 %**. Whole-sequence best: whitened AUROC **0.767** / AP **0.366**, logistic **0.750 / 0.352** vs second 0.733/0.333 and critical 0.721/0.330; whole wins 26/34 themes (whitened). Second beats critical modestly. Search delta best whole mean-diff +0.263 / logistic +0.284. |
 | 2026-12-19 | [Motif concept vectors: methods, search steering, decoding steering](motif_vectors_2026-12-19.md) | 149 motifs × 7 extraction methods + textbook/corrupted pilots; held-out classification, search steering, decoder steering, sample-size scaling | Best: logistic **AUROC 0.858 / AP 0.740**, whitened 0.856/0.737, mean-diff 0.814/0.689; positive mean fails 0.565. Search top-20 target purity **0.349 → 0.748** (+0.399), 148–149/149 motifs improve, low off-diagonal leakage. Decoder steering works for structural motifs (bishop pair +1.00, castling +0.92) but weak for tactics (forks +0.08) and validity drops 0.65 → ≤0.43. Textbook scaling peaks ~0.60 AUROC (structural MAT-06 0.72, PAW-02 0.62; tactics near chance). 42 supervised Lichess themes scale similarly but lower (AUROC ~0.73, search delta ~0.21). Supervised vs held-out reference motifs near-identical (0.858 vs 0.856). Scaling: mean-diff ~90 % AUROC at 20/class, logistic needs 50–100/class, whitening needs 250+/class; decoder not sample-limited. |
